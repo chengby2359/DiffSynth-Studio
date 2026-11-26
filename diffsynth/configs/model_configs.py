@@ -168,6 +168,13 @@ wan_series = [
         "extra_kwargs": {'has_image_input': False, 'patch_size': [1, 2, 2], 'in_dim': 16, 'dim': 1536, 'ffn_dim': 8960, 'freq_dim': 256, 'text_dim': 4096, 'out_dim': 16, 'num_heads': 12, 'num_layers': 30, 'eps': 1e-06}
     },
     {
+        # Wan2.1-T2V-1.3B expanded to 36 input channels for VFI (16 noisy latents + 4 phase mask + 16 aligned low-FPS latents)
+        "model_hash": "ea08c104f85e252bd022a7701d9d84d5",
+        "model_name": "wan_video_dit",
+        "model_class": "diffsynth.models.wan_video_dit.WanModel",
+        "extra_kwargs": {'has_image_input': False, 'patch_size': [1, 2, 2], 'in_dim': 36, 'dim': 1536, 'ffn_dim': 8960, 'freq_dim': 256, 'text_dim': 4096, 'out_dim': 16, 'num_heads': 12, 'num_layers': 30, 'eps': 1e-06, 'require_clip_embedding': False, 'require_vae_embedding': True}
+    },
+    {
         # Example: ModelConfig(model_id="Wan-AI/Wan2.1-FLF2V-14B-720P", origin_file_pattern="diffusion_pytorch_model*.safetensors")
         "model_hash": "3ef3b1f8e1dab83d5b71fd7b617f859f",
         "model_name": "wan_video_dit",

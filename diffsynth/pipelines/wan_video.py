@@ -19,6 +19,7 @@ from ..core.context_compress import CompressedKVCacheBlock, KVCompressor
 from ..diffusion.base_pipeline import BasePipeline, PipelineUnit
 
 from ..models.wan_video_dit import WanModel, sinusoidal_embedding_1d
+from ..models.wan_video_vfi import build_vfi_condition_y
 from ..models.wan_video_dit_s2v import rope_precompute
 from ..models.wan_video_text_encoder import WanTextEncoder, HuggingfaceTokenizer
 from ..models.wan_video_vae import WanVideoVAE
@@ -56,11 +57,13 @@ class WanVideoPipeline(BasePipeline):
         self.in_iteration_models = ("dit", "motion_controller", "vace", "animate_adapter", "vap")
         self.in_iteration_models_2 = ("dit2", "motion_controller", "vace2", "animate_adapter", "vap")
         self.units = [
+            WanVideoUnit_VFIShapeInitializer(),
             WanVideoUnit_ShapeChecker(),
             WanVideoUnit_NoiseInitializer(),
             WanVideoUnit_PromptEmbedder(),
             WanVideoUnit_S2V(),
             WanVideoUnit_InputVideoEmbedder(),
+            WanVideoUnit_VFIEmbedder(),
             WanVideoUnit_ImageEmbedderVAE(),
             WanVideoUnit_ImageEmbedderCLIP(),
             WanVideoUnit_ImageEmbedderFused(),
@@ -281,6 +284,10 @@ class WanVideoPipeline(BasePipeline):
         wantodance_fps: float = 30,
         wantodance_keyframes: list[Image.Image] = None,
         wantodance_keyframes_mask: list[int] = None,
+        # Video frame interpolation (VFI)
+        vfi_video: list[Image.Image] = None,
+        vfi_stride: int = 4,
+        vfi_channel_order: Literal["mask_first", "latent_first"] = "mask_first",
         framewise_decoding: bool = False,
         # progress_bar
         progress_bar_cmd=tqdm,
@@ -324,6 +331,7 @@ class WanVideoPipeline(BasePipeline):
             "vap_video": vap_video, 
             "wantodance_music_path": wantodance_music_path, "wantodance_reference_image": wantodance_reference_image, "wantodance_fps": wantodance_fps,
             "wantodance_keyframes": wantodance_keyframes, "wantodance_keyframes_mask": wantodance_keyframes_mask,
+            "vfi_video": vfi_video, "vfi_stride": vfi_stride, "vfi_channel_order": vfi_channel_order,
             "framewise_decoding": framewise_decoding,
         }
         for unit in self.units:
@@ -380,10 +388,95 @@ class WanVideoPipeline(BasePipeline):
             video = self.vae.decode(inputs_shared["latents"], device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
         if output_type == "quantized":
             video = self.vae_output_to_video(video)
+            if inputs_shared.get("vfi_target_num_frames") is not None:
+                video = video[:inputs_shared["vfi_target_num_frames"]]
         elif output_type == "floatpoint":
-            pass
+            if inputs_shared.get("vfi_target_num_frames") is not None:
+                video = video[:, :, :inputs_shared["vfi_target_num_frames"]]
         self.load_models_to_device([])
         return video
+
+
+class WanVideoUnit_VFIShapeInitializer(PipelineUnit):
+    def __init__(self):
+        super().__init__(
+            input_params=("vfi_video", "vfi_stride", "input_video", "height", "width", "num_frames"),
+            output_params=("vfi_video", "height", "width", "num_frames", "vfi_target_num_frames"),
+        )
+
+    def process(self, pipe: WanVideoPipeline, vfi_video, vfi_stride, input_video, height, width, num_frames):
+        if vfi_video is None:
+            return {}
+        vfi_stride = 4 if vfi_stride is None else int(vfi_stride)
+        n_in = len(vfi_video)
+        if n_in < 2:
+            raise ValueError(f"`vfi_video` must contain at least 2 frames, got {n_in}.")
+        if height is None or width is None:
+            w0, h0 = vfi_video[0].size
+            height = h0 if height is None else height
+            width = w0 if width is None else width
+
+        if input_video is None:
+            # Inference mode: auto-infer output frame count from low-FPS input and pad trailing frames to 4k + 1
+            vfi_target_num_frames = vfi_stride * (n_in - 1) + 1
+            rem = (n_in - 1) % 4
+            if rem != 0:
+                pad_low = 4 - rem
+                vfi_video = list(vfi_video) + [vfi_video[-1]] * pad_low
+            n_low = len(vfi_video)
+            num_frames = vfi_stride * (n_low - 1) + 1
+            return {
+                "vfi_video": vfi_video,
+                "height": height,
+                "width": width,
+                "num_frames": num_frames,
+                "vfi_target_num_frames": vfi_target_num_frames,
+            }
+        else:
+            # Training mode: verify exact temporal alignment between low-FPS input and GT video
+            if (n_in - 1) % 4 != 0:
+                raise ValueError(
+                    f"In VFI training, `len(vfi_video)` must satisfy 4k + 1 so WanVideoVAE encodes all keyframes without truncation, got {n_in}."
+                )
+            expected_gt_frames = vfi_stride * (n_in - 1) + 1
+            if len(input_video) != expected_gt_frames:
+                raise ValueError(
+                    f"VFI frame count mismatch: len(input_video)={len(input_video)} vs expected {expected_gt_frames} for len(vfi_video)={n_in}, vfi_stride={vfi_stride}."
+                )
+            return {
+                "num_frames": len(input_video),
+                "vfi_target_num_frames": None,
+            }
+
+
+class WanVideoUnit_VFIEmbedder(PipelineUnit):
+    def __init__(self):
+        super().__init__(
+            input_params=("vfi_video", "vfi_stride", "vfi_channel_order", "height", "width", "tiled", "tile_size", "tile_stride", "framewise_decoding"),
+            output_params=("y",),
+            onload_model_names=("vae",),
+        )
+
+    def process(self, pipe: WanVideoPipeline, vfi_video, vfi_stride, vfi_channel_order, height, width, tiled, tile_size, tile_stride, framewise_decoding):
+        if vfi_video is None:
+            return {}
+        pipe.load_models_to_device(self.onload_model_names)
+        vfi_stride = 4 if vfi_stride is None else int(vfi_stride)
+        vfi_channel_order = "mask_first" if vfi_channel_order is None else vfi_channel_order
+
+        frames = [
+            frame.resize((width, height)) if frame.size != (width, height) else frame
+            for frame in vfi_video
+        ]
+        vfi_pixel = pipe.preprocess_video(frames)
+        if framewise_decoding:
+            z_low = pipe.vae.encode_framewise(vfi_pixel, device=pipe.device).to(dtype=pipe.torch_dtype, device=pipe.device)
+        else:
+            z_low = pipe.vae.encode(
+                vfi_pixel, device=pipe.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride
+            ).to(dtype=pipe.torch_dtype, device=pipe.device)
+        y = build_vfi_condition_y(z_low, vfi_stride=vfi_stride, channel_order=vfi_channel_order)
+        return {"y": y}
 
 
 

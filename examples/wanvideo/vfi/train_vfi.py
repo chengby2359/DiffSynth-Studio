@@ -1,0 +1,623 @@
+import argparse
+import gc
+import json
+import os
+import sys
+import warnings
+from typing import Optional
+
+import accelerate
+import torch
+from tqdm import tqdm
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from diffsynth.core import OffloadTrainingManager, load_state_dict
+from diffsynth.core.vram.layers import AutoWrappedModule
+from diffsynth.diffusion import (
+    DiffusionTrainingModule,
+    DirectDistillLoss,
+    FlowMatchSFTLoss,
+    ModelLogger,
+    add_general_config,
+    add_video_size_config,
+    launch_data_process_task,
+    launch_training_task,
+)
+from diffsynth.diffusion.runner import (
+    exclude_quantized_params_from_ddp_sync,
+    get_optimizer_class,
+    initialize_deepspeed_gradient_checkpointing,
+    save_training_args,
+)
+from diffsynth.models.model_loader import ModelPool
+from diffsynth.models.wan_video_text_encoder import HuggingfaceTokenizer
+from diffsynth.models.wan_video_vfi import (
+    DEFAULT_VFI_FIXED_PROMPT,
+    encode_wan_prompt_context,
+    expand_wan_dit_for_vfi,
+    extract_patch_embedding_state_dict,
+    load_cached_prompt_context,
+    save_cached_prompt_context,
+)
+from diffsynth.pipelines.wan_video import (
+    ModelConfig,
+    WanVideoPipeline,
+    WanVideoUnit_PromptEmbedder,
+)
+
+from dataset import OpenVidHDVFIDataset
+
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
+def _is_t5_entry(spec: str) -> bool:
+    s = spec.lower()
+    return ("umt5" in s) or ("models_t5" in s) or ("text_encoder" in s)
+
+
+def _apply_wan_common_redirection(model_configs: list[ModelConfig]):
+    redirect_dict = {
+        "models_t5_umt5-xxl-enc-bf16.pth": (
+            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+            "models_t5_umt5-xxl-enc-bf16.safetensors",
+        ),
+        "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth": (
+            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+            "models_clip_open-clip-xlm-roberta-large-vit-huge-14.safetensors",
+        ),
+        "Wan2.1_VAE.pth": (
+            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+            "Wan2.1_VAE.safetensors",
+        ),
+        "Wan2.2_VAE.pth": (
+            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+            "Wan2.2_VAE.safetensors",
+        ),
+    }
+    for cfg in model_configs:
+        if cfg.origin_file_pattern in redirect_dict and cfg.model_id != redirect_dict[cfg.origin_file_pattern][0]:
+            cfg.model_id, cfg.origin_file_pattern = redirect_dict[cfg.origin_file_pattern]
+
+
+def prepare_fixed_prompt_cache_distributed(
+    accelerator: accelerate.Accelerator,
+    args,
+) -> tuple[Optional[torch.Tensor], Optional[str], Optional[str]]:
+    """
+    On an 8x A100 server, when `--use_fixed_prompt` is enabled (default):
+      1. Rank 0 ensures model files are downloaded (preventing 8-rank download race conditions)
+         and computes (or reuses) the fixed prompt UMT5 context tensor `(1, 512, 4096)` ONCE,
+         saving it atomically to `output_path/fixed_prompt_context.pt`.
+      2. After barrier, all 8 ranks load the 4MB cached prompt tensor directly and strip the
+         ~9.5GB UMT5 text encoder from `model_paths` / `model_id_with_origin_paths`, saving
+         ~76GB of redundant CPU/GPU memory and disk I/O across the 8 GPUs.
+    Returns `(cached_prompt_context, filtered_model_paths, filtered_model_id_with_origin_paths)`.
+    """
+    if not args.use_fixed_prompt:
+        # Still serialize downloads on Rank 0 first to avoid multi-process race conditions
+        with accelerator.main_process_first():
+            tmp_helper = DiffusionTrainingModule()
+            cfgs = tmp_helper.parse_model_configs(args.model_paths, args.model_id_with_origin_paths, device="cpu")
+            _apply_wan_common_redirection(cfgs)
+            for c in cfgs:
+                c.download_if_necessary()
+            tok_cfg = (
+                ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
+                if args.tokenizer_path is None
+                else ModelConfig(args.tokenizer_path)
+            )
+            tok_cfg.download_if_necessary()
+        return None, args.model_paths, args.model_id_with_origin_paths
+
+    cache_path = (
+        args.cached_prompt_emb_path
+        if args.cached_prompt_emb_path is not None
+        else os.path.join(args.output_path, "fixed_prompt_context.pt")
+    )
+
+    if accelerator.is_main_process:
+        tmp_helper = DiffusionTrainingModule()
+        all_cfgs = tmp_helper.parse_model_configs(args.model_paths, args.model_id_with_origin_paths, device="cpu")
+        _apply_wan_common_redirection(all_cfgs)
+
+        need_encode = True
+        if os.path.isfile(cache_path):
+            cached_prompt_str, _ = load_cached_prompt_context(cache_path)
+            # Reuse existing cache if user explicitly specified --cached_prompt_emb_path or prompt matches
+            if args.cached_prompt_emb_path is not None or cached_prompt_str == args.fixed_prompt:
+                need_encode = False
+                print(f"[VFI Prompt Cache] Reusing existing cached prompt embedding at `{cache_path}`.")
+
+        # Download non-T5 models on Rank 0 first (and T5 only if encoding is needed)
+        t5_cfg = None
+        for cfg in all_cfgs:
+            pattern_or_path = str(cfg.origin_file_pattern or cfg.path or "")
+            if _is_t5_entry(pattern_or_path):
+                t5_cfg = cfg
+                if need_encode:
+                    cfg.download_if_necessary()
+            else:
+                cfg.download_if_necessary()
+
+        if need_encode:
+            if t5_cfg is None:
+                raise ValueError(
+                    "Cannot compute fixed prompt cache because no UMT5 text encoder was provided in "
+                    "`--model_id_with_origin_paths` or `--model_paths`, and `--cached_prompt_emb_path` does not exist."
+                )
+
+            tok_cfg = (
+                ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
+                if args.tokenizer_path is None
+                else ModelConfig(args.tokenizer_path)
+            )
+            tok_cfg.download_if_necessary()
+            tokenizer = HuggingfaceTokenizer(name=tok_cfg.path, seq_len=512, clean="whitespace")
+
+            encode_device = accelerator.device if torch.cuda.is_available() else "cpu"
+            pool = ModelPool()
+            vram_cfg = t5_cfg.vram_config()
+            vram_cfg["computation_dtype"] = torch.bfloat16
+            vram_cfg["computation_device"] = encode_device
+            pool.auto_load_model(t5_cfg.path, vram_config=vram_cfg)
+            text_encoder = pool.fetch_model("wan_video_text_encoder").to(dtype=torch.bfloat16, device=encode_device)
+
+            context = encode_wan_prompt_context(
+                tokenizer, text_encoder, args.fixed_prompt, out_dtype=torch.bfloat16, out_device="cpu"
+            )
+            tmp_save = cache_path + ".tmp"
+            save_cached_prompt_context(tmp_save, args.fixed_prompt, context)
+            os.replace(tmp_save, cache_path)
+            print(
+                f"[VFI Prompt Cache] Encoded fixed prompt ({len(args.fixed_prompt)} chars) -> shape {tuple(context.shape)} "
+                f"and saved to `{cache_path}`. Releasing UMT5 text encoder."
+            )
+            del text_encoder, pool, tokenizer
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    accelerator.wait_for_everyone()
+    _, cached_context = load_cached_prompt_context(cache_path, dtype=torch.bfloat16, device="cpu")
+
+    # Strip T5 entries so none of the 8 ranks load the 9.5GB UMT5 checkpoint into WanVideoPipeline
+    filtered_model_paths = args.model_paths
+    if filtered_model_paths is not None:
+        raw_paths = json.loads(filtered_model_paths)
+        kept_paths = [p for p in raw_paths if not _is_t5_entry(json.dumps(p))]
+        filtered_model_paths = json.dumps(kept_paths) if len(kept_paths) > 0 else None
+
+    filtered_origin_paths = args.model_id_with_origin_paths
+    if filtered_origin_paths is not None:
+        kept_origins = [s for s in filtered_origin_paths.split(",") if s and not _is_t5_entry(s)]
+        filtered_origin_paths = ",".join(kept_origins) if len(kept_origins) > 0 else None
+
+    return cached_context, filtered_model_paths, filtered_origin_paths
+
+
+class WanVFITrainingModule(DiffusionTrainingModule):
+    """
+    Training module for Wan2.1-T2V-1.3B Video Frame Interpolation (36-channel input, 16-channel output).
+    """
+
+    def __init__(
+        self,
+        model_paths=None,
+        model_id_with_origin_paths=None,
+        tokenizer_path=None,
+        trainable_models=None,
+        lora_base_model=None,
+        lora_target_modules="",
+        lora_rank=32,
+        lora_checkpoint=None,
+        preset_lora_path=None,
+        preset_lora_model=None,
+        use_gradient_checkpointing=True,
+        use_gradient_checkpointing_offload=False,
+        extra_inputs=None,
+        fp8_models=None,
+        offload_models=None,
+        quant_options=None,
+        resume_from_checkpoint=None,
+        remove_prefix_in_ckpt="pipe.dit.",
+        device="cpu",
+        task="sft",
+        max_timestep_boundary=1.0,
+        min_timestep_boundary=0.0,
+        vfi_stride=4,
+        vfi_channel_order="mask_first",
+        tiled=False,
+        tile_size=(30, 52),
+        tile_stride=(15, 26),
+        use_fixed_prompt=True,
+        fixed_prompt=DEFAULT_VFI_FIXED_PROMPT,
+        cached_prompt_context: Optional[torch.Tensor] = None,
+    ):
+        super().__init__()
+        if not use_gradient_checkpointing:
+            warnings.warn(
+                "Gradient checkpointing is disabled. Forcibly enabling gradient checkpointing for 65-frame video training."
+            )
+            use_gradient_checkpointing = True
+
+        model_configs = self.parse_model_configs(
+            model_paths,
+            model_id_with_origin_paths,
+            fp8_models=fp8_models,
+            offload_models=offload_models,
+            quant_options=quant_options,
+            device=device,
+        )
+        # Skip loading tokenizer when fixed prompt context is already pre-cached
+        if use_fixed_prompt and cached_prompt_context is not None:
+            tokenizer_config = None
+        else:
+            tokenizer_config = (
+                ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
+                if tokenizer_path is None
+                else ModelConfig(tokenizer_path)
+            )
+
+        self.pipe = WanVideoPipeline.from_pretrained(
+            torch_dtype=torch.bfloat16,
+            device=device,
+            model_configs=model_configs,
+            tokenizer_config=tokenizer_config,
+        )
+
+        # 1. Expand Wan2.1-T2V-1.3B DiT patch_embedding from 16 -> 36 channels (zero-init on channels 16:36)
+        if self.pipe.dit is not None:
+            expand_wan_dit_for_vfi(self.pipe.dit, in_dim=36)
+
+        # 2. Fixed prompt embedding cache setup
+        self.use_fixed_prompt = use_fixed_prompt
+        self.fixed_prompt = fixed_prompt
+        self.cached_prompt_context = cached_prompt_context
+
+        if use_fixed_prompt:
+            if self.cached_prompt_context is None:
+                if self.pipe.text_encoder is None or self.pipe.tokenizer is None:
+                    raise ValueError(
+                        "`use_fixed_prompt=True` requires either `cached_prompt_context` or a loaded `text_encoder` + `tokenizer`."
+                    )
+                self.cached_prompt_context = encode_wan_prompt_context(
+                    self.pipe.tokenizer,
+                    self.pipe.text_encoder,
+                    fixed_prompt,
+                    out_dtype=torch.bfloat16,
+                    out_device="cpu",
+                )
+            self.pipe.text_encoder = None
+            self.pipe.units = [
+                u for u in self.pipe.units if not isinstance(u, WanVideoUnit_PromptEmbedder)
+            ]
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # 3. Split units if running two-stage `sft:data_process` / `sft:train`
+        self.pipe = self.split_pipeline_units(task, self.pipe, trainable_models, lora_base_model)
+
+        # 4. Resume full checkpoint (after 36-ch expansion so shapes match)
+        self.resume_from_checkpoint(resume_from_checkpoint, remove_prefix_in_ckpt)
+
+        # 5. Switch to training mode (Full or LoRA + unfrozen patch_embedding)
+        self.switch_pipe_to_training_mode(
+            self.pipe,
+            trainable_models,
+            lora_base_model,
+            lora_target_modules,
+            lora_rank,
+            lora_checkpoint=None,
+            preset_lora_path=preset_lora_path,
+            preset_lora_model=preset_lora_model,
+            task=task,
+        )
+        if lora_base_model == "dit" and not task.endswith(":data_process") and self.pipe.dit is not None:
+            # Critical for zero-initialized 16->36 channel expansion: patch_embedding MUST be trainable
+            self.pipe.dit.patch_embedding.requires_grad_(True)
+            for p in self.pipe.dit.patch_embedding.parameters():
+                p.data = p.data.to(self.pipe.torch_dtype)
+            print(
+                "[WanVFITrainingModule] Unfroze `dit.patch_embedding` alongside LoRA adapters so all 36 input channels receive gradients."
+            )
+            if lora_checkpoint is not None:
+                self._load_lora_and_patch_checkpoint(lora_checkpoint)
+
+        self.use_gradient_checkpointing = use_gradient_checkpointing
+        self.use_gradient_checkpointing_offload = use_gradient_checkpointing_offload
+        self.extra_inputs = extra_inputs.split(",") if extra_inputs is not None else []
+        self.fp8_models = fp8_models
+        self.task = task
+        self.vfi_stride = vfi_stride
+        self.vfi_channel_order = vfi_channel_order
+        self.tiled = tiled
+        self.tile_size = tile_size
+        self.tile_stride = tile_stride
+        self.max_timestep_boundary = max_timestep_boundary
+        self.min_timestep_boundary = min_timestep_boundary
+
+        self.task_to_loss = {
+            "sft:data_process": lambda pipe, *args: args,
+            "direct_distill:data_process": lambda pipe, *args: args,
+            "sft": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(
+                pipe, **inputs_shared, **inputs_posi
+            ),
+            "sft:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(
+                pipe, **inputs_shared, **inputs_posi
+            ),
+            "direct_distill": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(
+                pipe, **inputs_shared, **inputs_posi
+            ),
+            "direct_distill:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(
+                pipe, **inputs_shared, **inputs_posi
+            ),
+        }
+
+    def _load_lora_and_patch_checkpoint(self, lora_checkpoint):
+        raw_sd = load_state_dict(lora_checkpoint) if isinstance(lora_checkpoint, str) else lora_checkpoint
+        patch_sd = extract_patch_embedding_state_dict(raw_sd)
+        if len(patch_sd) > 0:
+            target_conv = (
+                self.pipe.dit.patch_embedding.module
+                if isinstance(self.pipe.dit.patch_embedding, AutoWrappedModule)
+                else self.pipe.dit.patch_embedding
+            )
+            patch_sd = {
+                k: v.to(device=target_conv.weight.device, dtype=target_conv.weight.dtype)
+                for k, v in patch_sd.items()
+            }
+            target_conv.load_state_dict(patch_sd, strict=False)
+            print(f"[WanVFITrainingModule] Restored `patch_embedding` from `{lora_checkpoint}`.")
+
+        lora_loader = self.pipe.lora_loader(torch_dtype=self.pipe.torch_dtype, device=self.pipe.device)
+        lora_sd = lora_loader.convert_state_dict(raw_sd)
+        lora_sd = self.mapping_lora_state_dict(lora_sd)
+        load_result = self.pipe.dit.load_state_dict(lora_sd, strict=False)
+        print(f"[WanVFITrainingModule] Loaded {len(lora_sd)} LoRA tensors from `{lora_checkpoint}`.")
+        if len(load_result[1]) > 0:
+            print(f"Warning: unexpected LoRA keys: {load_result[1]}")
+
+    def get_pipeline_inputs(self, data: dict):
+        gt_video = data["video"]
+        vfi_video = data.get("vfi_video")
+        if vfi_video is None:
+            vfi_video = gt_video[::self.vfi_stride]
+
+        inputs_posi = {"prompt": data.get("prompt", self.fixed_prompt if self.use_fixed_prompt else "")}
+        if "context" in data:
+            inputs_posi["context"] = data["context"]
+        elif self.cached_prompt_context is not None:
+            inputs_posi["context"] = self.cached_prompt_context
+
+        inputs_nega = {}
+        inputs_shared = {
+            "input_video": gt_video,
+            "vfi_video": vfi_video,
+            "vfi_stride": self.vfi_stride,
+            "vfi_channel_order": self.vfi_channel_order,
+            "height": gt_video[0].size[1],
+            "width": gt_video[0].size[0],
+            "num_frames": len(gt_video),
+            "cfg_scale": 1,
+            "tiled": self.tiled,
+            "tile_size": self.tile_size,
+            "tile_stride": self.tile_stride,
+            "rand_device": self.pipe.device,
+            "use_gradient_checkpointing": self.use_gradient_checkpointing,
+            "use_gradient_checkpointing_offload": self.use_gradient_checkpointing_offload,
+            "cfg_merge": False,
+            "vace_scale": 1,
+            "max_timestep_boundary": self.max_timestep_boundary,
+            "min_timestep_boundary": self.min_timestep_boundary,
+        }
+        inputs_shared = self.parse_extra_inputs(data, self.extra_inputs, inputs_shared)
+        return inputs_shared, inputs_posi, inputs_nega
+
+    def forward(self, data, inputs=None):
+        if inputs is None:
+            inputs = self.get_pipeline_inputs(data)
+        inputs = self.transfer_data_to_device(inputs, self.pipe.device, self.pipe.torch_dtype)
+        for unit in self.pipe.units:
+            inputs = self.pipe.unit_runner(unit, self.pipe, *inputs)
+        loss = self.task_to_loss[self.task](self.pipe, *inputs)
+        return loss
+
+
+def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
+    if args.max_train_steps is None:
+        return launch_training_task(accelerator, dataset, model, model_logger, args=args)
+
+    if accelerator.is_main_process:
+        save_training_args(args)
+
+    optimizer_class = get_optimizer_class(args.customized_optimizer)
+    optimizer = optimizer_class(
+        model.trainable_modules(), lr=args.learning_rate, weight_decay=args.weight_decay
+    )
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda s: min(1.0, (s + 1) / max(1, args.warm_up_steps))
+    )
+    dataloader = torch.utils.data.DataLoader(
+        dataset, shuffle=True, collate_fn=lambda x: x[0], num_workers=args.dataset_num_workers
+    )
+
+    if args.enable_model_cpu_offload:
+        optimizer, dataloader = accelerator.prepare(optimizer, dataloader)
+        model.pipe.device = accelerator.device
+        offload_manager = OffloadTrainingManager(
+            model,
+            accelerator.device,
+            args.enable_optimizer_cpu_offload,
+            args.cpu_offload_split_threshold,
+        )
+    else:
+        model.to(device=accelerator.device)
+        exclude_quantized_params_from_ddp_sync(accelerator, model)
+        model, optimizer, dataloader = accelerator.prepare(model, optimizer, dataloader)
+
+    initialize_deepspeed_gradient_checkpointing(accelerator)
+    completed_updates = 0
+    stopped_early = False
+    for epoch_id in range(args.num_epochs):
+        for data in tqdm(dataloader, desc=f"Epoch {epoch_id}", disable=not accelerator.is_local_main_process):
+            with accelerator.accumulate(model):
+                loss = model({}, inputs=data) if dataset.load_from_cache else model(data)
+                accelerator.backward(loss)
+                if args.enable_model_cpu_offload:
+                    offload_manager.after_backward()
+                optimizer.step()
+                if accelerator.sync_gradients and not getattr(optimizer, "step_was_skipped", False):
+                    scheduler.step()
+                    completed_updates += 1
+                optimizer.zero_grad()
+                model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
+            if completed_updates >= args.max_train_steps:
+                stopped_early = True
+                break
+        if stopped_early:
+            break
+        if args.save_steps is None:
+            model_logger.on_epoch_end(accelerator, model, epoch_id)
+
+    if stopped_early and (args.save_steps is None or model_logger.num_steps % args.save_steps != 0):
+        model_logger.save_model(accelerator, model, f"step-{model_logger.num_steps}.safetensors")
+    model_logger.on_training_end(accelerator, model, args.save_steps)
+
+
+def wan_vfi_parser():
+    parser = argparse.ArgumentParser(description="Wan2.1-T2V-1.3B Video Frame Interpolation (VFI) training script (480p, 8x A100 ready).")
+    parser = add_general_config(parser)
+    parser = add_video_size_config(parser)
+    # Defaults tailored for 480p (480 x 832) 65-frame 4x VFI on 8x A100
+    parser.set_defaults(
+        height=480,
+        width=832,
+        num_frames=65,
+        max_pixels=480 * 832,
+        use_gradient_checkpointing=True,
+        remove_prefix_in_ckpt="pipe.dit.",
+    )
+    parser.add_argument("--tokenizer_path", type=str, default=None, help="Local path to UMT5 tokenizer.")
+    parser.add_argument("--max_timestep_boundary", type=float, default=1.0, help="Max timestep boundary.")
+    parser.add_argument("--min_timestep_boundary", type=float, default=0.0, help="Min timestep boundary.")
+    parser.add_argument("--initialize_model_on_cpu", default=False, action="store_true", help="Initialize models on CPU before moving to GPU.")
+
+    # VFI & OpenVidHD arguments
+    parser.add_argument("--vfi_stride", type=int, default=4, help="Temporal subsampling stride for low-FPS keyframes (default: 4 -> 65f GT / 17f input).")
+    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="mask_first", help="Channel order inside 20-ch `y`: `mask_first` ([mask(4), z_cond(16)]) or `latent_first` ([z_cond(16), mask(4)]).")
+    parser.add_argument("--video_key", type=str, default="video", help="Column/field name for video file path in metadata.")
+    parser.add_argument("--prompt_key", type=str, default=None, help="Column/field name for text prompt/caption when `--use_dataset_caption` is enabled.")
+
+    # Fixed prompt caching (enabled by default; saves ~9.5GB T5 VRAM per GPU and 8x startup overhead)
+    parser.add_argument("--use_dataset_caption", dest="use_fixed_prompt", action="store_false", default=True, help="Disable fixed prompt caching and encode per-video captions from metadata with UMT5 online.")
+    parser.add_argument("--fixed_prompt", type=str, default=DEFAULT_VFI_FIXED_PROMPT, help="Fixed text prompt whose UMT5 embedding is cached across all VFI training steps.")
+    parser.add_argument("--cached_prompt_emb_path", type=str, default=None, help="Optional path to save/load pre-encoded fixed prompt embedding `.pt` (defaults to `<output_path>/fixed_prompt_context.pt`).")
+    parser.add_argument("--prompt_drop_prob", type=float, default=0.1, help="Caption drop probability when `--use_dataset_caption` is used.")
+
+    parser.add_argument("--disable_random_temporal_crop", default=False, action="store_true", help="Always sample from frame 0 instead of random temporal window.")
+    parser.add_argument("--temporal_sample_stride", type=int, default=1, help="Raw video frame step when sampling GT clips (default: 1).")
+    parser.add_argument("--decord_num_threads", type=int, default=1, help="Threads per Decord VideoReader worker (default: 1 to avoid CPU oversubscription across 8 GPUs).")
+    parser.add_argument("--max_data_items", type=int, default=None, help="Optional cap on dataset length for debugging/pilot runs.")
+    parser.add_argument("--max_train_steps", type=int, default=None, help="Optional max optimizer update steps before stopping.")
+
+    # VAE tiling: disabled by default at 480p on A100 for fast single-pass GPU encoding (enable via --tiled if high-res)
+    parser.add_argument("--tiled", default=False, action="store_true", help="Enable spatial tiled VAE encoding (not needed at 480p on A100; recommended only for >=1080p).")
+    parser.add_argument("--tile_size_h", type=int, default=30, help="VAE tile height in latent space.")
+    parser.add_argument("--tile_size_w", type=int, default=52, help="VAE tile width in latent space.")
+    parser.add_argument("--tile_stride_h", type=int, default=15, help="VAE tile vertical stride in latent space.")
+    parser.add_argument("--tile_stride_w", type=int, default=26, help="VAE tile horizontal stride in latent space.")
+    return parser
+
+
+if __name__ == "__main__":
+    parser = wan_vfi_parser()
+    args = parser.parse_args()
+
+    accelerator = accelerate.Accelerator(
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        kwargs_handlers=[
+            accelerate.DistributedDataParallelKwargs(find_unused_parameters=args.find_unused_parameters)
+        ],
+    )
+    if torch.cuda.is_available():
+        torch.cuda.set_device(accelerator.local_process_index)
+
+    cached_prompt_context, filtered_model_paths, filtered_origin_paths = prepare_fixed_prompt_cache_distributed(
+        accelerator, args
+    )
+
+    dataset = OpenVidHDVFIDataset(
+        base_path=args.dataset_base_path,
+        metadata_path=args.dataset_metadata_path,
+        repeat=args.dataset_repeat,
+        num_frames=args.num_frames,
+        vfi_stride=args.vfi_stride,
+        height=args.height,
+        width=args.width,
+        max_pixels=args.max_pixels,
+        min_pixels=args.min_pixels,
+        video_key=args.video_key,
+        prompt_key=args.prompt_key,
+        random_temporal_crop=(not args.disable_random_temporal_crop) and (not args.task.endswith(":data_process")),
+        temporal_sample_stride=args.temporal_sample_stride,
+        use_fixed_prompt=args.use_fixed_prompt,
+        fixed_prompt=args.fixed_prompt,
+        prompt_drop_prob=args.prompt_drop_prob,
+        max_data_items=args.max_data_items,
+        decord_num_threads=args.decord_num_threads,
+    )
+    model = WanVFITrainingModule(
+        model_paths=filtered_model_paths,
+        model_id_with_origin_paths=filtered_origin_paths,
+        tokenizer_path=args.tokenizer_path,
+        trainable_models=args.trainable_models,
+        lora_base_model=args.lora_base_model,
+        lora_target_modules=args.lora_target_modules,
+        lora_rank=args.lora_rank,
+        lora_checkpoint=args.lora_checkpoint,
+        preset_lora_path=args.preset_lora_path,
+        preset_lora_model=args.preset_lora_model,
+        use_gradient_checkpointing=args.use_gradient_checkpointing,
+        use_gradient_checkpointing_offload=args.use_gradient_checkpointing_offload,
+        extra_inputs=args.extra_inputs,
+        fp8_models=args.fp8_models,
+        offload_models=args.offload_models,
+        quant_options=args.quant_options,
+        resume_from_checkpoint=args.resume_from_checkpoint,
+        remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
+        task=args.task,
+        device="cpu" if (args.initialize_model_on_cpu or args.enable_model_cpu_offload) else accelerator.device,
+        max_timestep_boundary=args.max_timestep_boundary,
+        min_timestep_boundary=args.min_timestep_boundary,
+        vfi_stride=args.vfi_stride,
+        vfi_channel_order=args.vfi_channel_order,
+        tiled=args.tiled,
+        tile_size=(args.tile_size_h, args.tile_size_w),
+        tile_stride=(args.tile_stride_h, args.tile_stride_w),
+        use_fixed_prompt=args.use_fixed_prompt,
+        fixed_prompt=args.fixed_prompt,
+        cached_prompt_context=cached_prompt_context,
+    )
+    model_logger = ModelLogger(
+        args.output_path,
+        remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
+        enable_tensorboard_log=args.enable_tensorboard_log,
+        enable_swanlab_log=args.enable_swanlab_log,
+        swanlab_project=args.swanlab_project,
+        enable_wandb_log=args.enable_wandb_log,
+        wandb_project=args.wandb_project,
+        enable_csv_log=args.enable_csv_log,
+    )
+    launcher_map = {
+        "sft:data_process": launch_data_process_task,
+        "direct_distill:data_process": launch_data_process_task,
+        "sft": launch_vfi_training_task,
+        "sft:train": launch_vfi_training_task,
+        "direct_distill": launch_vfi_training_task,
+        "direct_distill:train": launch_vfi_training_task,
+    }
+    launcher_map[args.task](accelerator, dataset, model, model_logger, args=args)
