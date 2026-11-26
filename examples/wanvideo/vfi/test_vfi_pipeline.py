@@ -108,12 +108,16 @@ def test_registered_model_hash():
 
 
 def _make_mini_wan_dit(in_dim=16):
+    # WanModel 3D RoPE (`precompute_freqs_cis_3d`) splits `head_dim` into
+    # (head_dim - 2 * (head_dim // 3), head_dim // 3, head_dim // 3),
+    # so `head_dim // 3` must be even (e.g., head_dim=24 -> 8+8+8, matching
+    # real Wan2.1-1.3B where head_dim=128 -> 44+42+42).
     return WanModel(
         has_image_input=False,
         patch_size=(1, 2, 2),
         in_dim=in_dim,
-        dim=64,
-        ffn_dim=128,
+        dim=96,
+        ffn_dim=192,
         freq_dim=32,
         text_dim=64,
         out_dim=16,
