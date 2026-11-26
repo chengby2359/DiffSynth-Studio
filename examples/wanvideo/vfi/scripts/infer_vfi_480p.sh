@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Wan2.1-T2V-1.3B 4x VFI 480p Inference Launch Script (Single Video or Multi-GPU Folder)
+#
+# Usage examples:
+#   1) Interpolate a folder of low-FPS videos across 8 A100 GPUs (saves `<stem>_input_low.mp4` and `<stem>_vfi.mp4`):
+#      INPUT_PATH=/path/to/low_fps_folder DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
+#      bash examples/wanvideo/vfi/scripts/infer_vfi_480p.sh
+#
+#   2) Interpolate a single low-FPS video (automatically runs on 1 GPU):
+#      INPUT_PATH=/path/to/demo_low.mp4 DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
+#      bash examples/wanvideo/vfi/scripts/infer_vfi_480p.sh
+#
+#   3) Evaluate on a folder (or single file) of high-FPS GT videos across 8 A100 GPUs
+#      (saves `<stem>_input_low.mp4`, `<stem>_vfi.mp4`, `<stem>_gt.mp4`, and `summary_metrics.json`):
+#      MODE=gt INPUT_PATH=/path/to/gt_val_folder DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
+#      bash examples/wanvideo/vfi/scripts/infer_vfi_480p.sh
+
+MODE="${MODE:-low_fps}"                       # "low_fps" (default) or "gt"
+INPUT_PATH="${INPUT_PATH:?Please set INPUT_PATH to a video file or folder path}"
+OUTPUT_DIR="${OUTPUT_DIR:-./outputs/vfi_480p}"
+NUM_GPUS="${NUM_GPUS:-8}"
+
+DIT_CKPT="${DIT_CKPT:-}"                      # Path to full-finetuned 36-ch DiT .safetensors
+LORA_CKPT="${LORA_CKPT:-}"                    # Or path to LoRA + patch_embedding .safetensors
+PROMPT_CACHE="${PROMPT_CACHE:-}"              # Optional explicit path to fixed_prompt_context.pt
+
+HEIGHT="${HEIGHT:-480}"
+WIDTH="${WIDTH:-832}"
+VFI_STRIDE="${VFI_STRIDE:-4}"
+NUM_STEPS="${NUM_STEPS:-50}"
+CFG_SCALE="${CFG_SCALE:-1.0}"
+SEED="${SEED:-0}"
+
+EXTRA_ARGS=()
+if [[ "${MODE}" == "gt" ]]; then
+  EXTRA_ARGS+=(--gt_video "${INPUT_PATH}" --num_gt_frames "${NUM_GT_FRAMES:-65}")
+else
+  EXTRA_ARGS+=(--input_video "${INPUT_PATH}")
+fi
+
+if [[ -n "${DIT_CKPT}" ]]; then
+  EXTRA_ARGS+=(--dit_checkpoint "${DIT_CKPT}")
+fi
+if [[ -n "${LORA_CKPT}" ]]; then
+  EXTRA_ARGS+=(--lora_checkpoint "${LORA_CKPT}")
+fi
+if [[ -n "${PROMPT_CACHE}" ]]; then
+  EXTRA_ARGS+=(--cached_prompt_emb_path "${PROMPT_CACHE}")
+fi
+
+# Automatically use multi-GPU `torchrun` when INPUT_PATH is a directory and NUM_GPUS > 1;
+# use single-process `python` when INPUT_PATH is a single video file.
+if [[ -d "${INPUT_PATH}" && "${NUM_GPUS}" -gt 1 ]]; then
+  LAUNCHER=(torchrun --standalone --nproc_per_node="${NUM_GPUS}")
+else
+  LAUNCHER=(python)
+fi
+
+"${LAUNCHER[@]}" examples/wanvideo/vfi/infer_vfi.py \
+  "${EXTRA_ARGS[@]}" \
+  --output_dir "${OUTPUT_DIR}" \
+  --spatial_mode resize_crop \
+  --height "${HEIGHT}" \
+  --width "${WIDTH}" \
+  --vfi_stride "${VFI_STRIDE}" \
+  --num_inference_steps "${NUM_STEPS}" \
+  --cfg_scale "${CFG_SCALE}" \
+  --seed "${SEED}" \
+  "$@"

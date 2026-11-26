@@ -1,15 +1,19 @@
 import argparse
+import datetime
 import json
 import math
 import os
 import sys
+import traceback
 from typing import Optional
 
 import imageio
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from PIL import Image
+from tqdm import tqdm
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 if REPO_ROOT not in sys.path:
@@ -33,6 +37,9 @@ from diffsynth.pipelines.wan_video import (
 )
 from diffsynth.utils.data import save_video
 
+VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv")
+GENERATED_SUFFIXES = ("_vfi", "_input_low", "_gt", "_compare")
+
 
 class WanVideoUnit_CachedPromptEmbedder(PipelineUnit):
     """
@@ -51,6 +58,123 @@ class WanVideoUnit_CachedPromptEmbedder(PipelineUnit):
 
     def process(self, pipe: WanVideoPipeline, prompt, positive) -> dict:
         return {"context": self.cached_context.to(device=pipe.device, dtype=pipe.torch_dtype)}
+
+
+def init_distributed_context(args) -> tuple[bool, int, int, int]:
+    """
+    Detect `torchrun` / `accelerate launch` environment variables and initialize process group
+    for multi-GPU data-parallel video sharding.
+    Returns `(is_distributed, rank, world_size, local_rank)`.
+    """
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+    if world_size > 1:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+            backend = "nccl"
+        else:
+            backend = "gloo"
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend=backend,
+                timeout=datetime.timedelta(hours=4),
+            )
+        return True, rank, world_size, local_rank
+    return False, 0, 1, 0
+
+
+def discover_video_tasks(target_path: str, output_dir: str) -> list[tuple[str, str]]:
+    """
+    Accept either a single video file or a directory of videos (recursively scanned in sorted order).
+    Returns a deterministic list of `(abs_input_video_path, relative_output_stem)`.
+    """
+    abs_target = os.path.abspath(target_path)
+    abs_out_dir = os.path.abspath(output_dir)
+
+    if os.path.isfile(abs_target):
+        stem = os.path.splitext(os.path.basename(abs_target))[0]
+        return [(abs_target, stem)]
+
+    if not os.path.isdir(abs_target):
+        raise FileNotFoundError(f"Input path does not exist: `{target_path}`")
+
+    tasks: list[tuple[str, str]] = []
+    for root, dirs, files in os.walk(abs_target):
+        dirs.sort()
+        files.sort()
+        abs_root = os.path.abspath(root)
+        # Do not recurse into output_dir if it is nested inside target_path
+        if abs_out_dir != abs_target and (
+            abs_root == abs_out_dir or abs_root.startswith(abs_out_dir + os.sep)
+        ):
+            continue
+
+        for fname in files:
+            stem, ext = os.path.splitext(fname)
+            if ext.lower() not in VIDEO_EXTENSIONS:
+                continue
+            # Avoid re-ingesting previously saved outputs if input_dir == output_dir
+            if abs_root == abs_out_dir and stem.endswith(GENERATED_SUFFIXES):
+                continue
+            full_path = os.path.join(abs_root, fname)
+            rel_dir = os.path.relpath(abs_root, abs_target)
+            rel_stem = stem if rel_dir == "." else os.path.join(rel_dir, stem)
+            tasks.append((full_path, rel_stem))
+
+    if len(tasks) == 0:
+        raise ValueError(f"No video files ({VIDEO_EXTENSIONS}) found in directory `{target_path}`.")
+    return tasks
+
+
+def resolve_output_dir_and_override_stem(args, is_single_file: bool) -> tuple[str, Optional[str]]:
+    """
+    Resolve output directory from `--output_dir` or legacy `--output_path`.
+    If `--output_path` ends with a video extension (e.g. `.mp4`) in single-file mode,
+    use its parent directory and file stem.
+    """
+    if args.output_path is not None:
+        base, ext = os.path.splitext(args.output_path)
+        if ext.lower() in VIDEO_EXTENSIONS and is_single_file:
+            out_dir = os.path.dirname(os.path.abspath(args.output_path)) or "."
+            stem_override = os.path.basename(base)
+            return out_dir, stem_override
+        return args.output_path, None
+    return args.output_dir, None
+
+
+def save_video_silent(frames: list[Image.Image], save_path: str, fps: float, quality: int = 7):
+    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+    safe_fps = max(float(fps), 0.5)
+    writer = imageio.get_writer(save_path, fps=safe_fps, quality=quality)
+    try:
+        for frame in frames:
+            writer.append_data(np.asarray(frame))
+    finally:
+        writer.close()
+
+
+def build_side_by_side_frames(
+    low_fps_frames: list[Image.Image],
+    pred_frames: list[Image.Image],
+    vfi_stride: int = 4,
+    gt_frames: Optional[list[Image.Image]] = None,
+) -> list[Image.Image]:
+    """
+    Horizontally concatenate `[Low-FPS Input (sample-and-hold) | VFI Output | (Optional GT)]`
+    at exact matching frame count for side-by-side playback comparison.
+    """
+    n_total = len(pred_frames) if gt_frames is None else min(len(pred_frames), len(gt_frames))
+    concat_frames: list[Image.Image] = []
+    for t in range(n_total):
+        low_idx = min(t // vfi_stride, len(low_fps_frames) - 1)
+        panels = [np.asarray(low_fps_frames[low_idx]), np.asarray(pred_frames[t])]
+        if gt_frames is not None:
+            panels.append(np.asarray(gt_frames[t]))
+        concat_frames.append(Image.fromarray(np.concatenate(panels, axis=1)))
+    return concat_frames
 
 
 def read_video_frames(video_path: str, max_frames: Optional[int] = None) -> tuple[list[Image.Image], float]:
@@ -101,6 +225,27 @@ def unpad_frames(frames: list[Image.Image], pads: tuple[int, int, int, int]) -> 
         img.crop((pad_left, pad_top, w - pad_right, h - pad_bottom))
         for img in frames
     ]
+
+
+def preprocess_spatial_frames(
+    frames: list[Image.Image],
+    args,
+) -> tuple[list[Image.Image], tuple[int, int, int, int]]:
+    """
+    Convert input frames to the inference spatial resolution:
+      - `resize_crop` (default 480p: 480x832): center-crop & resize to `(args.height, args.width)`.
+      - `pad`: reflect-pad native resolution to multiples of 16, returning `pads` to crop back after decode.
+    """
+    if args.spatial_mode == "pad":
+        return pad_frames_to_multiple_of_16(frames)
+    cropper = ImageCropAndResize(
+        height=args.height,
+        width=args.width,
+        max_pixels=args.height * args.width,
+        height_division_factor=16,
+        width_division_factor=16,
+    )
+    return [cropper(f) for f in frames], (0, 0, 0, 0)
 
 
 def compute_psnr(img1: np.ndarray, img2: np.ndarray) -> float:
@@ -178,21 +323,16 @@ def evaluate_vfi_predictions(
     }
 
 
-def _resolve_cached_prompt_context(args) -> Optional[torch.Tensor]:
-    """
-    Use pre-cached prompt embedding (skipping 9.5GB UMT5 load) if:
-      1) `--cached_prompt_emb_path` is explicitly provided (with `cfg_scale == 1.0`), OR
-      2) `cfg_scale == 1.0` and a sibling `fixed_prompt_context.pt` exists next to `--dit_checkpoint`
-         or `--lora_checkpoint` whose saved prompt matches `args.prompt`.
-    """
+def _resolve_cached_prompt_context(args, rank: int = 0) -> Optional[torch.Tensor]:
     if args.cfg_scale != 1.0:
-        if args.cached_prompt_emb_path is not None:
+        if args.cached_prompt_emb_path is not None and rank == 0:
             print("[VFI] Note: `--cfg_scale != 1.0` requires negative prompt encoding; loading UMT5 text encoder.")
         return None
 
     if args.cached_prompt_emb_path is not None:
         _, ctx = load_cached_prompt_context(args.cached_prompt_emb_path, dtype=torch.bfloat16, device="cpu")
-        print(f"[VFI] Loaded cached prompt embedding from `{args.cached_prompt_emb_path}` (skipping UMT5 load).")
+        if rank == 0:
+            print(f"[VFI] Loaded cached prompt embedding from `{args.cached_prompt_emb_path}` (skipping UMT5 load).")
         return ctx
 
     for ckpt_arg in (args.dit_checkpoint, args.lora_checkpoint):
@@ -201,12 +341,13 @@ def _resolve_cached_prompt_context(args) -> Optional[torch.Tensor]:
             if os.path.isfile(sibling):
                 saved_prompt, ctx = load_cached_prompt_context(sibling, dtype=torch.bfloat16, device="cpu")
                 if saved_prompt == args.prompt:
-                    print(f"[VFI] Auto-detected matching `fixed_prompt_context.pt` at `{sibling}` (skipping UMT5 load).")
+                    if rank == 0:
+                        print(f"[VFI] Auto-detected matching `fixed_prompt_context.pt` at `{sibling}` (skipping UMT5 load).")
                     return ctx
     return None
 
 
-def build_vfi_pipeline(args) -> WanVideoPipeline:
+def _prepare_model_configs_for_inference(args, cached_context: Optional[torch.Tensor]):
     vram_kwargs = {}
     if args.low_vram:
         vram_kwargs = {
@@ -220,9 +361,6 @@ def build_vfi_pipeline(args) -> WanVideoPipeline:
             "computation_device": args.device,
         }
 
-    cached_context = _resolve_cached_prompt_context(args)
-
-    # Check if `dit_checkpoint` can be directly auto-loaded via registered 36-ch model_hash
     direct_36ch_ckpt = False
     if args.dit_checkpoint is not None:
         keys_dict = load_keys_dict(args.dit_checkpoint)
@@ -273,6 +411,41 @@ def build_vfi_pipeline(args) -> WanVideoPipeline:
     else:
         tokenizer_config = ModelConfig(model_id=args.base_model_id, origin_file_pattern="google/umt5-xxl/")
 
+    return model_configs, tokenizer_config, direct_36ch_ckpt
+
+
+def predownload_on_main_rank_if_distributed(args, is_distributed: bool, rank: int):
+    """
+    Ensure Rank 0 downloads any missing ModelScope files before Ranks 1..N-1 load from local cache.
+    """
+    if not is_distributed:
+        return
+    if rank == 0:
+        cached_ctx = _resolve_cached_prompt_context(args, rank=0)
+        cfgs, tok_cfg, _ = _prepare_model_configs_for_inference(args, cached_ctx)
+        redirect_dict = {
+            "models_t5_umt5-xxl-enc-bf16.pth": (
+                "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+                "models_t5_umt5-xxl-enc-bf16.safetensors",
+            ),
+            "Wan2.1_VAE.pth": (
+                "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+                "Wan2.1_VAE.safetensors",
+            ),
+        }
+        for c in cfgs:
+            if c.origin_file_pattern in redirect_dict and c.model_id != redirect_dict[c.origin_file_pattern][0]:
+                c.model_id, c.origin_file_pattern = redirect_dict[c.origin_file_pattern]
+            c.download_if_necessary()
+        if tok_cfg is not None:
+            tok_cfg.download_if_necessary()
+    dist.barrier()
+
+
+def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
+    cached_context = _resolve_cached_prompt_context(args, rank=rank)
+    model_configs, tokenizer_config, direct_36ch_ckpt = _prepare_model_configs_for_inference(args, cached_context)
+
     pipe = WanVideoPipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
         device=args.device,
@@ -298,7 +471,8 @@ def build_vfi_pipeline(args) -> WanVideoPipeline:
             for k, v in state_dict.items()
         }
         pipe.dit.load_state_dict(cleaned, strict=True)
-        print(f"[VFI] Loaded full 36-channel DiT checkpoint from `{args.dit_checkpoint}`.")
+        if rank == 0:
+            print(f"[VFI] Loaded full 36-channel DiT checkpoint from `{args.dit_checkpoint}`.")
 
     if args.lora_checkpoint is not None:
         load_vfi_lora_and_patch_embedding(
@@ -306,31 +480,26 @@ def build_vfi_pipeline(args) -> WanVideoPipeline:
             checkpoint=args.lora_checkpoint,
             alpha=args.lora_alpha,
             in_dim=36,
+            verbose=(1 if rank == 0 else 0),
         )
 
     return pipe
 
 
-def run_vfi_inference(
+def run_vfi_inference_preprocessed(
     pipe: WanVideoPipeline,
-    low_fps_frames: list[Image.Image],
+    proc_frames: list[Image.Image],
+    pads: tuple[int, int, int, int],
     args,
+    show_progress: bool = True,
 ) -> list[Image.Image]:
-    if args.spatial_mode == "pad":
-        proc_frames, pads = pad_frames_to_multiple_of_16(low_fps_frames)
-    else:
-        cropper = ImageCropAndResize(
-            height=args.height,
-            width=args.width,
-            max_pixels=args.height * args.width,
-            height_division_factor=16,
-            width_division_factor=16,
-        )
-        proc_frames = [cropper(f) for f in low_fps_frames]
-        pads = (0, 0, 0, 0)
-
+    """
+    Run VFI denoising & decoding on spatially preprocessed low-FPS frames `proc_frames`,
+    supporting chunked sliding-window inference for long videos.
+    """
     w_proc, h_proc = proc_frames[0].size
     chunk_size = args.chunk_low_frames
+    pbar = tqdm if show_progress else (lambda x: x)
 
     if chunk_size is None or chunk_size <= 0 or len(proc_frames) <= chunk_size:
         out_frames = pipe(
@@ -348,6 +517,7 @@ def run_vfi_inference(
             tiled=args.tiled,
             tile_size=(args.tile_size_h, args.tile_size_w),
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
+            progress_bar_cmd=pbar,
         )
         return unpad_frames(out_frames, pads)
 
@@ -360,7 +530,6 @@ def run_vfi_inference(
     while start < len(proc_frames) - 1:
         end = min(start + chunk_size, len(proc_frames))
         sub_low = proc_frames[start:end]
-        print(f"[VFI] Interpolating chunk {chunk_idx}: low-FPS frames [{start}..{end - 1}] ({len(sub_low)} frames)")
         sub_out = pipe(
             prompt=args.prompt,
             negative_prompt=args.negative_prompt,
@@ -376,6 +545,7 @@ def run_vfi_inference(
             tiled=args.tiled,
             tile_size=(args.tile_size_h, args.tile_size_w),
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
+            progress_bar_cmd=pbar,
         )
         sub_out = unpad_frames(sub_out, pads)
         if chunk_idx == 0:
@@ -390,15 +560,202 @@ def run_vfi_inference(
     return merged_frames
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="Wan2.1-T2V-1.3B Video Frame Interpolation (VFI) 480p inference & evaluation.")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--input_video", type=str, help="Path to a low-FPS input video to interpolate.")
-    group.add_argument("--gt_video", type=str, help="Path to a high-FPS ground-truth video (subsamples [::vfi_stride] and evaluates PSNR/SSIM).")
+def run_vfi_inference(
+    pipe: WanVideoPipeline,
+    low_fps_frames: list[Image.Image],
+    args,
+    show_progress: bool = True,
+) -> list[Image.Image]:
+    proc_frames, pads = preprocess_spatial_frames(low_fps_frames, args)
+    return run_vfi_inference_preprocessed(pipe, proc_frames, pads, args, show_progress=show_progress)
 
-    parser.add_argument("--output_path", type=str, default="output_vfi_480p.mp4", help="Output video save path.")
-    parser.add_argument("--metrics_output", type=str, default=None, help="Optional JSON file path to save quantitative metrics in --gt_video mode.")
-    parser.add_argument("--num_gt_frames", type=int, default=65, help="Max GT frames to load in --gt_video mode (set <=0 to load entire video).")
+
+def process_single_low_fps_video(
+    pipe: WanVideoPipeline,
+    video_path: str,
+    out_prefix: str,
+    args,
+    rank_tag: str,
+    show_progress: bool,
+):
+    vfi_out_path = f"{out_prefix}_vfi.mp4"
+    low_out_path = f"{out_prefix}_input_low.mp4"
+
+    if args.skip_existing and os.path.isfile(vfi_out_path) and os.path.getsize(vfi_out_path) > 0:
+        print(f"{rank_tag} Skipping existing `{vfi_out_path}`.")
+        return
+
+    raw_low_frames, in_fps = read_video_frames(video_path)
+    if len(raw_low_frames) < 2:
+        raise ValueError(f"Video `{video_path}` has {len(raw_low_frames)} frames (< 2).")
+
+    proc_low_frames, pads = preprocess_spatial_frames(raw_low_frames, args)
+    effective_low_frames = unpad_frames(proc_low_frames, pads)
+
+    pred_frames = run_vfi_inference_preprocessed(
+        pipe, proc_low_frames, pads, args, show_progress=show_progress
+    )
+    if args.replace_keyframes:
+        for k_idx, src_frame in enumerate(effective_low_frames):
+            out_idx = k_idx * args.vfi_stride
+            if out_idx < len(pred_frames) and src_frame.size == pred_frames[out_idx].size:
+                pred_frames[out_idx] = src_frame
+
+    out_fps = args.output_fps if args.output_fps is not None else in_fps * args.vfi_stride
+    low_save_fps = out_fps / args.vfi_stride
+
+    save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
+    if args.save_inputs:
+        save_video_silent(effective_low_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
+    if args.save_side_by_side:
+        cmp_frames = build_side_by_side_frames(effective_low_frames, pred_frames, vfi_stride=args.vfi_stride)
+        save_video_silent(cmp_frames, f"{out_prefix}_compare.mp4", fps=out_fps, quality=args.video_quality)
+
+    print(
+        f"{rank_tag} Done `{os.path.basename(video_path)}` -> "
+        f"vfi: {len(pred_frames)}f@{out_fps:.2f}fps, input_low: {len(effective_low_frames)}f@{low_save_fps:.2f}fps, "
+        f"size={pred_frames[0].size}"
+    )
+
+
+def process_single_gt_video(
+    pipe: WanVideoPipeline,
+    video_path: str,
+    out_prefix: str,
+    rel_stem: str,
+    args,
+    rank_tag: str,
+    show_progress: bool,
+) -> Optional[dict]:
+    vfi_out_path = f"{out_prefix}_vfi.mp4"
+    low_out_path = f"{out_prefix}_input_low.mp4"
+    gt_out_path = f"{out_prefix}_gt.mp4"
+    per_video_metric_path = f"{out_prefix}_metrics.json"
+
+    if args.skip_existing and os.path.isfile(vfi_out_path) and os.path.isfile(per_video_metric_path):
+        with open(per_video_metric_path, "r", encoding="utf-8") as f:
+            cached_m = json.load(f)
+        print(f"{rank_tag} Loaded existing metrics for `{rel_stem}` (PSNR={cached_m['psnr_all']:.2f} dB).")
+        return cached_m
+
+    max_f = args.num_gt_frames if args.num_gt_frames and args.num_gt_frames > 0 else None
+    raw_gt_frames, gt_fps = read_video_frames(video_path, max_frames=max_f)
+    if len(raw_gt_frames) < args.vfi_stride + 1:
+        raise ValueError(
+            f"GT video `{video_path}` has {len(raw_gt_frames)} frames (< {args.vfi_stride + 1} required for stride={args.vfi_stride})."
+        )
+
+    # Spatially convert GT to 480p (or reflect-pad if spatial_mode=='pad')
+    if args.spatial_mode == "resize_crop":
+        cropper = ImageCropAndResize(
+            height=args.height,
+            width=args.width,
+            max_pixels=args.height * args.width,
+            height_division_factor=16,
+            width_division_factor=16,
+        )
+        gt_frames = [cropper(f) for f in raw_gt_frames]
+    else:
+        gt_frames = raw_gt_frames
+
+    valid_gt_len = ((len(gt_frames) - 1) // args.vfi_stride) * args.vfi_stride + 1
+    gt_frames = gt_frames[:valid_gt_len]
+    low_fps_frames = gt_frames[::args.vfi_stride]
+
+    proc_low_frames, pads = (
+        pad_frames_to_multiple_of_16(low_fps_frames)
+        if args.spatial_mode == "pad"
+        else (low_fps_frames, (0, 0, 0, 0))
+    )
+    pred_frames = run_vfi_inference_preprocessed(
+        pipe, proc_low_frames, pads, args, show_progress=show_progress
+    )
+
+    if args.replace_keyframes:
+        for k_idx, src_frame in enumerate(low_fps_frames):
+            out_idx = k_idx * args.vfi_stride
+            if out_idx < len(pred_frames):
+                pred_frames[out_idx] = src_frame
+
+    metrics = evaluate_vfi_predictions(
+        pred_frames, gt_frames, vfi_stride=args.vfi_stride, metric_device=args.device
+    )
+    metrics["video"] = rel_stem
+    metrics["video_path"] = video_path
+
+    out_fps = args.output_fps if args.output_fps is not None else gt_fps
+    low_save_fps = out_fps / args.vfi_stride
+
+    save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
+    if args.save_inputs:
+        save_video_silent(low_fps_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
+        save_video_silent(gt_frames, gt_out_path, fps=out_fps, quality=args.video_quality)
+    if args.save_side_by_side:
+        cmp_frames = build_side_by_side_frames(
+            low_fps_frames, pred_frames, vfi_stride=args.vfi_stride, gt_frames=gt_frames
+        )
+        save_video_silent(cmp_frames, f"{out_prefix}_compare.mp4", fps=out_fps, quality=args.video_quality)
+
+    with open(per_video_metric_path, "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2, ensure_ascii=False)
+
+    print(
+        f"{rank_tag} Done `{rel_stem}` ({gt_frames[0].size[0]}x{gt_frames[0].size[1]}) | "
+        f"PSNR(all/inter/key): {metrics['psnr_all']:.2f} / {metrics['psnr_interpolated']:.2f} / {metrics['psnr_keyframes']:.2f} dB | "
+        f"SSIM(all/inter): {metrics['ssim_all']:.4f} / {metrics['ssim_interpolated']:.4f}"
+    )
+    return metrics
+
+
+def summarize_dataset_metrics(per_video_metrics: list[dict], failed_items: list[dict]) -> dict:
+    if len(per_video_metrics) == 0:
+        return {
+            "num_succeeded_videos": 0,
+            "num_failed_videos": len(failed_items),
+            "failed_videos": failed_items,
+        }
+
+    def _mean(key: str) -> Optional[float]:
+        vals = [m[key] for m in per_video_metrics if m.get(key) is not None]
+        return float(np.mean(vals)) if vals else None
+
+    per_video_sorted = sorted(per_video_metrics, key=lambda d: d.get("video", ""))
+    return {
+        "num_succeeded_videos": len(per_video_sorted),
+        "num_failed_videos": len(failed_items),
+        "mean_psnr_all": _mean("psnr_all"),
+        "mean_ssim_all": _mean("ssim_all"),
+        "mean_psnr_interpolated": _mean("psnr_interpolated"),
+        "mean_ssim_interpolated": _mean("ssim_interpolated"),
+        "mean_psnr_keyframes": _mean("psnr_keyframes"),
+        "mean_ssim_keyframes": _mean("ssim_keyframes"),
+        "failed_videos": failed_items,
+        "per_video": per_video_sorted,
+    }
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Wan2.1-T2V-1.3B 480p Video Frame Interpolation (VFI) single-video / multi-GPU folder inference & evaluation."
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--input_video", "--input_path", dest="input_video", type=str,
+        help="Path to a single low-FPS video OR a folder of low-FPS videos to interpolate.",
+    )
+    group.add_argument(
+        "--gt_video", "--gt_path", dest="gt_video", type=str,
+        help="Path to a single high-FPS GT video OR a folder of GT videos (subsamples [::vfi_stride], saves low-FPS/VFI/GT, and evaluates PSNR/SSIM).",
+    )
+
+    parser.add_argument("--output_dir", type=str, default="./outputs/vfi_480p", help="Output directory for generated & reference comparison videos.")
+    parser.add_argument("--output_path", type=str, default=None, help="Optional legacy alias for `--output_dir` (or explicit `.mp4` path in single-video mode).")
+    parser.add_argument("--metrics_output", type=str, default=None, help="Optional JSON path for aggregated metrics in --gt_video mode (defaults to `<output_dir>/summary_metrics.json`).")
+    parser.add_argument("--num_gt_frames", type=int, default=65, help="Max GT frames per video in --gt_video mode (set <=0 to evaluate full video).")
+    parser.add_argument("--no_save_inputs", dest="save_inputs", action="store_false", default=True, help="Do not save `<stem>_input_low.mp4` and `<stem>_gt.mp4` reference videos.")
+    parser.add_argument("--save_side_by_side", default=False, action="store_true", help="Also save a horizontally concatenated `<stem>_compare.mp4` comparison video.")
+    parser.add_argument("--skip_existing", default=False, action="store_true", help="Skip videos whose output files already exist.")
+    parser.add_argument("--video_quality", type=int, default=7, help="Output MP4 encoding quality (1-10, default: 7).")
 
     # Model & Checkpoint options
     parser.add_argument("--base_model_id", type=str, default="Wan-AI/Wan2.1-T2V-1.3B", help="Base ModelScope/HF model ID.")
@@ -413,7 +770,7 @@ def parse_args():
 
     # Generation & 480p VFI options
     parser.add_argument("--vfi_stride", type=int, default=4, help="Frame interpolation factor (default: 4).")
-    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first", help="Channel order inside 20-ch `y`: `latent_first` (default, [z_cond(16), mask(4)]) or `mask_first` ([mask(4), z_cond(16)]).")
+    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="mask_first")
     parser.add_argument("--chunk_low_frames", type=int, default=17, help="Max low-FPS frames per inference window (default: 17 -> 65 output frames; set 0 to disable chunking).")
     parser.add_argument("--spatial_mode", choices=["resize_crop", "pad"], default="resize_crop", help="`resize_crop` (default): center-crop & resize input to 480p (--height 480 --width 832); `pad`: reflect-pad native resolution to multiple of 16.")
     parser.add_argument("--height", type=int, default=480, help="Target 480p height when --spatial_mode=resize_crop (default: 480).")
@@ -442,77 +799,106 @@ def parse_args():
 
 def main():
     args = parse_args()
-    pipe = build_vfi_pipeline(args)
+    is_distributed, rank, world_size, local_rank = init_distributed_context(args)
 
-    if args.input_video is not None:
-        low_fps_frames, in_fps = read_video_frames(args.input_video)
+    target_path = args.input_video if args.input_video is not None else args.gt_video
+    is_single_file = os.path.isfile(target_path)
+    out_dir, stem_override = resolve_output_dir_and_override_stem(args, is_single_file=is_single_file)
+    all_tasks = discover_video_tasks(target_path, out_dir)
+    if stem_override is not None and len(all_tasks) == 1:
+        all_tasks = [(all_tasks[0][0], stem_override)]
+
+    my_tasks = all_tasks[rank::world_size]
+    if rank == 0:
+        mode_str = "Low-FPS Interpolation" if args.input_video is not None else "GT Subsampling & Evaluation"
         print(
-            f"[VFI] Loaded low-FPS input `{args.input_video}`: {len(low_fps_frames)} frames @ {in_fps:.2f} fps, raw_size={low_fps_frames[0].size}"
+            f"[VFI] Mode: {mode_str} | Total videos: {len(all_tasks)} | World size: {world_size} GPUs | "
+            f"Output dir: `{out_dir}`"
         )
-        pred_frames = run_vfi_inference(pipe, low_fps_frames, args)
-        if args.replace_keyframes:
-            if args.spatial_mode == "resize_crop":
-                cropper = ImageCropAndResize(
-                    height=args.height, width=args.width, max_pixels=args.height * args.width,
-                    height_division_factor=16, width_division_factor=16,
+
+    predownload_on_main_rank_if_distributed(args, is_distributed=is_distributed, rank=rank)
+
+    pipe = build_vfi_pipeline(args, rank=rank) if len(my_tasks) > 0 else None
+    show_pbar = (rank == 0)
+
+    local_metrics: list[dict] = []
+    local_failures: list[dict] = []
+
+    for local_idx, (video_path, rel_stem) in enumerate(my_tasks):
+        rank_tag = f"[GPU {rank}/{world_size} | {local_idx + 1}/{len(my_tasks)}]"
+        out_prefix = os.path.join(out_dir, rel_stem)
+        os.makedirs(os.path.dirname(os.path.abspath(out_prefix)), exist_ok=True)
+        try:
+            if args.input_video is not None:
+                process_single_low_fps_video(
+                    pipe=pipe,
+                    video_path=video_path,
+                    out_prefix=out_prefix,
+                    args=args,
+                    rank_tag=rank_tag,
+                    show_progress=show_pbar,
                 )
-                ref_low = [cropper(f) for f in low_fps_frames]
             else:
-                ref_low = low_fps_frames
-            for k_idx, src_frame in enumerate(ref_low):
-                out_idx = k_idx * args.vfi_stride
-                if out_idx < len(pred_frames) and src_frame.size == pred_frames[out_idx].size:
-                    pred_frames[out_idx] = src_frame
+                m = process_single_gt_video(
+                    pipe=pipe,
+                    video_path=video_path,
+                    out_prefix=out_prefix,
+                    rel_stem=rel_stem,
+                    args=args,
+                    rank_tag=rank_tag,
+                    show_progress=show_pbar,
+                )
+                if m is not None:
+                    local_metrics.append(m)
+        except Exception as e:
+            err_info = {"video": rel_stem, "video_path": video_path, "rank": rank, "error": str(e)}
+            local_failures.append(err_info)
+            print(f"{rank_tag} ERROR processing `{video_path}`: {e}\n{traceback.format_exc()}")
 
-        out_fps = args.output_fps if args.output_fps is not None else in_fps * args.vfi_stride
-        os.makedirs(os.path.dirname(os.path.abspath(args.output_path)), exist_ok=True)
-        save_video(pred_frames, args.output_path, fps=out_fps, quality=7)
-        print(
-            f"[VFI] Saved interpolated video ({len(pred_frames)} frames @ {out_fps:.2f} fps, size={pred_frames[0].size}) to `{args.output_path}`."
-        )
+    if is_distributed:
+        gathered_metrics = [None for _ in range(world_size)]
+        gathered_failures = [None for _ in range(world_size)]
+        dist.all_gather_object(gathered_metrics, local_metrics)
+        dist.all_gather_object(gathered_failures, local_failures)
+        all_metrics = [item for sublist in gathered_metrics for item in sublist]
+        all_failures = [item for sublist in gathered_failures for item in sublist]
     else:
-        max_f = args.num_gt_frames if args.num_gt_frames and args.num_gt_frames > 0 else None
-        gt_frames, gt_fps = read_video_frames(args.gt_video, max_frames=max_f)
-        if args.spatial_mode == "resize_crop":
-            cropper = ImageCropAndResize(
-                height=args.height,
-                width=args.width,
-                max_pixels=args.height * args.width,
-                height_division_factor=16,
-                width_division_factor=16,
+        all_metrics = local_metrics
+        all_failures = local_failures
+
+    if rank == 0:
+        if args.gt_video is not None:
+            summary = summarize_dataset_metrics(all_metrics, all_failures)
+            summary_path = (
+                args.metrics_output
+                if args.metrics_output is not None
+                else os.path.join(out_dir, "summary_metrics.json")
             )
-            gt_frames = [cropper(f) for f in gt_frames]
-        valid_gt_len = ((len(gt_frames) - 1) // args.vfi_stride) * args.vfi_stride + 1
-        gt_frames = gt_frames[:valid_gt_len]
-        low_fps_frames = gt_frames[::args.vfi_stride]
+            os.makedirs(os.path.dirname(os.path.abspath(summary_path)), exist_ok=True)
+            with open(summary_path, "w", encoding="utf-8") as f:
+                json.dump(summary, f, indent=2, ensure_ascii=False)
+            print("\n[VFI] ==================== Overall Evaluation Summary ====================")
+            print(
+                json.dumps(
+                    {k: v for k, v in summary.items() if k != "per_video"},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            print(f"[VFI] Detailed summary saved to `{summary_path}`.")
+        else:
+            succeeded = len(all_tasks) - len(all_failures)
+            print(
+                f"\n[VFI] Completed batch interpolation: {succeeded}/{len(all_tasks)} succeeded, "
+                f"{len(all_failures)} failed. Outputs saved under `{out_dir}`."
+            )
 
-        print(
-            f"[VFI] Evaluating on GT `{args.gt_video}`: {len(gt_frames)} GT frames -> {len(low_fps_frames)} low-FPS keyframes, eval_size={gt_frames[0].size}"
-        )
-        pred_frames = run_vfi_inference(pipe, low_fps_frames, args)
-        if args.replace_keyframes:
-            for k_idx, src_frame in enumerate(low_fps_frames):
-                out_idx = k_idx * args.vfi_stride
-                if out_idx < len(pred_frames):
-                    pred_frames[out_idx] = src_frame
+    if is_distributed and dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
 
-        metrics = evaluate_vfi_predictions(
-            pred_frames, gt_frames, vfi_stride=args.vfi_stride, metric_device=args.device
-        )
-        print("[VFI] Quantitative Evaluation Results:")
-        print(json.dumps(metrics, indent=2, ensure_ascii=False))
-
-        if args.metrics_output is not None:
-            os.makedirs(os.path.dirname(os.path.abspath(args.metrics_output)), exist_ok=True)
-            with open(args.metrics_output, "w", encoding="utf-8") as f:
-                json.dump(metrics, f, indent=2, ensure_ascii=False)
-
-        out_fps = args.output_fps if args.output_fps is not None else gt_fps
-        os.makedirs(os.path.dirname(os.path.abspath(args.output_path)), exist_ok=True)
-        save_video(pred_frames, args.output_path, fps=out_fps, quality=7)
-        print(
-            f"[VFI] Saved reconstructed video ({len(pred_frames)} frames @ {out_fps:.2f} fps, size={pred_frames[0].size}) to `{args.output_path}`."
-        )
+    if len(all_failures) > 0 and len(all_failures) == len(all_tasks):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

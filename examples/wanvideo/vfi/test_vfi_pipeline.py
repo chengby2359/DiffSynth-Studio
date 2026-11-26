@@ -49,8 +49,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 from dataset import OpenVidHDVFIDataset
 from infer_vfi import (
     WanVideoUnit_CachedPromptEmbedder,
+    build_side_by_side_frames,
+    discover_video_tasks,
     evaluate_vfi_predictions,
     pad_frames_to_multiple_of_16,
+    summarize_dataset_metrics,
     unpad_frames,
 )
 
@@ -300,9 +303,59 @@ def test_fixed_prompt_cache_and_480p_dataset():
     print("  -> Passed!")
 
 
+def test_folder_discovery_sharding_and_comparison_export():
+    print("[Test 5] Verifying folder video discovery, 8-GPU sharding, side-by-side comparison, and metric aggregation...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_dir = os.path.join(tmpdir, "inputs")
+        sub_dir = os.path.join(in_dir, "scene_a")
+        nested_out = os.path.join(in_dir, "outputs")
+        os.makedirs(sub_dir, exist_ok=True)
+        os.makedirs(nested_out, exist_ok=True)
+
+        # Create 10 valid videos across root and subfolder, plus generated outputs that must be ignored
+        for i in range(6):
+            open(os.path.join(in_dir, f"clip_{i:02d}.mp4"), "wb").close()
+        for i in range(4):
+            open(os.path.join(sub_dir, f"sub_{i:02d}.mov"), "wb").close()
+        open(os.path.join(nested_out, "clip_00_vfi.mp4"), "wb").close()
+        open(os.path.join(nested_out, "clip_00_input_low.mp4"), "wb").close()
+
+        # Single-file discovery
+        single_tasks = discover_video_tasks(os.path.join(in_dir, "clip_00.mp4"), nested_out)
+        assert len(single_tasks) == 1 and single_tasks[0][1] == "clip_00"
+
+        # Directory discovery (must find exact 10 source videos and skip nested `outputs/`)
+        folder_tasks = discover_video_tasks(in_dir, nested_out)
+        assert len(folder_tasks) == 10, f"Expected 10 tasks, got {len(folder_tasks)}"
+
+        # 8-GPU sharding check: disjoint and complete coverage
+        world_size = 8
+        shards = [folder_tasks[r::world_size] for r in range(world_size)]
+        reconstructed = [item for s in shards for item in s]
+        assert len(reconstructed) == 10
+        assert set(reconstructed) == set(folder_tasks)
+
+        # Side-by-side frame builder check (3-panel: low_fps | pred | gt)
+        low = [Image.fromarray(np.zeros((48, 64, 3), dtype=np.uint8)) for _ in range(3)]
+        pred = [Image.fromarray(np.ones((48, 64, 3), dtype=np.uint8) * 127) for _ in range(9)]
+        gt = [Image.fromarray(np.ones((48, 64, 3), dtype=np.uint8) * 255) for _ in range(9)]
+        cmp_frames = build_side_by_side_frames(low, pred, vfi_stride=4, gt_frames=gt)
+        assert len(cmp_frames) == 9 and cmp_frames[0].size == (64 * 3, 48)
+
+        # Summary aggregation check
+        m1 = {"video": "a", "psnr_all": 30.0, "ssim_all": 0.90, "psnr_interpolated": 29.0, "ssim_interpolated": 0.88, "psnr_keyframes": 34.0, "ssim_keyframes": 0.96}
+        m2 = {"video": "b", "psnr_all": 32.0, "ssim_all": 0.94, "psnr_interpolated": 31.0, "ssim_interpolated": 0.92, "psnr_keyframes": 36.0, "ssim_keyframes": 0.98}
+        summary = summarize_dataset_metrics([m2, m1], failed_items=[])
+        assert summary["num_succeeded_videos"] == 2
+        assert abs(summary["mean_psnr_all"] - 31.0) < 1e-6
+        assert [x["video"] for x in summary["per_video"]] == ["a", "b"]
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
     test_zero_init_equivalence_and_training_modes()
     test_fixed_prompt_cache_and_480p_dataset()
-    print("\nAll VFI 480p & fixed-prompt cache unit tests passed successfully!")
+    test_folder_discovery_sharding_and_comparison_export()
+    print("\nAll VFI 480p, multi-GPU sharding & fixed-prompt cache unit tests passed successfully!")
