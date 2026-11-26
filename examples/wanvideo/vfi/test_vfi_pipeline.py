@@ -25,6 +25,10 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", 
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+# Unit tests run the mini WanModel on CPU in float32; force PyTorch SDPA so
+# environments with FlashAttention installed do not dispatch CPU tensors to CUDA-only kernels.
+os.environ["DIFFSYNTH_ATTENTION_IMPLEMENTATION"] = "torch"
+
 from diffsynth.configs import MODEL_CONFIGS
 from diffsynth.core.loader.file import hash_state_dict_keys
 from diffsynth.diffusion import FlowMatchSFTLoss
