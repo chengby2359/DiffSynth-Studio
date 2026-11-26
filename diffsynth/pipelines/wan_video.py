@@ -287,7 +287,7 @@ class WanVideoPipeline(BasePipeline):
         # Video frame interpolation (VFI)
         vfi_video: list[Image.Image] = None,
         vfi_stride: int = 4,
-        vfi_channel_order: Literal["mask_first", "latent_first"] = "mask_first",
+        vfi_channel_order: Literal["mask_first", "latent_first"] = "latent_first",
         framewise_decoding: bool = False,
         # progress_bar
         progress_bar_cmd=tqdm,
@@ -462,7 +462,7 @@ class WanVideoUnit_VFIEmbedder(PipelineUnit):
             return {}
         pipe.load_models_to_device(self.onload_model_names)
         vfi_stride = 4 if vfi_stride is None else int(vfi_stride)
-        vfi_channel_order = "mask_first" if vfi_channel_order is None else vfi_channel_order
+        vfi_channel_order = "latent_first" if vfi_channel_order is None else vfi_channel_order
 
         frames = [
             frame.resize((width, height)) if frame.size != (width, height) else frame

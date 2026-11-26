@@ -82,7 +82,7 @@ def align_low_fps_latents(z_low: torch.Tensor, vfi_stride: int = 4) -> torch.Ten
 def build_vfi_condition_y(
     z_low: torch.Tensor,
     vfi_stride: int = 4,
-    channel_order: str = "mask_first",
+    channel_order: str = "latent_first",
 ) -> torch.Tensor:
     """
     Build the 20-channel condition tensor `y` of shape (B, 20, T, h, w) to be concatenated
@@ -92,8 +92,8 @@ def build_vfi_condition_y(
         z_low: Low-FPS VAE latents of shape (B, 16, T_low, h, w).
         vfi_stride: Temporal interpolation factor (default: 4).
         channel_order:
-            - "mask_first" (default, matches Wan2.1 native `y` convention): [mask(4), z_cond(16)]
-            - "latent_first": [z_cond(16), mask(4)]
+            - "latent_first" (default): [z_cond(16), mask(4)]
+            - "mask_first" (Wan2.1 native `y` convention): [mask(4), z_cond(16)]
     """
     z_cond = align_low_fps_latents(z_low, vfi_stride=vfi_stride)
     batch_size, _, latent_t, lat_h, lat_w = z_cond.shape

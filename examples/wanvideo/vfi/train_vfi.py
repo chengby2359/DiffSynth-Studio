@@ -228,7 +228,7 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         max_timestep_boundary=1.0,
         min_timestep_boundary=0.0,
         vfi_stride=4,
-        vfi_channel_order="mask_first",
+        vfi_channel_order="latent_first",
         tiled=False,
         tile_size=(30, 52),
         tile_stride=(15, 26),
@@ -508,7 +508,7 @@ def wan_vfi_parser():
 
     # VFI & OpenVidHD arguments
     parser.add_argument("--vfi_stride", type=int, default=4, help="Temporal subsampling stride for low-FPS keyframes (default: 4 -> 65f GT / 17f input).")
-    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="mask_first", help="Channel order inside 20-ch `y`: `mask_first` ([mask(4), z_cond(16)]) or `latent_first` ([z_cond(16), mask(4)]).")
+    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first", help="Channel order inside 20-ch `y`: `latent_first` (default, [z_cond(16), mask(4)]) or `mask_first` ([mask(4), z_cond(16)]).")
     parser.add_argument("--video_key", type=str, default="video", help="Column/field name for video file path in metadata.")
     parser.add_argument("--prompt_key", type=str, default=None, help="Column/field name for text prompt/caption when `--use_dataset_caption` is enabled.")
 

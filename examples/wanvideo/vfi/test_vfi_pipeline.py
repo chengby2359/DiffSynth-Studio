@@ -78,10 +78,15 @@ def test_latent_alignment_and_phase_mask_480p():
     assert torch.equal(mask[:, :, 0], expected_t0.expand(1, 4, h, w))
     assert torch.equal(mask[:, :, 1:], expected_t_rest.expand(1, 4, 16, h, w))
 
-    y = build_vfi_condition_y(z_low, vfi_stride=4, channel_order="mask_first")
+    y = build_vfi_condition_y(z_low, vfi_stride=4)
     assert y.shape == (1, 20, 17, 60, 104)
-    assert torch.equal(y[:, :4], mask.to(z_low.dtype))
-    assert torch.equal(y[:, 4:], z_cond)
+    assert torch.equal(y[:, :16], z_cond)
+    assert torch.equal(y[:, 16:], mask.to(z_low.dtype))
+
+    y_mf = build_vfi_condition_y(z_low, vfi_stride=4, channel_order="mask_first")
+    assert y_mf.shape == (1, 20, 17, 60, 104)
+    assert torch.equal(y_mf[:, :4], mask.to(z_low.dtype))
+    assert torch.equal(y_mf[:, 4:], z_cond)
     print("  -> Passed!")
 
 
@@ -171,10 +176,10 @@ def test_zero_init_equivalence_and_training_modes():
     assert torch.isfinite(loss).item(), f"Non-finite loss: {loss}"
     loss.backward()
 
-    grad_mask = pipe.dit.patch_embedding.weight.grad[:, 16:20].abs().sum().item()
-    grad_zcond = pipe.dit.patch_embedding.weight.grad[:, 20:36].abs().sum().item()
-    assert grad_mask > 0.0, "4-ch phase mask channels received zero gradient in Full mode!"
+    grad_zcond = pipe.dit.patch_embedding.weight.grad[:, 16:32].abs().sum().item()
+    grad_mask = pipe.dit.patch_embedding.weight.grad[:, 32:36].abs().sum().item()
     assert grad_zcond > 0.0, "16-ch low-FPS latent channels received zero gradient in Full mode!"
+    assert grad_mask > 0.0, "4-ch phase mask channels received zero gradient in Full mode!"
     opt.step()
     opt.zero_grad()
 

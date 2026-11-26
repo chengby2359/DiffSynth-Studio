@@ -413,7 +413,7 @@ def parse_args():
 
     # Generation & 480p VFI options
     parser.add_argument("--vfi_stride", type=int, default=4, help="Frame interpolation factor (default: 4).")
-    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="mask_first")
+    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first", help="Channel order inside 20-ch `y`: `latent_first` (default, [z_cond(16), mask(4)]) or `mask_first` ([mask(4), z_cond(16)]).")
     parser.add_argument("--chunk_low_frames", type=int, default=17, help="Max low-FPS frames per inference window (default: 17 -> 65 output frames; set 0 to disable chunking).")
     parser.add_argument("--spatial_mode", choices=["resize_crop", "pad"], default="resize_crop", help="`resize_crop` (default): center-crop & resize input to 480p (--height 480 --width 832); `pad`: reflect-pad native resolution to multiple of 16.")
     parser.add_argument("--height", type=int, default=480, help="Target 480p height when --spatial_mode=resize_crop (default: 480).")
