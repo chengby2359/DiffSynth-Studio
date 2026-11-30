@@ -3,6 +3,7 @@ import datetime
 import json
 import math
 import os
+import re
 import sys
 import traceback
 from typing import Optional
@@ -39,6 +40,47 @@ from diffsynth.utils.data import save_video
 
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv")
 GENERATED_SUFFIXES = ("_vfi", "_input_low", "_gt", "_compare")
+OUTPUT_SUBDIRS = ("vfi", "input_low", "gt", "compare", "metrics")
+_GENERATED_STEP_PATTERN = re.compile(r"_(?:vfi|compare)_[A-Za-z0-9._-]+$")
+
+
+def _is_generated_output_stem(stem: str) -> bool:
+    return stem.endswith(GENERATED_SUFFIXES) or bool(_GENERATED_STEP_PATTERN.search(stem))
+
+
+def extract_ckpt_step_tag(
+    dit_checkpoint: Optional[str] = None,
+    lora_checkpoint: Optional[str] = None,
+) -> str:
+    """
+    Extract a clean checkpoint step/epoch tag from `--dit_checkpoint` or `--lora_checkpoint`
+    for naming output files (e.g. `.../step-2000.safetensors` -> `step-2000`,
+    `.../epoch-1.safetensors` -> `epoch-1`, no checkpoint -> `base`).
+    """
+    ckpt_path = lora_checkpoint if lora_checkpoint is not None else dit_checkpoint
+    if not ckpt_path:
+        return "base"
+
+    abs_p = os.path.abspath(ckpt_path)
+    stem = os.path.splitext(os.path.basename(abs_p))[0]
+    parent = os.path.basename(os.path.dirname(abs_p))
+
+    for candidate in (stem, parent):
+        m_step = re.search(r"(?:step|ckpt|checkpoint)[-_]?(\d+)", candidate, flags=re.IGNORECASE)
+        if m_step:
+            return f"step-{m_step.group(1)}"
+        m_epoch = re.search(r"epoch[-_]?(\d+)", candidate, flags=re.IGNORECASE)
+        if m_epoch:
+            return f"epoch-{m_epoch.group(1)}"
+
+    # Fallback: if stem is a bare number (e.g. `2000.safetensors`), prefix with `step-`
+    if stem.isdigit():
+        return f"step-{stem}"
+
+    generic_names = {"model", "diffusion_pytorch_model", "pytorch_model", "adapter_model"}
+    chosen = parent if (stem.lower() in generic_names and parent) else stem
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", chosen).strip("-")
+    return sanitized or "ckpt"
 
 
 class WanVideoUnit_CachedPromptEmbedder(PipelineUnit):
@@ -111,13 +153,18 @@ def discover_video_tasks(target_path: str, output_dir: str) -> list[tuple[str, s
             abs_root == abs_out_dir or abs_root.startswith(abs_out_dir + os.sep)
         ):
             continue
+        # If target_path == output_dir, skip reserved output subfolders (`vfi/`, `input_low/`, `gt/`, etc.)
+        if abs_out_dir == abs_target and abs_root != abs_target:
+            rel_top = os.path.relpath(abs_root, abs_target).split(os.sep)[0]
+            if rel_top in OUTPUT_SUBDIRS:
+                continue
 
         for fname in files:
             stem, ext = os.path.splitext(fname)
             if ext.lower() not in VIDEO_EXTENSIONS:
                 continue
             # Avoid re-ingesting previously saved outputs if input_dir == output_dir
-            if abs_root == abs_out_dir and stem.endswith(GENERATED_SUFFIXES):
+            if abs_root == abs_out_dir and _is_generated_output_stem(stem):
                 continue
             full_path = os.path.join(abs_root, fname)
             rel_dir = os.path.relpath(abs_root, abs_target)
@@ -590,16 +637,33 @@ def resolve_max_input_frames(args, is_gt_mode: bool) -> Optional[int]:
         return None
 
 
+def build_output_paths(out_dir: str, rel_stem: str, ckpt_tag: str) -> dict[str, str]:
+    """
+    Place `vfi`, `input_low`, `gt` (plus optional `compare` and per-video `metrics`) into
+    separate subdirectories under `out_dir`, preserving any nested `rel_stem` folder structure.
+    """
+    return {
+        "vfi": os.path.join(out_dir, "vfi", f"{rel_stem}_vfi_{ckpt_tag}.mp4"),
+        "input_low": os.path.join(out_dir, "input_low", f"{rel_stem}_input_low.mp4"),
+        "gt": os.path.join(out_dir, "gt", f"{rel_stem}_gt.mp4"),
+        "compare": os.path.join(out_dir, "compare", f"{rel_stem}_compare_{ckpt_tag}.mp4"),
+        "metrics": os.path.join(out_dir, "metrics", f"{rel_stem}_metrics_{ckpt_tag}.json"),
+    }
+
+
 def process_single_low_fps_video(
     pipe: WanVideoPipeline,
     video_path: str,
-    out_prefix: str,
+    out_dir: str,
+    rel_stem: str,
+    ckpt_tag: str,
     args,
     rank_tag: str,
     show_progress: bool,
 ):
-    vfi_out_path = f"{out_prefix}_vfi.mp4"
-    low_out_path = f"{out_prefix}_input_low.mp4"
+    paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
+    vfi_out_path = paths["vfi"]
+    low_out_path = paths["input_low"]
 
     if args.skip_existing and os.path.isfile(vfi_out_path) and os.path.getsize(vfi_out_path) > 0:
         print(f"{rank_tag} Skipping existing `{vfi_out_path}`.")
@@ -626,14 +690,14 @@ def process_single_low_fps_video(
     low_save_fps = out_fps / args.vfi_stride
 
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
-    if args.save_inputs:
+    if args.save_inputs and not os.path.isfile(low_out_path):
         save_video_silent(effective_low_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
     if args.save_side_by_side:
         cmp_frames = build_side_by_side_frames(effective_low_frames, pred_frames, vfi_stride=args.vfi_stride)
-        save_video_silent(cmp_frames, f"{out_prefix}_compare.mp4", fps=out_fps, quality=args.video_quality)
+        save_video_silent(cmp_frames, paths["compare"], fps=out_fps, quality=args.video_quality)
 
     print(
-        f"{rank_tag} Done `{os.path.basename(video_path)}` -> "
+        f"{rank_tag} Done `{os.path.basename(video_path)}` [{ckpt_tag}] -> "
         f"vfi: {len(pred_frames)}f@{out_fps:.2f}fps, input_low: {len(effective_low_frames)}f@{low_save_fps:.2f}fps, "
         f"size={pred_frames[0].size}"
     )
@@ -642,21 +706,23 @@ def process_single_low_fps_video(
 def process_single_gt_video(
     pipe: WanVideoPipeline,
     video_path: str,
-    out_prefix: str,
+    out_dir: str,
     rel_stem: str,
+    ckpt_tag: str,
     args,
     rank_tag: str,
     show_progress: bool,
 ) -> Optional[dict]:
-    vfi_out_path = f"{out_prefix}_vfi.mp4"
-    low_out_path = f"{out_prefix}_input_low.mp4"
-    gt_out_path = f"{out_prefix}_gt.mp4"
-    per_video_metric_path = f"{out_prefix}_metrics.json"
+    paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
+    vfi_out_path = paths["vfi"]
+    low_out_path = paths["input_low"]
+    gt_out_path = paths["gt"]
+    per_video_metric_path = paths["metrics"]
 
     if args.skip_existing and os.path.isfile(vfi_out_path) and os.path.isfile(per_video_metric_path):
         with open(per_video_metric_path, "r", encoding="utf-8") as f:
             cached_m = json.load(f)
-        print(f"{rank_tag} Loaded existing metrics for `{rel_stem}` (PSNR={cached_m['psnr_all']:.2f} dB).")
+        print(f"{rank_tag} Loaded existing metrics for `{rel_stem}` [{ckpt_tag}] (PSNR={cached_m['psnr_all']:.2f} dB).")
         return cached_m
 
     max_f = resolve_max_input_frames(args, is_gt_mode=True)
@@ -703,25 +769,29 @@ def process_single_gt_video(
     )
     metrics["video"] = rel_stem
     metrics["video_path"] = video_path
+    metrics["ckpt_tag"] = ckpt_tag
 
     out_fps = args.output_fps if args.output_fps is not None else gt_fps
     low_save_fps = out_fps / args.vfi_stride
 
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_inputs:
-        save_video_silent(low_fps_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
-        save_video_silent(gt_frames, gt_out_path, fps=out_fps, quality=args.video_quality)
+        if not os.path.isfile(low_out_path):
+            save_video_silent(low_fps_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
+        if not os.path.isfile(gt_out_path):
+            save_video_silent(gt_frames, gt_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_side_by_side:
         cmp_frames = build_side_by_side_frames(
             low_fps_frames, pred_frames, vfi_stride=args.vfi_stride, gt_frames=gt_frames
         )
-        save_video_silent(cmp_frames, f"{out_prefix}_compare.mp4", fps=out_fps, quality=args.video_quality)
+        save_video_silent(cmp_frames, paths["compare"], fps=out_fps, quality=args.video_quality)
 
+    os.makedirs(os.path.dirname(os.path.abspath(per_video_metric_path)), exist_ok=True)
     with open(per_video_metric_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, ensure_ascii=False)
 
     print(
-        f"{rank_tag} Done `{rel_stem}` ({gt_frames[0].size[0]}x{gt_frames[0].size[1]}) | "
+        f"{rank_tag} Done `{rel_stem}` [{ckpt_tag}] ({gt_frames[0].size[0]}x{gt_frames[0].size[1]}) | "
         f"PSNR(all/inter/key): {metrics['psnr_all']:.2f} / {metrics['psnr_interpolated']:.2f} / {metrics['psnr_keyframes']:.2f} dB | "
         f"SSIM(all/inter): {metrics['ssim_all']:.4f} / {metrics['ssim_interpolated']:.4f}"
     )
@@ -830,6 +900,7 @@ def main():
     target_path = args.input_video if args.input_video is not None else args.gt_video
     is_single_file = os.path.isfile(target_path)
     out_dir, stem_override = resolve_output_dir_and_override_stem(args, is_single_file=is_single_file)
+    ckpt_tag = extract_ckpt_step_tag(args.dit_checkpoint, args.lora_checkpoint)
     all_tasks = discover_video_tasks(target_path, out_dir)
     if stem_override is not None and len(all_tasks) == 1:
         all_tasks = [(all_tasks[0][0], stem_override)]
@@ -841,8 +912,8 @@ def main():
         max_f_info = resolve_max_input_frames(args, is_gt_mode=is_gt_mode)
         limit_str = f"first {max_f_info} frames" if max_f_info is not None else "full video"
         print(
-            f"[VFI] Mode: {mode_str} | Frame limit: {limit_str} | Total videos: {len(all_tasks)} | "
-            f"World size: {world_size} GPUs | Output dir: `{out_dir}`"
+            f"[VFI] Mode: {mode_str} | Ckpt tag: {ckpt_tag} | Frame limit: {limit_str} | "
+            f"Total videos: {len(all_tasks)} | World size: {world_size} GPUs | Output dir: `{out_dir}`"
         )
 
     predownload_on_main_rank_if_distributed(args, is_distributed=is_distributed, rank=rank)
@@ -855,14 +926,14 @@ def main():
 
     for local_idx, (video_path, rel_stem) in enumerate(my_tasks):
         rank_tag = f"[GPU {rank}/{world_size} | {local_idx + 1}/{len(my_tasks)}]"
-        out_prefix = os.path.join(out_dir, rel_stem)
-        os.makedirs(os.path.dirname(os.path.abspath(out_prefix)), exist_ok=True)
         try:
             if args.input_video is not None:
                 process_single_low_fps_video(
                     pipe=pipe,
                     video_path=video_path,
-                    out_prefix=out_prefix,
+                    out_dir=out_dir,
+                    rel_stem=rel_stem,
+                    ckpt_tag=ckpt_tag,
                     args=args,
                     rank_tag=rank_tag,
                     show_progress=show_pbar,
@@ -871,8 +942,9 @@ def main():
                 m = process_single_gt_video(
                     pipe=pipe,
                     video_path=video_path,
-                    out_prefix=out_prefix,
+                    out_dir=out_dir,
                     rel_stem=rel_stem,
+                    ckpt_tag=ckpt_tag,
                     args=args,
                     rank_tag=rank_tag,
                     show_progress=show_pbar,
@@ -898,10 +970,11 @@ def main():
     if rank == 0:
         if args.gt_video is not None:
             summary = summarize_dataset_metrics(all_metrics, all_failures)
+            summary["ckpt_tag"] = ckpt_tag
             summary_path = (
                 args.metrics_output
                 if args.metrics_output is not None
-                else os.path.join(out_dir, "summary_metrics.json")
+                else os.path.join(out_dir, f"summary_metrics_{ckpt_tag}.json")
             )
             os.makedirs(os.path.dirname(os.path.abspath(summary_path)), exist_ok=True)
             with open(summary_path, "w", encoding="utf-8") as f:

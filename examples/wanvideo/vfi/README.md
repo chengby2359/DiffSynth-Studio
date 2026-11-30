@@ -40,10 +40,11 @@ bash examples/wanvideo/vfi/scripts/train_lora_480p_8xa100.sh
 
 `infer_vfi.py` 与启动脚本同时支持**单个视频文件**与**整个视频文件夹（递归扫描）**：
 - 当传入**文件夹**时，`infer_vfi_480p.sh` / `eval_gt_480p_8xa100.sh` 自动通过 `torchrun --nproc_per_node=8` 将视频均匀分配到 8 张 A100 上并行推理；当传入**单个视频**时，自动使用单卡直接运行。
-- **自动保存对比视频**（均对齐为 `480×832` 相同空间尺寸与相同播放时长）：
-  - **低帧率输入模式（`MODE=low_fps` / `--input_video`）**：同时导出 `<stem>_input_low.mp4`（480p 低帧率输入）与 `<stem>_vfi.mp4`（480p 4× 插帧结果）。
-  - **高帧率 GT 评测模式（`MODE=gt` / `--gt_video`）**：同时导出 `<stem>_input_low.mp4`（抽帧后的 480p 17 帧输入）、`<stem>_vfi.mp4`（插帧重建 65 帧结果）、`<stem>_gt.mp4`（480p 高帧率真值视频）及 `<stem>_metrics.json`，并在主进程汇总输出 `summary_metrics.json`。
-  - 额外追加 `--save_side_by_side` 可同步导出横向拼接同屏对比视频 `<stem>_compare.mp4`。
+- **分目录保存对比视频并附带 Checkpoint 步数标签 `<ckpt_tag>`**（例如加载 `step-2000.safetensors` 时 `<ckpt_tag>` 为 `step-2000`；`vfi`、`input_low`、`gt` 分别存放在 `<output_dir>` 下的独立子文件夹中，多个步数的 checkpoint 可直接输出至同一 `<output_dir>` 对比）：
+  - **插帧结果子目录 `vfi/`**：`<output_dir>/vfi/<stem>_vfi_<ckpt_tag>.mp4`
+  - **低帧率输入子目录 `input_low/`**：`<output_dir>/input_low/<stem>_input_low.mp4`
+  - **高帧率真值子目录 `gt/`**（`MODE=gt` / `--gt_video` 模式下生成）：`<output_dir>/gt/<stem>_gt.mp4`
+  - **同屏拼接与指标子目录**：开启 `--save_side_by_side` 时输出至 `<output_dir>/compare/<stem>_compare_<ckpt_tag>.mp4`；GT 模式下单视频指标输出至 `<output_dir>/metrics/<stem>_metrics_<ckpt_tag>.json`，全局汇总指标输出至 `<output_dir>/summary_metrics_<ckpt_tag>.json`。
 
 ### 启动脚本一：低帧率单视频或文件夹插帧（`infer_vfi_480p.sh`）
 - 默认处理完整视频（长视频自动按 17 帧窗口滑窗拼接）；若只需推理每个视频的首个片段（**low-fps 前 17 帧 / GT 前 65 帧**），可设置环境变量 `FIRST_CLIP_ONLY=1` 或在命令末尾附加 `--first_clip_only`。

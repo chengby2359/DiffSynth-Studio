@@ -49,9 +49,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 from dataset import OpenVidHDVFIDataset
 from infer_vfi import (
     WanVideoUnit_CachedPromptEmbedder,
+    build_output_paths,
     build_side_by_side_frames,
     discover_video_tasks,
     evaluate_vfi_predictions,
+    extract_ckpt_step_tag,
     pad_frames_to_multiple_of_16,
     resolve_max_input_frames,
     summarize_dataset_metrics,
@@ -360,6 +362,21 @@ def test_folder_discovery_sharding_and_comparison_export():
         args_first = SimpleNamespace(first_clip_only=True, num_low_frames=None, num_gt_frames=None, vfi_stride=4)
         assert resolve_max_input_frames(args_first, is_gt_mode=False) == 17
         assert resolve_max_input_frames(args_first, is_gt_mode=True) == 65
+
+        # Verify checkpoint step tag extraction & generated output filtering
+        assert extract_ckpt_step_tag("./models/train/run1/step-2000.safetensors", None) == "step-2000"
+        assert extract_ckpt_step_tag(None, "./models/train/run1/epoch-1.safetensors") == "epoch-1"
+        assert extract_ckpt_step_tag("./models/train/checkpoint-5000/model.safetensors", None) == "step-5000"
+        assert extract_ckpt_step_tag(None, None) == "base"
+        out_paths = build_output_paths(in_dir, "scene_a/clip_00", "step-2000")
+        assert out_paths["vfi"].endswith(os.path.join("vfi", "scene_a", "clip_00_vfi_step-2000.mp4"))
+        assert out_paths["input_low"].endswith(os.path.join("input_low", "scene_a", "clip_00_input_low.mp4"))
+        assert out_paths["gt"].endswith(os.path.join("gt", "scene_a", "clip_00_gt.mp4"))
+
+        os.makedirs(os.path.join(in_dir, "vfi"), exist_ok=True)
+        open(os.path.join(in_dir, "vfi", "clip_00_vfi_step-2000.mp4"), "wb").close()
+        same_dir_tasks = discover_video_tasks(in_dir, in_dir)
+        assert len(same_dir_tasks) == 10 and all("vfi_step-2000" not in t[1] for t in same_dir_tasks)
     print("  -> Passed!")
 
 
