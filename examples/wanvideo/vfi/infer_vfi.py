@@ -166,7 +166,7 @@ def discover_video_tasks(target_path: str, output_dir: str) -> list[tuple[str, s
             if ext.lower() not in VIDEO_EXTENSIONS:
                 continue
             # Avoid re-ingesting previously saved outputs if input_dir == output_dir
-            if abs_root == abs_out_dir and _is_generated_output_stem(stem):
+            if abs_target == abs_out_dir and _is_generated_output_stem(stem):
                 continue
             full_path = os.path.join(abs_root, fname)
             rel_dir = os.path.relpath(abs_root, abs_target)
@@ -756,12 +756,13 @@ def build_output_paths(out_dir: str, rel_stem: str, ckpt_tag: str) -> dict[str, 
     Place `vfi`, `input_low`, `gt` (plus optional `compare` and per-video `metrics`) into
     separate subdirectories under `out_dir`, preserving any nested `rel_stem` folder structure.
     """
+    norm_stem = os.path.normpath(rel_stem)
     return {
-        "vfi": os.path.join(out_dir, "vfi", f"{rel_stem}_vfi_{ckpt_tag}.mp4"),
-        "input_low": os.path.join(out_dir, "input_low", f"{rel_stem}_input_low.mp4"),
-        "gt": os.path.join(out_dir, "gt", f"{rel_stem}_gt.mp4"),
-        "compare": os.path.join(out_dir, "compare", f"{rel_stem}_compare_{ckpt_tag}.mp4"),
-        "metrics": os.path.join(out_dir, "metrics", f"{rel_stem}_metrics_{ckpt_tag}.json"),
+        "vfi": os.path.join(out_dir, "vfi", f"{norm_stem}_vfi_{ckpt_tag}.mp4"),
+        "input_low": os.path.join(out_dir, "input_low", f"{norm_stem}_input_low.mp4"),
+        "gt": os.path.join(out_dir, "gt", f"{norm_stem}_gt.mp4"),
+        "compare": os.path.join(out_dir, "compare", f"{norm_stem}_compare_{ckpt_tag}.mp4"),
+        "metrics": os.path.join(out_dir, "metrics", f"{norm_stem}_metrics_{ckpt_tag}.json"),
     }
 
 

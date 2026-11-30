@@ -1,0 +1,81 @@
+# VFI 研究进展与状态看板（STATE）
+
+> 本文档记录视频插帧（VFI）项目的**当前活跃方案快照、演进记录、实验指标/时延台账与下一步优化方向**。所有模型结构与训推设定均为面向“更好、更快 VFI 模型”的阶段性探索方案，随实验迭代持续演进。
+
+---
+
+## 1. 当前活跃方案快照（Active Baseline v1 — 待持续迭代优化）
+
+### 1.1 模型与条件注入设计（Baseline v1）
+- **基模与通道扩展**：基于 `Wan2.1-T2V-1.3B` 将 DiT 输入卷积 `patch_embedding` 从 `16` 通道扩展为 `36` 通道（`Conv3d(36, dim, kernel_size=(1, 2, 2), stride=(1, 2, 2))`），新增 `[:, 16:36]` 权重零初始化以在训练初始步保持原模型行为，输出仍为 `16` 通道 Flow Matching 速度场；注册配置为 `Wan2.1-VFI-1.3B`（`in_dim=36`，`model_hash = "ea08c104f85e252bd022a7701d9d84d5"`）。
+- **输入通道顺序（当前默认 `vfi_channel_order="latent_first"`）**：
+  - 20 通道条件 `y`：`torch.cat([z_cond(16), mask(4)], dim=1)`
+  - 36 通道 DiT 输入 `x`：`torch.cat([latents_noisy(16), z_cond(16), mask(4)], dim=1)`
+  - *注：代码保留了 `mask_first` 兼容分支，同一 Checkpoint 训练与推理的 `vfi_channel_order` 需一致。*
+- **时序与空间设定**：
+  - **帧率倍率与窗口**：当前采用 `vfi_stride=4`（单片段 65 帧高帧率 GT $\leftrightarrow$ `[::4]` 抽帧 17 帧低帧率输入，满足 Wan 3D VAE 的 `4n + 1` 即 `16k + 1` 帧对齐）。
+  - **低帧率潜在表示对齐（`align_low_fps_latents`）**：17 帧低帧率视频经 VAE 编码为 `T_low=5`；第 `0` 个潜在时间步保留不动，第 `1..4` 个时间步沿时间维 `repeat_interleave(4)` 连续复制 4 份，扩展至 `T=17` 与目标潜在空间对齐。
+  - **关键帧相位掩码（`build_vfi_phase_mask`）**：形状 `(B, 4, T, h, w)`，`t=0` 为 `[1, 1, 1, 1]`，`t>=1` 为 `[0, 0, 0, 1]`。
+  - **默认分辨率**：`480p`（`height=480, width=832`，VAE 潜在空间 `60×104`，65 帧对应 DiT token 序列长度 `26,520`，默认关闭 VAE tiling `tiled=False`）。
+
+### 1.2 训练、推理与评测基建
+- **固定文本特征预缓存**：训练默认使用固定插帧提示词 `DEFAULT_VFI_FIXED_PROMPT`；8 卡启动时仅由 Rank 0 计算一次 `(1, 512, 4096)` 的 `UMT5-XXL` 特征并落盘至 `<output_path>/fixed_prompt_context.pt`，随后全部进程跳过加载约 9.5GB 的 UMT5 模型；推理自动检测并复用同目录下的缓存文件。
+- **训练模式**：
+  - `Full` 全量微调：DeepSpeed ZeRO-2，`trainable_models="dit"`。
+  - `LoRA` 微调：DDP，`lora_base_model="dit"`，**额外解冻 36 通道 `patch_embedding` 全参数**，并在保存与加载 LoRA Checkpoint 时同步包含 `patch_embedding.` 权重。
+- **多卡推理、分目录导出与分阶段时延剖析**：
+  - 支持单视频与文件夹递归扫描（`torchrun` 8 卡均匀分片并行）。
+  - 结果按 `vfi/`、`input_low/`、`gt/`、`compare/`、`metrics/` 分独立子目录保存，文件名携带 `<ckpt_tag>`（如 `step-2000`），便于同一输出目录下横向对比不同训练步数或方案。
+  - 支持 `--first_clip_only`（low-fps 仅取前 17 帧 / GT 仅取前 65 帧），并内置 CUDA 同步推理测速，统计端到端（`e2e_s`）、VAE 编码（`encoder_s`）、DiT 去噪（`dit_s` / `dit_per_step_s`）与 VAE 解码（`decoder_s`）耗时（输出 `latency_summary_<ckpt_tag>.json`）。
+
+### 1.3 核心代码模块索引
+
+| 模块路径 | 当前职责 |
+| :--- | :--- |
+| `diffsynth/models/wan_video_vfi.py` | 低帧率 Latent 对齐、4ch 相位掩码构造、DiT `16->36` 通道扩展、LoRA+`patch_embedding` 权重加载、固定 Prompt 缓存读写 |
+| `diffsynth/models/wan_video_dit.py` | `WanModel.forward` 支持当 `y is not None and require_vae_embedding` 时沿通道拼接条件 `y` |
+| `diffsynth/configs/model_configs.py` | 注册 36 通道 `Wan2.1-VFI-1.3B` 模型配置与 `model_hash` |
+| `diffsynth/pipelines/wan_video.py` | `WanVideoUnit_VFIShapeInitializer`、`WanVideoUnit_VFIEmbedder` 及 `timing_stats` 分阶段 CUDA 同步计时 |
+| `examples/wanvideo/vfi/dataset.py` | `OpenVidHDVFIDataset`（480p 中心裁剪缩放、65f/17f 采样、8 卡 DataLoader CoW 内存优化） |
+| `examples/wanvideo/vfi/train_vfi.py` | `WanVFITrainingModule`、Rank-0 Prompt 预缓存、Full / LoRA 训练入口 |
+| `examples/wanvideo/vfi/infer_vfi.py` | 单视频/文件夹多卡并行推理、长视频滑窗、`--first_clip_only`、PSNR/SSIM 评测与分阶段时延统计 |
+| `examples/wanvideo/vfi/scripts/` | 8× A100 Full/LoRA 训练启动脚本（`train_*_480p_8xa100.sh`）、推理与 GT 评测脚本（`infer_vfi_480p.sh`、`eval_gt_480p_8xa100.sh`） |
+| `examples/wanvideo/vfi/test_vfi_pipeline.py` | 自包含单元测试套件（对齐/掩码、`model_hash`、零初始化等价性、Full/LoRA 梯度更新、数据集、评测与时延汇总） |
+
+---
+
+## 2. 方案演进记录（Iteration Log）
+
+- **2026-11-25 — Baseline v1 初始方案搭建**：完成基于 `Wan2.1-T2V-1.3B` 的 36 通道条件拼接（16ch noisy latent + 16ch aligned low-fps latent + 4ch phase mask）模型扩展、Pipeline 单元、OpenVidHD 数据集加载与 Full/LoRA 训练推理代码。
+- **2026-11-26 — 480p 训推适配与固定 Prompt 缓存**：训推默认分辨率切换至 `480×832` 以提升 8× A100 吞吐效率；新增 Rank-0 预缓存 `fixed_prompt_context.pt`，消除训练期 8 卡重复加载 9.5GB UMT5 的显存开销。
+- **2026-11-26 (`886fa42`) — 默认通道顺序调整为 `latent_first`**：将 `y` 拼接顺序默认由 `mask_first` 调整为 `latent_first`（即 `[z_cond(16), mask(4)]`，总输入 `[latents(16), z_cond(16), mask(4)]`）。
+- **2026-11-26 ~ 2026-11-30 (`9a47f24` ~ `dfa2993`) — 评测与推理剖析体系完善**：支持文件夹递归扫描 8 卡并行推理、`vfi/`+`input_low/`+`gt/` 分目录带 `<ckpt_tag>` 归档、`--first_clip_only` 首片段快速评测，以及 E2E / Encoder / DiT / Decoder 分阶段 CUDA 同步时延统计。
+
+---
+
+## 3. 质量与速度实验台账（Quality & Speed Leaderboard）
+
+> 每次在 8× A100 完成训练评测或测速后在此表追加记录（默认评测设定：480p `480×832`，65f GT / 17f low-fps，`first_clip_only`）：
+
+| 日期 | 方案版本 / 实验名 | 训练模式 & 步数 | 相比上一版核心变化 | PSNR / SSIM | 时延 E2E (`Enc` / `DiT` / `Dec`) | 视觉现象与分析结论 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 待回填 | Baseline v1 (Full) | Full ZeRO-2 / `step-?` | 36ch `latent_first` + `T=5->17` 复制对齐 + 4ch 相位掩码 | *待评测* | *待测速* | 待在 8× A100 启动 OpenVidHD 基线训练并采集基准指标 |
+| 待回填 | Baseline v1 (LoRA) | LoRA r32 + `patch_embedding` / `step-?` | 参数高效微调对照 | *待评测* | *待测速* | 对比与 Full 微调的收敛速度与画质上限差距 |
+
+---
+
+## 4. 下一步计划与候选研究方向（Next Steps & Open Directions）
+
+### 4.1 近期直接待办（Immediate TODOs）
+- [ ] 在 8× A100 服务器上启动 Baseline v1 训练（OpenVidHD 480p），跑通 `eval_gt_480p_8xa100.sh` 与 `infer_vfi_480p.sh` 获取首组 PSNR/SSIM 与 `Encoder / DiT / Decoder` 耗时占比基准数据。
+- [ ] 分析基线模型在大运动、遮挡边界、细小纹理上的主要退化模式，以及推理端端到端时延的核心瓶颈阶段。
+
+### 4.2 “更好（Quality）”候选探索方向
+- **更精细的条件时序对齐与注入**：探索用潜在空间插值、可学习时序上采样模块或跨帧注意力替代当前的 `repeat_interleave(4)` 阶梯式复制，减少运动阶跃伪影。
+- **关键帧一致性增强**：研究首尾/关键帧硬约束替换、关键帧重建辅助监督或更丰富的连续相位编码方式。
+- **训练目标与噪声调度优化**：针对 VFI 强条件确定性较高的特点，探索 Flow Matching 时间步采样分布（timestep shift / logit-normal 偏置）与像素/感知/时序一致性损失。
+
+### 4.3 “更快（Speed）”候选探索方向
+- **无分类器引导（CFG）简化**：由于插帧条件强且使用固定文本特征，验证 `cfg_scale=1.0`（去掉 negative 分支，DiT 单步计算量直接减半）在训练/推理对齐下的质量无损性。
+- **去噪步数压缩与蒸馏**：评估从默认 50 步下探至 4–12 步的质量衰减曲线，探索少步数一致性蒸馏或轨迹截断训练。
+- **主干与编解码器加速**：结合 `Encoder / DiT / Decoder` 实测耗时占比，针对性引入高效注意力算子（FlashAttention / SageAttention / 局部时空稀疏注意力）或轻量化 VAE 加速策略。
