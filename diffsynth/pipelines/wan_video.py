@@ -1,4 +1,4 @@
-import torch, types, math
+import torch, types, math, time
 import numpy as np
 from PIL import Image
 from einops import repeat
@@ -31,6 +31,17 @@ from ..models.wan_video_mot import MotWanModel
 from ..models.wav2vec import WanS2VAudioEncoder
 from ..models.longcat_video_dit import LongCatVideoTransformer3DModel
 from ..models.wan_animate_2_dit import WanAnimate2Transformer
+
+
+def _sync_device_perf_counter(device) -> float:
+    dev_str = str(device)
+    if dev_str.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+    elif dev_str.startswith("npu") and hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.synchronize(device)
+    elif dev_str.startswith("mps") and hasattr(torch, "backends") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        torch.mps.synchronize()
+    return time.perf_counter()
 
 
 class WanVideoPipeline(BasePipeline):
@@ -292,7 +303,11 @@ class WanVideoPipeline(BasePipeline):
         # progress_bar
         progress_bar_cmd=tqdm,
         output_type: Literal["quantized", "floatpoint"] = "quantized",
+        timing_stats: Optional[dict] = None,
     ):
+        if timing_stats is not None:
+            t_enc_start = _sync_device_perf_counter(self.device)
+
         # Scheduler
         self.scheduler.set_timesteps(num_inference_steps, denoising_strength=denoising_strength, shift=sigma_shift)
         
@@ -336,6 +351,8 @@ class WanVideoPipeline(BasePipeline):
         }
         for unit in self.units:
             inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
+        if timing_stats is not None:
+            t_enc_end = _sync_device_perf_counter(self.device)
 
         # Denoise
         self.load_models_to_device(self.in_iteration_models)
@@ -380,6 +397,8 @@ class WanVideoPipeline(BasePipeline):
         # post-denoising, pre-decoding processing logic
         for unit in self.post_units:
             inputs_shared, _, _ = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
+        if timing_stats is not None:
+            t_dit_end = _sync_device_perf_counter(self.device)
         # Decode
         self.load_models_to_device(['vae'])
         if framewise_decoding:
@@ -394,6 +413,13 @@ class WanVideoPipeline(BasePipeline):
             if inputs_shared.get("vfi_target_num_frames") is not None:
                 video = video[:, :, :inputs_shared["vfi_target_num_frames"]]
         self.load_models_to_device([])
+        if timing_stats is not None:
+            t_dec_end = _sync_device_perf_counter(self.device)
+            timing_stats["encoder_s"] = float(t_enc_end - t_enc_start)
+            timing_stats["dit_s"] = float(t_dit_end - t_enc_end)
+            timing_stats["decoder_s"] = float(t_dec_end - t_dit_end)
+            timing_stats["num_inference_steps"] = int(num_inference_steps)
+            timing_stats["dit_per_step_s"] = float(t_dit_end - t_enc_end) / max(1, int(num_inference_steps))
         return video
 
 

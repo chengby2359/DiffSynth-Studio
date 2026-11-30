@@ -22,7 +22,8 @@ MODE="${MODE:-low_fps}"                       # "low_fps" (default) or "gt"
 INPUT_PATH="${INPUT_PATH:?Please set INPUT_PATH to a video file or folder path}"
 OUTPUT_DIR="${OUTPUT_DIR:-./outputs/vfi_480p}"
 NUM_GPUS="${NUM_GPUS:-8}"
-FIRST_CLIP_ONLY="${FIRST_CLIP_ONLY:-0}"       # Set to 1/true to process only first 17f (low_fps) or first 65f (gt)
+FIRST_CLIP_ONLY="${FIRST_CLIP_ONLY:-0}"       # Set to 1/true to process only first 17f (low_fps) or first 65f (gt) + profile latency
+WARMUP_RUNS="${WARMUP_RUNS:-0}"               # Optional untimed warmup runs per GPU when FIRST_CLIP_ONLY=1
 NUM_LOW_FRAMES="${NUM_LOW_FRAMES:-}"          # Optional explicit max frames in low_fps mode
 NUM_GT_FRAMES="${NUM_GT_FRAMES:-}"            # Optional explicit max frames in gt mode
 
@@ -51,7 +52,7 @@ else
 fi
 
 if [[ "${FIRST_CLIP_ONLY}" == "1" || "${FIRST_CLIP_ONLY,,}" == "true" ]]; then
-  EXTRA_ARGS+=(--first_clip_only)
+  EXTRA_ARGS+=(--first_clip_only --warmup_runs "${WARMUP_RUNS}")
 fi
 
 if [[ -n "${DIT_CKPT}" ]]; then

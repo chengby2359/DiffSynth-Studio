@@ -5,6 +5,7 @@ import math
 import os
 import re
 import sys
+import time
 import traceback
 from typing import Optional
 
@@ -35,6 +36,7 @@ from diffsynth.pipelines.wan_video import (
     ModelConfig,
     WanVideoPipeline,
     WanVideoUnit_PromptEmbedder,
+    _sync_device_perf_counter,
 )
 from diffsynth.utils.data import save_video
 
@@ -539,10 +541,11 @@ def run_vfi_inference_preprocessed(
     pads: tuple[int, int, int, int],
     args,
     show_progress: bool = True,
+    timing_stats: Optional[dict] = None,
 ) -> list[Image.Image]:
     """
     Run VFI denoising & decoding on spatially preprocessed low-FPS frames `proc_frames`,
-    supporting chunked sliding-window inference for long videos.
+    supporting chunked sliding-window inference for long videos and stage-level timing in single-clip mode.
     """
     w_proc, h_proc = proc_frames[0].size
     chunk_size = args.chunk_low_frames
@@ -565,6 +568,7 @@ def run_vfi_inference_preprocessed(
             tile_size=(args.tile_size_h, args.tile_size_w),
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
             progress_bar_cmd=pbar,
+            timing_stats=timing_stats,
         )
         return unpad_frames(out_frames, pads)
 
@@ -637,6 +641,116 @@ def resolve_max_input_frames(args, is_gt_mode: bool) -> Optional[int]:
         return None
 
 
+def run_first_clip_timed_inference(
+    pipe: WanVideoPipeline,
+    raw_low_frames: list[Image.Image],
+    args,
+    show_progress: bool,
+    need_warmup: bool = False,
+) -> tuple[list[Image.Image], list[Image.Image], dict]:
+    """
+    Execute a single-clip (17f -> 65f) VFI inference with device-synchronized latency breakdown:
+      - `e2e_s`: end-to-end inference latency (spatial preprocess + encoder + dit + decoder + postprocess,
+        excluding disk video read/write and PSNR/SSIM metric computation).
+      - `encoder_s`: VAE condition encoding + prompt/noise setup stage.
+      - `dit_s` & `dit_per_step_s`: iterative DiT denoising stage.
+      - `decoder_s`: VAE decoding + frame tensor-to-PIL conversion stage.
+    Returns `(pred_frames, effective_low_frames, latency_dict)`.
+    """
+    if need_warmup and args.warmup_runs > 0:
+        w_proc, w_pads = preprocess_spatial_frames(raw_low_frames, args)
+        for _ in range(args.warmup_runs):
+            _ = run_vfi_inference_preprocessed(
+                pipe, w_proc, w_pads, args, show_progress=False, timing_stats=None
+            )
+        _sync_device_perf_counter(pipe.device)
+
+    stage_stats: dict = {}
+    t_e2e_start = _sync_device_perf_counter(pipe.device)
+
+    proc_low_frames, pads = preprocess_spatial_frames(raw_low_frames, args)
+    effective_low_frames = unpad_frames(proc_low_frames, pads)
+    pred_frames = run_vfi_inference_preprocessed(
+        pipe,
+        proc_low_frames,
+        pads,
+        args,
+        show_progress=show_progress,
+        timing_stats=stage_stats,
+    )
+    if args.replace_keyframes:
+        for k_idx, src_frame in enumerate(effective_low_frames):
+            out_idx = k_idx * args.vfi_stride
+            if out_idx < len(pred_frames) and src_frame.size == pred_frames[out_idx].size:
+                pred_frames[out_idx] = src_frame
+
+    t_e2e_end = _sync_device_perf_counter(pipe.device)
+    e2e_s = float(t_e2e_end - t_e2e_start)
+    encoder_s = float(stage_stats.get("encoder_s", 0.0))
+    dit_s = float(stage_stats.get("dit_s", 0.0))
+    decoder_s = float(stage_stats.get("decoder_s", 0.0))
+    num_steps = int(stage_stats.get("num_inference_steps", args.num_inference_steps))
+    dit_per_step_s = float(stage_stats.get("dit_per_step_s", dit_s / max(1, num_steps)))
+
+    latency_record = {
+        "e2e_s": e2e_s,
+        "encoder_s": encoder_s,
+        "dit_s": dit_s,
+        "dit_per_step_s": dit_per_step_s,
+        "decoder_s": decoder_s,
+        "num_input_frames": len(effective_low_frames),
+        "num_output_frames": len(pred_frames),
+        "num_inference_steps": num_steps,
+        "resolution": f"{pred_frames[0].size[0]}x{pred_frames[0].size[1]}",
+    }
+    return pred_frames, effective_low_frames, latency_record
+
+
+def format_latency_brief(lat: dict) -> str:
+    return (
+        f"Latency E2E={lat['e2e_s']:.3f}s "
+        f"(encoder={lat['encoder_s']:.3f}s, dit={lat['dit_s']:.3f}s [{lat['dit_per_step_s'] * 1000:.1f}ms/step], "
+        f"decoder={lat['decoder_s']:.3f}s)"
+    )
+
+
+def summarize_latency_records(records: list[dict]) -> Optional[dict]:
+    if len(records) == 0:
+        return None
+
+    keys = ("e2e_s", "encoder_s", "dit_s", "dit_per_step_s", "decoder_s")
+
+    def _agg(subset: list[dict]) -> dict:
+        out = {"num_clips": len(subset)}
+        for k in keys:
+            arr = np.array([r[k] for r in subset], dtype=np.float64)
+            out[f"mean_{k}"] = float(np.mean(arr))
+            out[f"median_{k}"] = float(np.median(arr))
+            out[f"std_{k}"] = float(np.std(arr))
+        mean_e2e = out["mean_e2e_s"]
+        if mean_e2e > 0:
+            mean_out_frames = float(np.mean([r["num_output_frames"] for r in subset]))
+            out["effective_output_fps"] = float(mean_out_frames / mean_e2e)
+            out["stage_share_pct"] = {
+                "encoder_pct": round(100.0 * out["mean_encoder_s"] / mean_e2e, 2),
+                "dit_pct": round(100.0 * out["mean_dit_s"] / mean_e2e, 2),
+                "decoder_pct": round(100.0 * out["mean_decoder_s"] / mean_e2e, 2),
+            }
+        return out
+
+    summary = {
+        "resolution": records[0].get("resolution"),
+        "num_input_frames": records[0].get("num_input_frames"),
+        "num_output_frames": records[0].get("num_output_frames"),
+        "num_inference_steps": records[0].get("num_inference_steps"),
+        "all_clips": _agg(records),
+    }
+    steady = [r for r in records if r.get("is_steady_state", False)]
+    if len(steady) > 0:
+        summary["steady_state"] = _agg(steady)
+    return summary
+
+
 def build_output_paths(out_dir: str, rel_stem: str, ckpt_tag: str) -> dict[str, str]:
     """
     Place `vfi`, `input_low`, `gt` (plus optional `compare` and per-video `metrics`) into
@@ -660,31 +774,43 @@ def process_single_low_fps_video(
     args,
     rank_tag: str,
     show_progress: bool,
-):
+    exec_count_on_rank: int = 0,
+) -> Optional[dict]:
     paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
     vfi_out_path = paths["vfi"]
     low_out_path = paths["input_low"]
 
     if args.skip_existing and os.path.isfile(vfi_out_path) and os.path.getsize(vfi_out_path) > 0:
         print(f"{rank_tag} Skipping existing `{vfi_out_path}`.")
-        return
+        return None
 
     max_low_f = resolve_max_input_frames(args, is_gt_mode=False)
     raw_low_frames, in_fps = read_video_frames(video_path, max_frames=max_low_f)
     if len(raw_low_frames) < 2:
         raise ValueError(f"Video `{video_path}` has {len(raw_low_frames)} frames (< 2).")
 
-    proc_low_frames, pads = preprocess_spatial_frames(raw_low_frames, args)
-    effective_low_frames = unpad_frames(proc_low_frames, pads)
-
-    pred_frames = run_vfi_inference_preprocessed(
-        pipe, proc_low_frames, pads, args, show_progress=show_progress
-    )
-    if args.replace_keyframes:
-        for k_idx, src_frame in enumerate(effective_low_frames):
-            out_idx = k_idx * args.vfi_stride
-            if out_idx < len(pred_frames) and src_frame.size == pred_frames[out_idx].size:
-                pred_frames[out_idx] = src_frame
+    latency_record = None
+    if args.first_clip_only:
+        pred_frames, effective_low_frames, latency_record = run_first_clip_timed_inference(
+            pipe=pipe,
+            raw_low_frames=raw_low_frames,
+            args=args,
+            show_progress=show_progress,
+            need_warmup=(exec_count_on_rank == 0),
+        )
+        latency_record["video"] = rel_stem
+        latency_record["is_steady_state"] = bool(args.warmup_runs > 0 or exec_count_on_rank > 0)
+    else:
+        proc_low_frames, pads = preprocess_spatial_frames(raw_low_frames, args)
+        effective_low_frames = unpad_frames(proc_low_frames, pads)
+        pred_frames = run_vfi_inference_preprocessed(
+            pipe, proc_low_frames, pads, args, show_progress=show_progress
+        )
+        if args.replace_keyframes:
+            for k_idx, src_frame in enumerate(effective_low_frames):
+                out_idx = k_idx * args.vfi_stride
+                if out_idx < len(pred_frames) and src_frame.size == pred_frames[out_idx].size:
+                    pred_frames[out_idx] = src_frame
 
     out_fps = args.output_fps if args.output_fps is not None else in_fps * args.vfi_stride
     low_save_fps = out_fps / args.vfi_stride
@@ -696,11 +822,13 @@ def process_single_low_fps_video(
         cmp_frames = build_side_by_side_frames(effective_low_frames, pred_frames, vfi_stride=args.vfi_stride)
         save_video_silent(cmp_frames, paths["compare"], fps=out_fps, quality=args.video_quality)
 
+    lat_suffix = f" | {format_latency_brief(latency_record)}" if latency_record is not None else ""
     print(
         f"{rank_tag} Done `{os.path.basename(video_path)}` [{ckpt_tag}] -> "
         f"vfi: {len(pred_frames)}f@{out_fps:.2f}fps, input_low: {len(effective_low_frames)}f@{low_save_fps:.2f}fps, "
-        f"size={pred_frames[0].size}"
+        f"size={pred_frames[0].size}{lat_suffix}"
     )
+    return latency_record
 
 
 def process_single_gt_video(
@@ -712,7 +840,8 @@ def process_single_gt_video(
     args,
     rank_tag: str,
     show_progress: bool,
-) -> Optional[dict]:
+    exec_count_on_rank: int = 0,
+) -> tuple[Optional[dict], Optional[dict]]:
     paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
     vfi_out_path = paths["vfi"]
     low_out_path = paths["input_low"]
@@ -723,7 +852,7 @@ def process_single_gt_video(
         with open(per_video_metric_path, "r", encoding="utf-8") as f:
             cached_m = json.load(f)
         print(f"{rank_tag} Loaded existing metrics for `{rel_stem}` [{ckpt_tag}] (PSNR={cached_m['psnr_all']:.2f} dB).")
-        return cached_m
+        return cached_m, None
 
     max_f = resolve_max_input_frames(args, is_gt_mode=True)
     raw_gt_frames, gt_fps = read_video_frames(video_path, max_frames=max_f)
@@ -732,7 +861,11 @@ def process_single_gt_video(
             f"GT video `{video_path}` has {len(raw_gt_frames)} frames (< {args.vfi_stride + 1} required for stride={args.vfi_stride})."
         )
 
-    # Spatially convert GT to 480p (or reflect-pad if spatial_mode=='pad')
+    valid_gt_len = ((len(raw_gt_frames) - 1) // args.vfi_stride) * args.vfi_stride + 1
+    raw_gt_frames = raw_gt_frames[:valid_gt_len]
+    raw_low_frames = raw_gt_frames[::args.vfi_stride]
+
+    # Spatially convert GT to 480p (for PSNR/SSIM evaluation & `_gt.mp4` saving)
     if args.spatial_mode == "resize_crop":
         cropper = ImageCropAndResize(
             height=args.height,
@@ -745,24 +878,32 @@ def process_single_gt_video(
     else:
         gt_frames = raw_gt_frames
 
-    valid_gt_len = ((len(gt_frames) - 1) // args.vfi_stride) * args.vfi_stride + 1
-    gt_frames = gt_frames[:valid_gt_len]
-    low_fps_frames = gt_frames[::args.vfi_stride]
-
-    proc_low_frames, pads = (
-        pad_frames_to_multiple_of_16(low_fps_frames)
-        if args.spatial_mode == "pad"
-        else (low_fps_frames, (0, 0, 0, 0))
-    )
-    pred_frames = run_vfi_inference_preprocessed(
-        pipe, proc_low_frames, pads, args, show_progress=show_progress
-    )
-
-    if args.replace_keyframes:
-        for k_idx, src_frame in enumerate(low_fps_frames):
-            out_idx = k_idx * args.vfi_stride
-            if out_idx < len(pred_frames):
-                pred_frames[out_idx] = src_frame
+    latency_record = None
+    if args.first_clip_only:
+        pred_frames, low_fps_frames, latency_record = run_first_clip_timed_inference(
+            pipe=pipe,
+            raw_low_frames=raw_low_frames,
+            args=args,
+            show_progress=show_progress,
+            need_warmup=(exec_count_on_rank == 0),
+        )
+        latency_record["video"] = rel_stem
+        latency_record["is_steady_state"] = bool(args.warmup_runs > 0 or exec_count_on_rank > 0)
+    else:
+        low_fps_frames = gt_frames[::args.vfi_stride]
+        proc_low_frames, pads = (
+            pad_frames_to_multiple_of_16(low_fps_frames)
+            if args.spatial_mode == "pad"
+            else (low_fps_frames, (0, 0, 0, 0))
+        )
+        pred_frames = run_vfi_inference_preprocessed(
+            pipe, proc_low_frames, pads, args, show_progress=show_progress
+        )
+        if args.replace_keyframes:
+            for k_idx, src_frame in enumerate(low_fps_frames):
+                out_idx = k_idx * args.vfi_stride
+                if out_idx < len(pred_frames):
+                    pred_frames[out_idx] = src_frame
 
     metrics = evaluate_vfi_predictions(
         pred_frames, gt_frames, vfi_stride=args.vfi_stride, metric_device=args.device
@@ -770,6 +911,8 @@ def process_single_gt_video(
     metrics["video"] = rel_stem
     metrics["video_path"] = video_path
     metrics["ckpt_tag"] = ckpt_tag
+    if latency_record is not None:
+        metrics["latency"] = latency_record
 
     out_fps = args.output_fps if args.output_fps is not None else gt_fps
     low_save_fps = out_fps / args.vfi_stride
@@ -790,12 +933,13 @@ def process_single_gt_video(
     with open(per_video_metric_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, ensure_ascii=False)
 
+    lat_suffix = f" | {format_latency_brief(latency_record)}" if latency_record is not None else ""
     print(
         f"{rank_tag} Done `{rel_stem}` [{ckpt_tag}] ({gt_frames[0].size[0]}x{gt_frames[0].size[1]}) | "
         f"PSNR(all/inter/key): {metrics['psnr_all']:.2f} / {metrics['psnr_interpolated']:.2f} / {metrics['psnr_keyframes']:.2f} dB | "
-        f"SSIM(all/inter): {metrics['ssim_all']:.4f} / {metrics['ssim_interpolated']:.4f}"
+        f"SSIM(all/inter): {metrics['ssim_all']:.4f} / {metrics['ssim_interpolated']:.4f}{lat_suffix}"
     )
-    return metrics
+    return metrics, latency_record
 
 
 def summarize_dataset_metrics(per_video_metrics: list[dict], failed_items: list[dict]) -> dict:
@@ -844,7 +988,11 @@ def parse_args():
     parser.add_argument("--metrics_output", type=str, default=None, help="Optional JSON path for aggregated metrics in --gt_video mode (defaults to `<output_dir>/summary_metrics.json`).")
     parser.add_argument(
         "--first_clip_only", default=False, action="store_true",
-        help="Only process the first single clip per video: first 17 frames in `--input_video` (low-FPS) mode, and first 65 frames in `--gt_video` (GT) mode.",
+        help="Only process the first single clip per video (first 17 frames in low-FPS mode, first 65 frames in GT mode) and profile E2E / encoder / DiT / decoder latency.",
+    )
+    parser.add_argument(
+        "--warmup_runs", type=int, default=0,
+        help="Optional untimed warmup runs per GPU on the first clip when --first_clip_only is enabled (e.g. 1 for single-video steady-state latency benchmark).",
     )
     parser.add_argument("--num_low_frames", type=int, default=None, help="Optional max frames per video in --input_video mode (defaults to 17 if --first_clip_only, else full video).")
     parser.add_argument("--num_gt_frames", type=int, default=None, help="Optional max GT frames per video in --gt_video mode (defaults to 65 if --first_clip_only, else full video).")
@@ -922,13 +1070,15 @@ def main():
     show_pbar = (rank == 0)
 
     local_metrics: list[dict] = []
+    local_latencies: list[dict] = []
     local_failures: list[dict] = []
+    exec_count_on_rank = 0
 
     for local_idx, (video_path, rel_stem) in enumerate(my_tasks):
         rank_tag = f"[GPU {rank}/{world_size} | {local_idx + 1}/{len(my_tasks)}]"
         try:
             if args.input_video is not None:
-                process_single_low_fps_video(
+                lat = process_single_low_fps_video(
                     pipe=pipe,
                     video_path=video_path,
                     out_dir=out_dir,
@@ -937,9 +1087,13 @@ def main():
                     args=args,
                     rank_tag=rank_tag,
                     show_progress=show_pbar,
+                    exec_count_on_rank=exec_count_on_rank,
                 )
+                if lat is not None:
+                    local_latencies.append(lat)
+                    exec_count_on_rank += 1
             else:
-                m = process_single_gt_video(
+                m, lat = process_single_gt_video(
                     pipe=pipe,
                     video_path=video_path,
                     out_dir=out_dir,
@@ -948,9 +1102,13 @@ def main():
                     args=args,
                     rank_tag=rank_tag,
                     show_progress=show_pbar,
+                    exec_count_on_rank=exec_count_on_rank,
                 )
                 if m is not None:
                     local_metrics.append(m)
+                if lat is not None:
+                    local_latencies.append(lat)
+                    exec_count_on_rank += 1
         except Exception as e:
             err_info = {"video": rel_stem, "video_path": video_path, "rank": rank, "error": str(e)}
             local_failures.append(err_info)
@@ -958,19 +1116,40 @@ def main():
 
     if is_distributed:
         gathered_metrics = [None for _ in range(world_size)]
+        gathered_latencies = [None for _ in range(world_size)]
         gathered_failures = [None for _ in range(world_size)]
         dist.all_gather_object(gathered_metrics, local_metrics)
+        dist.all_gather_object(gathered_latencies, local_latencies)
         dist.all_gather_object(gathered_failures, local_failures)
         all_metrics = [item for sublist in gathered_metrics for item in sublist]
+        all_latencies = [item for sublist in gathered_latencies for item in sublist]
         all_failures = [item for sublist in gathered_failures for item in sublist]
     else:
         all_metrics = local_metrics
+        all_latencies = local_latencies
         all_failures = local_failures
 
     if rank == 0:
+        latency_summary = summarize_latency_records(all_latencies) if args.first_clip_only else None
+        if latency_summary is not None:
+            latency_path = os.path.join(out_dir, f"latency_summary_{ckpt_tag}.json")
+            os.makedirs(os.path.dirname(os.path.abspath(latency_path)), exist_ok=True)
+            with open(latency_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"ckpt_tag": ckpt_tag, "summary": latency_summary, "per_video": all_latencies},
+                    f,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            print("\n[VFI] ==================== First-Clip Latency Summary ====================")
+            print(json.dumps(latency_summary, indent=2, ensure_ascii=False))
+            print(f"[VFI] Latency breakdown saved to `{latency_path}`.")
+
         if args.gt_video is not None:
             summary = summarize_dataset_metrics(all_metrics, all_failures)
             summary["ckpt_tag"] = ckpt_tag
+            if latency_summary is not None:
+                summary["latency_summary"] = latency_summary
             summary_path = (
                 args.metrics_output
                 if args.metrics_output is not None

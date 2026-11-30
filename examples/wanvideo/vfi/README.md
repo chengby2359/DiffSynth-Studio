@@ -47,7 +47,7 @@ bash examples/wanvideo/vfi/scripts/train_lora_480p_8xa100.sh
   - **同屏拼接与指标子目录**：开启 `--save_side_by_side` 时输出至 `<output_dir>/compare/<stem>_compare_<ckpt_tag>.mp4`；GT 模式下单视频指标输出至 `<output_dir>/metrics/<stem>_metrics_<ckpt_tag>.json`，全局汇总指标输出至 `<output_dir>/summary_metrics_<ckpt_tag>.json`。
 
 ### 启动脚本一：低帧率单视频或文件夹插帧（`infer_vfi_480p.sh`）
-- 默认处理完整视频（长视频自动按 17 帧窗口滑窗拼接）；若只需推理每个视频的首个片段（**low-fps 前 17 帧 / GT 前 65 帧**），可设置环境变量 `FIRST_CLIP_ONLY=1` 或在命令末尾附加 `--first_clip_only`。
+- 默认处理完整视频（长视频自动按 17 帧窗口滑窗拼接）；若开启 `FIRST_CLIP_ONLY=1`（或 `--first_clip_only`），则仅处理每个视频的首个片段（**low-fps 前 17 帧 / GT 前 65 帧**），并**自动开启 CUDA 同步推理时延统计**，输出端到端（`e2e_s`）、编码器（`encoder_s`）、去噪主干（`dit_s` / `dit_per_step_s`）与解码器（`decoder_s`）的逐样本及全局稳态均值（保存至 `<output_dir>/latency_summary_<ckpt_tag>.json`；单视频测速可加 `WARMUP_RUNS=1` 预热）。
 
 ```bash
 # 1) 推理整个文件夹（自动 8 卡并行；加 FIRST_CLIP_ONLY=1 仅处理每个低帧率视频的前 17 帧）

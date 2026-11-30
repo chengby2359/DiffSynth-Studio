@@ -54,9 +54,11 @@ from infer_vfi import (
     discover_video_tasks,
     evaluate_vfi_predictions,
     extract_ckpt_step_tag,
+    format_latency_brief,
     pad_frames_to_multiple_of_16,
     resolve_max_input_frames,
     summarize_dataset_metrics,
+    summarize_latency_records,
     unpad_frames,
 )
 
@@ -377,6 +379,42 @@ def test_folder_discovery_sharding_and_comparison_export():
         open(os.path.join(in_dir, "vfi", "clip_00_vfi_step-2000.mp4"), "wb").close()
         same_dir_tasks = discover_video_tasks(in_dir, in_dir)
         assert len(same_dir_tasks) == 10 and all("vfi_step-2000" not in t[1] for t in same_dir_tasks)
+
+        # Verify first_clip_only latency aggregation (all_clips & steady_state)
+        lat_recs = [
+            {
+                "video": "clip_00",
+                "e2e_s": 5.0,
+                "encoder_s": 0.2,
+                "dit_s": 4.4,
+                "dit_per_step_s": 4.4 / 50,
+                "decoder_s": 0.35,
+                "num_input_frames": 17,
+                "num_output_frames": 65,
+                "num_inference_steps": 50,
+                "resolution": "832x480",
+                "is_steady_state": False,
+            },
+            {
+                "video": "clip_01",
+                "e2e_s": 4.0,
+                "encoder_s": 0.15,
+                "dit_s": 3.5,
+                "dit_per_step_s": 3.5 / 50,
+                "decoder_s": 0.30,
+                "num_input_frames": 17,
+                "num_output_frames": 65,
+                "num_inference_steps": 50,
+                "resolution": "832x480",
+                "is_steady_state": True,
+            },
+        ]
+        lat_sum = summarize_latency_records(lat_recs)
+        assert lat_sum["all_clips"]["num_clips"] == 2
+        assert abs(lat_sum["all_clips"]["mean_e2e_s"] - 4.5) < 1e-6
+        assert lat_sum["steady_state"]["num_clips"] == 1
+        assert abs(lat_sum["steady_state"]["mean_e2e_s"] - 4.0) < 1e-6
+        assert "encoder=" in format_latency_brief(lat_recs[0])
     print("  -> Passed!")
 
 
