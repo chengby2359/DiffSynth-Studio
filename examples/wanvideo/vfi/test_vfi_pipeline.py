@@ -53,6 +53,7 @@ from infer_vfi import (
     discover_video_tasks,
     evaluate_vfi_predictions,
     pad_frames_to_multiple_of_16,
+    resolve_max_input_frames,
     summarize_dataset_metrics,
     unpad_frames,
 )
@@ -349,6 +350,16 @@ def test_folder_discovery_sharding_and_comparison_export():
         assert summary["num_succeeded_videos"] == 2
         assert abs(summary["mean_psnr_all"] - 31.0) < 1e-6
         assert [x["video"] for x in summary["per_video"]] == ["a", "b"]
+
+        # Verify `--first_clip_only` frame limits (17 for low-fps, 65 for gt, None when disabled)
+        from types import SimpleNamespace
+        args_full = SimpleNamespace(first_clip_only=False, num_low_frames=None, num_gt_frames=None, vfi_stride=4)
+        assert resolve_max_input_frames(args_full, is_gt_mode=False) is None
+        assert resolve_max_input_frames(args_full, is_gt_mode=True) is None
+
+        args_first = SimpleNamespace(first_clip_only=True, num_low_frames=None, num_gt_frames=None, vfi_stride=4)
+        assert resolve_max_input_frames(args_first, is_gt_mode=False) == 17
+        assert resolve_max_input_frames(args_first, is_gt_mode=True) == 65
     print("  -> Passed!")
 
 

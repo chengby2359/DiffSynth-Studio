@@ -46,14 +46,17 @@ bash examples/wanvideo/vfi/scripts/train_lora_480p_8xa100.sh
   - 额外追加 `--save_side_by_side` 可同步导出横向拼接同屏对比视频 `<stem>_compare.mp4`。
 
 ### 启动脚本一：低帧率单视频或文件夹插帧（`infer_vfi_480p.sh`）
+- 默认处理完整视频（长视频自动按 17 帧窗口滑窗拼接）；若只需推理每个视频的首个片段（**low-fps 前 17 帧 / GT 前 65 帧**），可设置环境变量 `FIRST_CLIP_ONLY=1` 或在命令末尾附加 `--first_clip_only`。
+
 ```bash
-# 1) 推理整个文件夹（自动 8 卡并行，若用 LoRA 权重可将 DIT_CKPT 换为 LORA_CKPT）
+# 1) 推理整个文件夹（自动 8 卡并行；加 FIRST_CLIP_ONLY=1 仅处理每个低帧率视频的前 17 帧）
+FIRST_CLIP_ONLY=1 \
 INPUT_PATH=/path/to/low_fps_folder \
 DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
 OUTPUT_DIR=./outputs/vfi_folder_480p \
 bash examples/wanvideo/vfi/scripts/infer_vfi_480p.sh
 
-# 2) 推理单个视频（自动单卡运行，可附加 --save_side_by_side 导出同屏拼接对比视频）
+# 2) 推理单个完整低帧率视频（自动单卡运行，可附加 --save_side_by_side 导出同屏拼接对比视频）
 INPUT_PATH=/path/to/demo_low.mp4 \
 DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
 OUTPUT_DIR=./outputs/vfi_single_480p \
@@ -62,7 +65,7 @@ bash examples/wanvideo/vfi/scripts/infer_vfi_480p.sh --save_side_by_side
 
 ### 启动脚本二：高帧率 GT 单视频或文件夹抽帧评测（`eval_gt_480p_8xa100.sh`）
 ```bash
-# 对验证集文件夹执行 8 卡并行抽帧重建，保存 _input_low / _vfi / _gt 视频并汇总全局 PSNR & SSIM
+# 对验证集文件夹执行 8 卡并行抽帧重建（默认 FIRST_CLIP_ONLY=1 仅取前 65 帧；设 FIRST_CLIP_ONLY=0 可评测完整长视频）
 GT_PATH=/path/to/openvidhd_val_folder \
 DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
 OUTPUT_DIR=./outputs/eval_480p \

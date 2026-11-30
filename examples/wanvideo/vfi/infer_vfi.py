@@ -570,6 +570,26 @@ def run_vfi_inference(
     return run_vfi_inference_preprocessed(pipe, proc_frames, pads, args, show_progress=show_progress)
 
 
+def resolve_max_input_frames(args, is_gt_mode: bool) -> Optional[int]:
+    """
+    Determine max frames to read per video:
+      - In `low-fps` mode: `args.num_low_frames` if > 0; else `17` when `--first_clip_only` is set; else `None` (full video).
+      - In `gt` mode: `args.num_gt_frames` if > 0; else `16 * vfi_stride + 1` (65 for stride=4) when `--first_clip_only` is set; else `None` (full video).
+    """
+    if is_gt_mode:
+        if args.num_gt_frames is not None and args.num_gt_frames > 0:
+            return int(args.num_gt_frames)
+        if args.first_clip_only:
+            return 16 * int(args.vfi_stride) + 1  # 65 frames when vfi_stride == 4
+        return None
+    else:
+        if args.num_low_frames is not None and args.num_low_frames > 0:
+            return int(args.num_low_frames)
+        if args.first_clip_only:
+            return 17
+        return None
+
+
 def process_single_low_fps_video(
     pipe: WanVideoPipeline,
     video_path: str,
@@ -585,7 +605,8 @@ def process_single_low_fps_video(
         print(f"{rank_tag} Skipping existing `{vfi_out_path}`.")
         return
 
-    raw_low_frames, in_fps = read_video_frames(video_path)
+    max_low_f = resolve_max_input_frames(args, is_gt_mode=False)
+    raw_low_frames, in_fps = read_video_frames(video_path, max_frames=max_low_f)
     if len(raw_low_frames) < 2:
         raise ValueError(f"Video `{video_path}` has {len(raw_low_frames)} frames (< 2).")
 
@@ -638,7 +659,7 @@ def process_single_gt_video(
         print(f"{rank_tag} Loaded existing metrics for `{rel_stem}` (PSNR={cached_m['psnr_all']:.2f} dB).")
         return cached_m
 
-    max_f = args.num_gt_frames if args.num_gt_frames and args.num_gt_frames > 0 else None
+    max_f = resolve_max_input_frames(args, is_gt_mode=True)
     raw_gt_frames, gt_fps = read_video_frames(video_path, max_frames=max_f)
     if len(raw_gt_frames) < args.vfi_stride + 1:
         raise ValueError(
@@ -751,7 +772,12 @@ def parse_args():
     parser.add_argument("--output_dir", type=str, default="./outputs/vfi_480p", help="Output directory for generated & reference comparison videos.")
     parser.add_argument("--output_path", type=str, default=None, help="Optional legacy alias for `--output_dir` (or explicit `.mp4` path in single-video mode).")
     parser.add_argument("--metrics_output", type=str, default=None, help="Optional JSON path for aggregated metrics in --gt_video mode (defaults to `<output_dir>/summary_metrics.json`).")
-    parser.add_argument("--num_gt_frames", type=int, default=65, help="Max GT frames per video in --gt_video mode (set <=0 to evaluate full video).")
+    parser.add_argument(
+        "--first_clip_only", default=False, action="store_true",
+        help="Only process the first single clip per video: first 17 frames in `--input_video` (low-FPS) mode, and first 65 frames in `--gt_video` (GT) mode.",
+    )
+    parser.add_argument("--num_low_frames", type=int, default=None, help="Optional max frames per video in --input_video mode (defaults to 17 if --first_clip_only, else full video).")
+    parser.add_argument("--num_gt_frames", type=int, default=None, help="Optional max GT frames per video in --gt_video mode (defaults to 65 if --first_clip_only, else full video).")
     parser.add_argument("--no_save_inputs", dest="save_inputs", action="store_false", default=True, help="Do not save `<stem>_input_low.mp4` and `<stem>_gt.mp4` reference videos.")
     parser.add_argument("--save_side_by_side", default=False, action="store_true", help="Also save a horizontally concatenated `<stem>_compare.mp4` comparison video.")
     parser.add_argument("--skip_existing", default=False, action="store_true", help="Skip videos whose output files already exist.")
@@ -810,10 +836,13 @@ def main():
 
     my_tasks = all_tasks[rank::world_size]
     if rank == 0:
-        mode_str = "Low-FPS Interpolation" if args.input_video is not None else "GT Subsampling & Evaluation"
+        is_gt_mode = args.gt_video is not None
+        mode_str = "GT Subsampling & Evaluation" if is_gt_mode else "Low-FPS Interpolation"
+        max_f_info = resolve_max_input_frames(args, is_gt_mode=is_gt_mode)
+        limit_str = f"first {max_f_info} frames" if max_f_info is not None else "full video"
         print(
-            f"[VFI] Mode: {mode_str} | Total videos: {len(all_tasks)} | World size: {world_size} GPUs | "
-            f"Output dir: `{out_dir}`"
+            f"[VFI] Mode: {mode_str} | Frame limit: {limit_str} | Total videos: {len(all_tasks)} | "
+            f"World size: {world_size} GPUs | Output dir: `{out_dir}`"
         )
 
     predownload_on_main_rank_if_distributed(args, is_distributed=is_distributed, rank=rank)
