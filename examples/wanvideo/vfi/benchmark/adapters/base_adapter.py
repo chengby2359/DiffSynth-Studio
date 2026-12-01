@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import datetime
 import json
@@ -36,6 +38,14 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     load_task_raw_gt_frames,
     save_prediction_frames_png,
 )
+
+
+def torch_load_compat(path: str, map_location: str = "cpu"):
+    """Load PyTorch checkpoints across PyTorch 1.x (no `weights_only` arg) and PyTorch 2.6+ (`weights_only=True` default)."""
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
 
 
 def interpolate_sequence_via_pairwise_2x(

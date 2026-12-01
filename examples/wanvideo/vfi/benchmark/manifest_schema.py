@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import dataclasses
 import datetime
 import hashlib
@@ -7,15 +9,12 @@ import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
-import imageio
 import numpy as np
 from PIL import Image
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
-
-from diffsynth.core.data.operators import ImageCropAndResize
 
 SPATIAL_PROTOCOLS = ("resize_crop_480p", "native_pad")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
@@ -206,6 +205,8 @@ def load_task_raw_gt_frames(task: BenchmarkClipTask) -> tuple[list[Image.Image],
     if not task.source_video_path or not os.path.isfile(task.source_video_path):
         raise FileNotFoundError(f"Missing source video `{task.source_video_path}` for clip `{task.clip_id}`.")
 
+    import imageio
+
     max_needed = max(task.gt_frame_indices) + 1
     wanted = set(task.gt_frame_indices)
     loaded_by_idx: dict[int, Image.Image] = {}
@@ -228,6 +229,23 @@ def load_task_raw_gt_frames(task: BenchmarkClipTask) -> tuple[list[Image.Image],
         )
     frames = [loaded_by_idx[idx] for idx in task.gt_frame_indices]
     return frames, fps
+
+
+def _crop_and_resize_pil(image: Image.Image, target_height: int, target_width: int) -> Image.Image:
+    """
+    Pure-PIL bit-exact equivalent of `diffsynth.core.data.operators.ImageCropAndResize`
+    (aspect-preserving bilinear resize + center crop), keeping `manifest_schema.py` free of
+    `diffsynth` / `torchvision` imports so external Python 3.7+ adapter environments work seamlessly.
+    """
+    rgb = image.convert("RGB")
+    width, height = rgb.size
+    scale = max(float(target_width) / float(width), float(target_height) / float(height))
+    resized_w = int(round(width * scale))
+    resized_h = int(round(height * scale))
+    resized = rgb.resize((resized_w, resized_h), Image.BILINEAR)
+    crop_left = int(round((resized_w - target_width) / 2.0))
+    crop_top = int(round((resized_h - target_height) / 2.0))
+    return resized.crop((crop_left, crop_top, crop_left + target_width, crop_top + target_height))
 
 
 def apply_eval_spatial_protocol(
@@ -254,14 +272,7 @@ def apply_eval_spatial_protocol(
         raise ValueError(
             f"`resize_crop_480p` target dimensions must be divisible by 16, got ({target_height}, {target_width})."
         )
-    cropper = ImageCropAndResize(
-        height=target_height,
-        width=target_width,
-        max_pixels=target_height * target_width,
-        height_division_factor=16,
-        width_division_factor=16,
-    )
-    return [cropper(im.convert("RGB")) for im in raw_frames]
+    return [_crop_and_resize_pil(im, target_height=target_height, target_width=target_width) for im in raw_frames]
 
 
 def extract_input_keyframes(eval_gt_frames: list[Image.Image], keyframe_positions: list[int]) -> list[Image.Image]:

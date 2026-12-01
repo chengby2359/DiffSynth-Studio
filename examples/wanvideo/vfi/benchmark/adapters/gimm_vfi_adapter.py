@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import os
 import sys
@@ -14,6 +16,7 @@ from examples.wanvideo.vfi.benchmark.adapters.base_adapter import (
     ExternalVFIAdapter,
     interpolate_sequence_via_arbitrary_pair,
     run_cli_pair_command,
+    torch_load_compat,
 )
 from examples.wanvideo.vfi.benchmark.manifest_schema import (
     BenchmarkClipTask,
@@ -53,7 +56,7 @@ class GIMMVFIAdapter(ExternalVFIAdapter):
         cfg_path = self.args.config_path or os.path.join(self.repo_dir, "configs", "gimmvfi", "gimmvfi_r_arb.yaml")
         cfg = OmegaConf.load(cfg_path)
         model, _ = create_model(cfg.arch)
-        ckpt = torch.load(self.args.ckpt_path, map_location="cpu", weights_only=False)
+        ckpt = torch_load_compat(self.args.ckpt_path, map_location="cpu")
         sd = ckpt.get("state_dict", ckpt)
         sd = {k.replace("module.", ""): v for k, v in sd.items()}
         model.load_state_dict(sd, strict=False)

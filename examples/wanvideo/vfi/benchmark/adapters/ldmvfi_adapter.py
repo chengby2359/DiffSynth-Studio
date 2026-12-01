@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import os
 import sys
@@ -14,6 +16,7 @@ from examples.wanvideo.vfi.benchmark.adapters.base_adapter import (
     ExternalVFIAdapter,
     interpolate_sequence_via_pairwise_2x,
     run_cli_pair_command,
+    torch_load_compat,
 )
 from examples.wanvideo.vfi.benchmark.manifest_schema import (
     BenchmarkClipTask,
@@ -57,7 +60,7 @@ class LDMVFIAdapter(ExternalVFIAdapter):
             self.repo_dir, "configs", "ldm", "ldmvfi-vqflow-f32-c256-concat_max.yaml"
         )
         config = OmegaConf.load(cfg_path)
-        pl_sd = torch.load(self.args.ckpt_path, map_location="cpu", weights_only=False)
+        pl_sd = torch_load_compat(self.args.ckpt_path, map_location="cpu")
         sd = pl_sd["state_dict"] if "state_dict" in pl_sd else pl_sd
         model = instantiate_from_config(config.model)
         model.load_state_dict(sd, strict=False)
