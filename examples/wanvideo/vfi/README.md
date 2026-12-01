@@ -18,6 +18,10 @@
 
 ## 2. 在 8 卡 A100 服务器上启动训练
 
+> 所有启动脚本（`scripts/` 与 `benchmark/scripts/`）已内置默认环境变量：
+> - `DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"`（支持外部传参覆盖）
+> - 在 Conda 环境中自动 `export CUDA_HOME="${CONDA_PREFIX}"`
+
 ### 方式 A：`dit` 全量微调（推荐，DeepSpeed ZeRO-2，8× A100 单卡显存约 12–15 GB）
 ```bash
 DATASET_BASE_PATH=/path/to/OpenVidHD/videos \

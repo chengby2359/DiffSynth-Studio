@@ -16,7 +16,7 @@ set -euo pipefail
 #   METHOD_TAG          Unique tag & output subfolder (default: auto-derived `<ckpt_dir>_<ckpt_stem>`)
 #   MANIFEST_JSON       Default: ./outputs/vfi_manifests/davis_val_480p_65f_4x.json
 #   METRIC_WEIGHTS_DIR  Default: ./vfi_metric_weights
-#   VAE_PATH            Default: ./models/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
+#   VAE_PATH            Default: `${DIFFSYNTH_MODEL_BASE_PATH}/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth` (fallback: `./models/...`)
 #   EVAL_ROOT           Default: ./outputs/vfi_benchmarks
 #   PROTOCOLS           Default: resize_crop_480p (or `resize_crop_480p,native_pad`)
 #   NUM_GPUS            Default: 8 (set 1 for single-GPU python execution)
@@ -39,6 +39,11 @@ set -euo pipefail
 #   METHOD_TAG=wan_vfi_112620_step1000 \
 #   bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 
+export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
+if [[ -n "${CONDA_PREFIX:-}" ]]; then
+  export CUDA_HOME="${CONDA_PREFIX}"
+fi
+
 DIT_CKPT="${DIT_CKPT:-}"
 LORA_CKPT="${LORA_CKPT:-}"
 if [[ -z "${DIT_CKPT}" && -z "${LORA_CKPT}" ]]; then
@@ -55,7 +60,13 @@ fi
 
 MANIFEST_JSON="${MANIFEST_JSON:-./outputs/vfi_manifests/davis_val_480p_65f_4x.json}"
 METRIC_WEIGHTS_DIR="${METRIC_WEIGHTS_DIR:-./vfi_metric_weights}"
-VAE_PATH="${VAE_PATH:-./models/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth}"
+if [[ -z "${VAE_PATH:-}" ]]; then
+  if [[ -f "${DIFFSYNTH_MODEL_BASE_PATH}/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth" ]]; then
+    VAE_PATH="${DIFFSYNTH_MODEL_BASE_PATH}/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth"
+  else
+    VAE_PATH="./models/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth"
+  fi
+fi
 EVAL_ROOT="${EVAL_ROOT:-./outputs/vfi_benchmarks}"
 PROTOCOLS="${PROTOCOLS:-resize_crop_480p}"
 NUM_GPUS="${NUM_GPUS:-8}"

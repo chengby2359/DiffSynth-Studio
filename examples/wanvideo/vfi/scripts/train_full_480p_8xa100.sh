@@ -6,6 +6,11 @@ set -euo pipefail
 # Rank 0 encodes the fixed VFI prompt once into `${OUTPUT_PATH}/fixed_prompt_context.pt` and unloads UMT5,
 # so all 8 GPUs train with only DiT + VAE in VRAM (~12-15 GB/GPU).
 
+export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
+if [[ -n "${CONDA_PREFIX:-}" ]]; then
+  export CUDA_HOME="${CONDA_PREFIX}"
+fi
+
 DATASET_BASE_PATH="${DATASET_BASE_PATH:-./data/OpenVidHD/videos}"
 DATASET_METADATA_PATH="${DATASET_METADATA_PATH:-./data/OpenVidHD/OpenVidHD.csv}"
 OUTPUT_PATH="${OUTPUT_PATH:-./models/train/Wan2.1-VFI-1.3B_480p_full}"

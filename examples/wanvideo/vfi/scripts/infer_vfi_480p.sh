@@ -18,6 +18,11 @@ set -euo pipefail
 #      DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
 #      bash examples/wanvideo/vfi/scripts/infer_vfi_480p.sh
 
+export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
+if [[ -n "${CONDA_PREFIX:-}" ]]; then
+  export CUDA_HOME="${CONDA_PREFIX}"
+fi
+
 MODE="${MODE:-low_fps}"                       # "low_fps" (default) or "gt"
 INPUT_PATH="${INPUT_PATH:?Please set INPUT_PATH to a video file or folder path}"
 OUTPUT_DIR="${OUTPUT_DIR:-./outputs/vfi_480p}"

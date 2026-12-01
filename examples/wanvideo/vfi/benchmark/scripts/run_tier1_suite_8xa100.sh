@@ -7,17 +7,29 @@ set -euo pipefail
 # Required environment variables:
 #   MANIFEST_JSON       Path to benchmark manifest (e.g. ./outputs/vfi_manifests/davis_val_full_65f_4x.json)
 #   METRIC_WEIGHTS_DIR  Path to local offline metric weights bundle (from `prepare_metric_weights.py`)
-#   VAE_PATH            Local path to `Wan2.1_VAE.pth` or `Wan2.1_VAE.safetensors`
 #
 # Optional environment variables for `wan_vfi`:
+#   VAE_PATH            Local path to `Wan2.1_VAE.pth` or `Wan2.1_VAE.safetensors`
+#                       (default: `${DIFFSYNTH_MODEL_BASE_PATH}/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth`)
 #   DIT_CKPT            Full 36-ch VFI DiT `.safetensors`
 #   LORA_CKPT           LoRA + patch_embedding `.safetensors`
 #   BASE_DIT_PATH       Base 16-ch `Wan2.1-T2V-1.3B` DiT (when using LORA_CKPT)
 #   PROMPT_CACHE        Local `fixed_prompt_context.pt`
 
+export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
+if [[ -n "${CONDA_PREFIX:-}" ]]; then
+  export CUDA_HOME="${CONDA_PREFIX}"
+fi
+
 MANIFEST_JSON="${MANIFEST_JSON:?Please set MANIFEST_JSON to a manifest .json file}"
 METRIC_WEIGHTS_DIR="${METRIC_WEIGHTS_DIR:?Please set METRIC_WEIGHTS_DIR to the offline metric weights directory}"
-VAE_PATH="${VAE_PATH:?Please set VAE_PATH to local Wan2.1_VAE weights}"
+if [[ -z "${VAE_PATH:-}" ]]; then
+  if [[ -f "${DIFFSYNTH_MODEL_BASE_PATH}/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth" ]]; then
+    VAE_PATH="${DIFFSYNTH_MODEL_BASE_PATH}/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth"
+  else
+    VAE_PATH="./models/Wan-AI/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth"
+  fi
+fi
 
 EVAL_ROOT="${EVAL_ROOT:-./outputs/vfi_benchmarks}"
 NUM_GPUS="${NUM_GPUS:-8}"

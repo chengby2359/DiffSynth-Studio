@@ -4,6 +4,11 @@ set -euo pipefail
 # 8x A100 LoRA + 36-channel `patch_embedding` joint training for Wan2.1-T2V-1.3B 4x VFI @ 480p (480x832)
 # Effective batch size = 8 GPUs * 4 grad_accum = 32 clips per optimizer step.
 
+export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
+if [[ -n "${CONDA_PREFIX:-}" ]]; then
+  export CUDA_HOME="${CONDA_PREFIX}"
+fi
+
 DATASET_BASE_PATH="${DATASET_BASE_PATH:-./data/OpenVidHD/videos}"
 DATASET_METADATA_PATH="${DATASET_METADATA_PATH:-./data/OpenVidHD/OpenVidHD.csv}"
 OUTPUT_PATH="${OUTPUT_PATH:-./models/train/Wan2.1-VFI-1.3B_480p_lora}"
