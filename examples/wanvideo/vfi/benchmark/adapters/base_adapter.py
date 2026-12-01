@@ -1,0 +1,300 @@
+import argparse
+import datetime
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import traceback
+from abc import ABC, abstractmethod
+from typing import Callable, Optional
+
+import torch
+from PIL import Image
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
+    TaskEfficiencyProfiler,
+    query_device_memory_gib,
+    reset_device_peak_memory,
+    sync_and_perf_counter,
+)
+from examples.wanvideo.vfi.benchmark.manifest_schema import (
+    SPATIAL_PROTOCOLS,
+    BenchmarkClipTask,
+    BenchmarkManifest,
+    apply_eval_spatial_protocol,
+    enable_offline_environment,
+    extract_input_keyframes,
+    has_complete_prediction_pngs,
+    is_offline_mode,
+    load_task_raw_gt_frames,
+    save_prediction_frames_png,
+)
+
+
+def interpolate_sequence_via_pairwise_2x(
+    keyframes: list[Image.Image],
+    interp_factor: int,
+    pair_2x_fn: Callable[[Image.Image, Image.Image], tuple[Image.Image, int]],
+) -> tuple[list[Image.Image], int]:
+    """
+    Recursively lift a 2x pairwise interpolator (such as `EDEN` or `LDMVFI`) to power-of-two multi-frame
+    factors (`2x`, `4x`, `8x`, `16x`, `32x`), following the standard recursive bisection protocol used in
+    LDMVFI (Appendix I) and LDF-VFI (Sec. 4.2), while accumulating total NFE across all recursive calls.
+
+    For `N` keyframes and factor `R = 2^k`:
+      - Each of the `(N - 1)` intervals performs `R - 1` pairwise calls (`(N - 1) * (R - 1)` total calls).
+    """
+    if interp_factor < 2 or (interp_factor & (interp_factor - 1)) != 0:
+        raise ValueError(
+            f"`interpolate_sequence_via_pairwise_2x` requires power-of-2 interp_factor (2, 4, 8, 16, ...), got {interp_factor}."
+        )
+    levels = int(round(math.log2(interp_factor)))
+    total_nfe = 0
+
+    def _bisect_interval(img_left: Image.Image, img_right: Image.Image, depth: int) -> list[Image.Image]:
+        nonlocal total_nfe
+        mid_img, step_nfe = pair_2x_fn(img_left, img_right)
+        total_nfe += int(step_nfe)
+        if depth == 1:
+            return [img_left, mid_img, img_right]
+        left_seq = _bisect_interval(img_left, mid_img, depth - 1)
+        right_seq = _bisect_interval(mid_img, img_right, depth - 1)
+        return left_seq + right_seq[1:]
+
+    full_seq: list[Image.Image] = []
+    for seg_i in range(len(keyframes) - 1):
+        seg_frames = _bisect_interval(keyframes[seg_i], keyframes[seg_i + 1], levels)
+        if seg_i == 0:
+            full_seq.extend(seg_frames)
+        else:
+            full_seq.extend(seg_frames[1:])
+    return full_seq, total_nfe
+
+
+def interpolate_sequence_via_arbitrary_pair(
+    keyframes: list[Image.Image],
+    interp_factor: int,
+    interval_fn: Callable[[Image.Image, Image.Image, int], tuple[list[Image.Image], int]],
+) -> tuple[list[Image.Image], int]:
+    """
+    Lift an arbitrary-timestep pairwise interpolator (`RIFE`, `GIMM-VFI`, `BiM-VFI`) over `N` keyframes.
+    `interval_fn(img0, img1, interp_factor)` must return `(intermediate_frames_of_length_R_minus_1, nfe)`.
+    """
+    full_seq: list[Image.Image] = []
+    total_nfe = 0
+    for seg_i in range(len(keyframes) - 1):
+        img0 = keyframes[seg_i]
+        img1 = keyframes[seg_i + 1]
+        mids, step_nfe = interval_fn(img0, img1, interp_factor)
+        if len(mids) != interp_factor - 1:
+            raise RuntimeError(
+                f"Expected {interp_factor - 1} intermediate frames from interval_fn, got {len(mids)}."
+            )
+        total_nfe += int(step_nfe)
+        if seg_i == 0:
+            full_seq.append(img0)
+        full_seq.extend(mids)
+        full_seq.append(img1)
+    return full_seq, total_nfe
+
+
+def run_cli_pair_command(
+    cli_template: str,
+    img0: Image.Image,
+    img1: Image.Image,
+    extra_vars: Optional[dict] = None,
+) -> list[Image.Image]:
+    """
+    Helper for running an external repository's CLI script in an isolated Conda environment via template placeholders:
+      `{frame0}`, `{frame1}`, `{out_dir}` (plus any `extra_vars`, e.g. `{repo_dir}`, `{ckpt}`, `{interp_factor}`).
+    """
+    with tempfile.TemporaryDirectory(prefix="vfi_ext_pair_") as tmp_dir:
+        f0 = os.path.join(tmp_dir, "frame_0.png")
+        f1 = os.path.join(tmp_dir, "frame_1.png")
+        out_dir = os.path.join(tmp_dir, "outputs")
+        os.makedirs(out_dir, exist_ok=True)
+        img0.convert("RGB").save(f0)
+        img1.convert("RGB").save(f1)
+
+        fmt_kwargs = {"frame0": f0, "frame1": f1, "out_dir": out_dir}
+        if extra_vars:
+            fmt_kwargs.update(extra_vars)
+        cmd = cli_template.format(**fmt_kwargs)
+        subprocess.run(cmd, shell=True, check=True)
+
+        produced = []
+        for root, dirs, files in os.walk(out_dir):
+            dirs.sort()
+            for fn in sorted(files):
+                if os.path.splitext(fn)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                    produced.append(os.path.join(root, fn))
+        if not produced:
+            raise RuntimeError(f"External CLI `{cmd}` produced no image files in `{out_dir}`.")
+        out_imgs = []
+        for p in produced:
+            with Image.open(p) as im:
+                out_imgs.append(im.convert("RGB"))
+        return out_imgs
+
+
+class ExternalVFIAdapter(ABC):
+    """
+    Standardized base runner for external open-source VFI baselines (`RIFE`, `GIMM-VFI`, `BiM-VFI`,
+    `EDEN`, `LDF-VFI`, `LDMVFI`). Ensures identical spatial preprocessing (`resize_crop_480p` vs `native_pad`),
+    canonical lossless PNG output directory layout, and synchronized task-level efficiency accounting.
+    """
+
+    method_name: str = "external_vfi"
+
+    @classmethod
+    def build_arg_parser(cls) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(description=f"Benchmark adapter for `{cls.method_name}`.")
+        parser.add_argument("--manifest", type=str, required=True, help="Path to benchmark manifest JSON.")
+        parser.add_argument("--output_dir", type=str, required=True, help="Canonical method output directory.")
+        parser.add_argument("--repo_dir", type=str, required=True, help=f"Local clone path of `{cls.method_name}` repo.")
+        parser.add_argument("--ckpt_path", type=str, default=None, help="Path to pretrained checkpoint file or folder.")
+        parser.add_argument("--method_tag", type=str, default=None)
+        parser.add_argument("--spatial_protocol", choices=SPATIAL_PROTOCOLS, default="resize_crop_480p")
+        parser.add_argument("--height", type=int, default=480)
+        parser.add_argument("--width", type=int, default=832)
+        parser.add_argument("--offline", action="store_true", help="Enforce pure-offline environment variables.")
+        parser.add_argument("--warmup_runs", type=int, default=1)
+        parser.add_argument("--max_clips", type=int, default=None)
+        parser.add_argument("--skip_existing", action="store_true")
+        parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+        parser.add_argument(
+            "--cli_template",
+            type=str,
+            default=None,
+            help="Optional shell command override using `{repo_dir}`, `{ckpt}`, `{frame0}`, `{frame1}`, `{out_dir}`, `{interp_factor}`.",
+        )
+        cls.add_custom_args(parser)
+        return parser
+
+    @classmethod
+    def add_custom_args(cls, parser: argparse.ArgumentParser) -> None:
+        pass
+
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        if args.offline:
+            enable_offline_environment()
+        self.repo_dir = os.path.abspath(args.repo_dir)
+        if not os.path.isdir(self.repo_dir):
+            raise FileNotFoundError(f"`--repo_dir` does not exist: `{self.repo_dir}`")
+        if self.repo_dir not in sys.path:
+            sys.path.insert(0, self.repo_dir)
+        self.setup_model()
+
+    @abstractmethod
+    def setup_model(self) -> None:
+        """Load external model weights once into `self.args.device` (unless `--cli_template` is used)."""
+
+    @abstractmethod
+    def interpolate_clip(
+        self,
+        keyframes: list[Image.Image],
+        task: BenchmarkClipTask,
+    ) -> tuple[list[Image.Image], int]:
+        """Return `(full_predicted_frames_of_length_task.num_frames, total_nfe)`."""
+
+    def run(self) -> None:
+        manifest = BenchmarkManifest.load(self.args.manifest)
+        clips = manifest.clips[: self.args.max_clips] if self.args.max_clips is not None else manifest.clips
+        abs_out = os.path.abspath(self.args.output_dir)
+        os.makedirs(abs_out, exist_ok=True)
+        method_tag = self.args.method_tag or self.method_name
+
+        profiler = TaskEfficiencyProfiler(device=self.args.device)
+        failures: list[dict] = []
+        exec_idx = 0
+
+        for idx, task in enumerate(clips):
+            if self.args.skip_existing and has_complete_prediction_pngs(abs_out, task.clip_id, task.num_frames):
+                print(f"[{method_tag} | {idx + 1}/{len(clips)}] Skipping existing `{task.clip_id}`.")
+                continue
+            try:
+                raw_gt, _ = load_task_raw_gt_frames(task)
+                eval_gt = apply_eval_spatial_protocol(
+                    raw_gt,
+                    spatial_protocol=self.args.spatial_protocol,
+                    target_height=self.args.height,
+                    target_width=self.args.width,
+                )
+                keyframes = extract_input_keyframes(eval_gt, task.keyframe_positions)
+
+                if exec_idx == 0 and self.args.warmup_runs > 0:
+                    for _ in range(self.args.warmup_runs):
+                        _ = self.interpolate_clip(keyframes, task)
+
+                reset_device_peak_memory(self.args.device)
+                t0 = sync_and_perf_counter(self.args.device)
+                pred_frames, total_nfe = self.interpolate_clip(keyframes, task)
+                t1 = sync_and_perf_counter(self.args.device)
+                mem_stats = query_device_memory_gib(self.args.device)
+
+                target_size = eval_gt[0].size
+                pred_frames = [
+                    im.resize(target_size, Image.BICUBIC) if im.size != target_size else im
+                    for im in pred_frames
+                ]
+                if len(pred_frames) != task.num_frames:
+                    raise RuntimeError(
+                        f"Adapter `{method_tag}` returned {len(pred_frames)} frames, expected {task.num_frames}."
+                    )
+
+                save_prediction_frames_png(pred_frames, abs_out, task.clip_id)
+                rec = profiler.record_clip(
+                    clip_id=task.clip_id,
+                    e2e_s=t1 - t0,
+                    num_input_frames=len(keyframes),
+                    num_output_frames=task.num_frames,
+                    num_interpolated_frames=len(task.interp_positions),
+                    resolution=target_size,
+                    total_nfe=total_nfe,
+                    is_steady_state=bool(self.args.warmup_runs > 0 or exec_idx > 0),
+                    mem_stats=mem_stats,
+                )
+                exec_idx += 1
+                print(
+                    f"[{method_tag} | {idx + 1}/{len(clips)}] Done `{task.clip_id}` ({rec['resolution']}) | "
+                    f"E2E={rec['e2e_s']:.3f}s (NFE={total_nfe})"
+                )
+            except Exception as e:
+                failures.append({"clip_id": task.clip_id, "error": str(e)})
+                print(f"[{method_tag} | {idx + 1}/{len(clips)}] FAILED `{task.clip_id}`: {e}\n{traceback.format_exc()}")
+
+        eff_summary = TaskEfficiencyProfiler.summarize_records(profiler.records)
+        run_meta = {
+            "method": self.method_name,
+            "method_tag": method_tag,
+            "repo_dir": self.repo_dir,
+            "ckpt_path": self.args.ckpt_path,
+            "manifest_name": manifest.name,
+            "manifest_hash": manifest.manifest_hash,
+            "dataset": manifest.dataset,
+            "subset": manifest.subset,
+            "interp_factor": manifest.interp_factor,
+            "spatial_protocol": self.args.spatial_protocol,
+            "offline": is_offline_mode(self.args.offline),
+            "num_total_clips": len(clips),
+            "num_failed_clips": len(failures),
+            "failed_clips": failures,
+            "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        with open(os.path.join(abs_out, "run_meta.json"), "w", encoding="utf-8") as f:
+            json.dump(run_meta, f, indent=2, ensure_ascii=False)
+        with open(os.path.join(abs_out, "efficiency_summary.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {"method_tag": method_tag, "summary": eff_summary, "per_clip": profiler.records},
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
+        print(f"[{method_tag}] Saved predictions & `efficiency_summary.json` to `{abs_out}`.")

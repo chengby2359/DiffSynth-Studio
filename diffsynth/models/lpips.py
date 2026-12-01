@@ -246,6 +246,7 @@ class LPIPSModel(nn.Module):
         self.num_layers = len(chns)
         for p in self.parameters():
             p.requires_grad = False
+        self.eval()
 
     def forward(self, in0, in1):
         in0 = self.scaling_layer(in0)
@@ -281,6 +282,8 @@ class LPIPSCompute(nn.Module):
         )
         self._raw_transform = transforms.ToTensor()
         self.to(device)
+        self.eval()
+        self.model.eval()
 
     @property
     def device(self):
@@ -295,13 +298,36 @@ class LPIPSCompute(nn.Module):
         return x
 
     @torch.no_grad()
+    def compute_tensor_batch(self, x0: torch.Tensor, x1: torch.Tensor) -> torch.Tensor:
+        """
+        Compute per-frame LPIPS on pre-aligned float tensors of shape (N, 3, H, W) in [-1, 1]
+        without implicit resizing or center-cropping. Returns a 1D float32 CPU tensor of shape (N,).
+        """
+        if x0.ndim != 4 or x1.ndim != 4 or x0.shape != x1.shape or x0.shape[1] != 3:
+            raise ValueError(
+                f"Expected matching (N, 3, H, W) tensors in [-1, 1], got {tuple(x0.shape)} and {tuple(x1.shape)}."
+            )
+        if x0.shape[0] == 0:
+            return torch.empty((0,), dtype=torch.float32)
+        self.model.eval()
+        scores = []
+        batch_size = max(1, self.batch_size)
+        for start in range(0, x0.shape[0], batch_size):
+            b0 = x0[start : start + batch_size].to(device=self.device, dtype=torch.float32)
+            b1 = x1[start : start + batch_size].to(device=self.device, dtype=torch.float32)
+            scores.append(self.model(b0, b1).detach().cpu().to(torch.float32))
+        return torch.cat(scores, dim=0)
+
+    @torch.no_grad()
     def _compute_pair(self, img_a: Image.Image, img_b: Image.Image, do_resize: bool) -> float:
+        self.model.eval()
         x0 = self._to_tensor(img_a, do_resize).unsqueeze(0).to(self.device)
         x1 = self._to_tensor(img_b, do_resize).unsqueeze(0).to(self.device)
         return float(self.model(x0, x1).item())
 
     @torch.no_grad()
     def _compute_pairs(self, pairs, do_resize: bool) -> float:
+        self.model.eval()
         scores = []
         batch_size = max(1, self.batch_size)
         for start in range(0, len(pairs), batch_size):

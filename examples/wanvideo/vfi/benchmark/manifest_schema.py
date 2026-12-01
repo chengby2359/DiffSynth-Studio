@@ -1,0 +1,369 @@
+import dataclasses
+import datetime
+import hashlib
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+from typing import Optional
+
+import imageio
+import numpy as np
+from PIL import Image
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from diffsynth.core.data.operators import ImageCropAndResize
+
+SPATIAL_PROTOCOLS = ("resize_crop_480p", "native_pad")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
+VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv")
+
+
+def enable_offline_environment() -> None:
+    """
+    Enforce 100% pure-offline execution across DiffSynth, ModelScope, HuggingFace, and TorchHub.
+    """
+    os.environ["DIFFSYNTH_SKIP_DOWNLOAD"] = "true"
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["MODELSCOPE_OFFLINE"] = "1"
+
+
+def is_offline_mode(explicit_offline: bool = False) -> bool:
+    if explicit_offline:
+        return True
+    for env_key in ("DIFFSYNTH_SKIP_DOWNLOAD", "HF_HUB_OFFLINE", "MODELSCOPE_OFFLINE"):
+        val = os.environ.get(env_key, "").strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def build_uniform_positions(num_frames: int, interp_factor: int) -> tuple[list[int], list[int]]:
+    """
+    Construct observed `keyframe_positions` and unobserved `interp_positions` over `[0..num_frames-1]`
+    such that `(num_frames - 1)` is divisible by `interp_factor` and both endpoints `0` and `num_frames - 1`
+    are included in `keyframe_positions`.
+    """
+    if num_frames < 2:
+        raise ValueError(f"`num_frames` must be >= 2, got {num_frames}.")
+    if interp_factor < 2:
+        raise ValueError(f"`interp_factor` must be >= 2, got {interp_factor}.")
+    if (num_frames - 1) % interp_factor != 0:
+        raise ValueError(
+            f"(num_frames - 1) must be divisible by interp_factor, got num_frames={num_frames}, interp_factor={interp_factor}."
+        )
+    key_pos = list(range(0, num_frames, interp_factor))
+    key_set = set(key_pos)
+    interp_pos = [idx for idx in range(num_frames) if idx not in key_set]
+    return key_pos, interp_pos
+
+
+@dataclass
+class BenchmarkClipTask:
+    clip_id: str
+    dataset: str
+    subset: str
+    interp_factor: int
+    num_frames: int
+    keyframe_positions: list[int]
+    interp_positions: list[int]
+    gt_frame_paths: list[str] = field(default_factory=list)
+    source_video_path: Optional[str] = None
+    gt_frame_indices: list[int] = field(default_factory=list)
+    fps: float = 30.0
+    metadata: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.clip_id = self.clip_id.replace("\\", "/").strip("/")
+        if not self.clip_id:
+            raise ValueError("`clip_id` cannot be empty.")
+        if self.num_frames < 2:
+            raise ValueError(f"Clip `{self.clip_id}` has invalid num_frames={self.num_frames}.")
+        key_set = set(self.keyframe_positions)
+        interp_set = set(self.interp_positions)
+        if key_set & interp_set:
+            raise ValueError(f"Clip `{self.clip_id}` has overlapping keyframe_positions and interp_positions.")
+        if sorted(key_set | interp_set) != list(range(self.num_frames)):
+            raise ValueError(
+                f"Clip `{self.clip_id}` keyframe + interp positions do not cover [0..{self.num_frames - 1}]."
+            )
+        if 0 not in key_set or (self.num_frames - 1) not in key_set:
+            raise ValueError(
+                f"Clip `{self.clip_id}` must include start (0) and end ({self.num_frames - 1}) in keyframe_positions."
+            )
+        has_frames = len(self.gt_frame_paths) > 0
+        has_video = self.source_video_path is not None and len(self.source_video_path) > 0
+        if has_frames == has_video:
+            raise ValueError(
+                f"Clip `{self.clip_id}` must specify exactly one of `gt_frame_paths` or `source_video_path`."
+            )
+        if has_frames and len(self.gt_frame_paths) != self.num_frames:
+            raise ValueError(
+                f"Clip `{self.clip_id}` gt_frame_paths length ({len(self.gt_frame_paths)}) != num_frames ({self.num_frames})."
+            )
+        if has_video:
+            if not self.gt_frame_indices:
+                self.gt_frame_indices = list(range(self.num_frames))
+            if len(self.gt_frame_indices) != self.num_frames:
+                raise ValueError(
+                    f"Clip `{self.clip_id}` gt_frame_indices length ({len(self.gt_frame_indices)}) != num_frames ({self.num_frames})."
+                )
+
+
+def compute_manifest_hash(clips: list[BenchmarkClipTask]) -> str:
+    hasher = hashlib.sha256()
+    canonical = [
+        {
+            "clip_id": c.clip_id,
+            "dataset": c.dataset,
+            "subset": c.subset,
+            "interp_factor": c.interp_factor,
+            "num_frames": c.num_frames,
+            "keyframe_positions": c.keyframe_positions,
+            "interp_positions": c.interp_positions,
+            "gt_frame_basenames": [os.path.basename(p) for p in c.gt_frame_paths],
+            "source_video_basename": os.path.basename(c.source_video_path) if c.source_video_path else None,
+            "gt_frame_indices": c.gt_frame_indices,
+        }
+        for c in clips
+    ]
+    payload = json.dumps(canonical, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    hasher.update(payload)
+    return hasher.hexdigest()[:16]
+
+
+@dataclass
+class BenchmarkManifest:
+    name: str
+    dataset: str
+    subset: str
+    interp_factor: int
+    clips: list[BenchmarkClipTask]
+    created_at: str = field(
+        default_factory=lambda: datetime.datetime.now(datetime.timezone.utc).isoformat()
+    )
+    manifest_hash: str = ""
+    description: str = ""
+
+    def __post_init__(self):
+        if not self.manifest_hash:
+            self.manifest_hash = compute_manifest_hash(self.clips)
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "dataset": self.dataset,
+            "subset": self.subset,
+            "interp_factor": self.interp_factor,
+            "num_clips": len(self.clips),
+            "created_at": self.created_at,
+            "manifest_hash": self.manifest_hash,
+            "description": self.description,
+            "clips": [dataclasses.asdict(c) for c in self.clips],
+        }
+
+    def save(self, path: str) -> str:
+        abs_path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        with open(abs_path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
+        return abs_path
+
+    @classmethod
+    def load(cls, path: str) -> "BenchmarkManifest":
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        clips = [BenchmarkClipTask(**item) for item in raw["clips"]]
+        return cls(
+            name=raw["name"],
+            dataset=raw["dataset"],
+            subset=raw["subset"],
+            interp_factor=int(raw["interp_factor"]),
+            clips=clips,
+            created_at=raw.get("created_at", ""),
+            manifest_hash=raw.get("manifest_hash", ""),
+            description=raw.get("description", ""),
+        )
+
+
+def load_task_raw_gt_frames(task: BenchmarkClipTask) -> tuple[list[Image.Image], float]:
+    """
+    Load raw RGB PIL ground-truth frames for a `BenchmarkClipTask` from either image files or a video file.
+    """
+    if task.gt_frame_paths:
+        frames: list[Image.Image] = []
+        for p in task.gt_frame_paths:
+            if not os.path.isfile(p):
+                raise FileNotFoundError(f"Missing GT frame `{p}` for clip `{task.clip_id}`.")
+            with Image.open(p) as im:
+                frames.append(im.convert("RGB"))
+        return frames, float(task.fps)
+
+    if not task.source_video_path or not os.path.isfile(task.source_video_path):
+        raise FileNotFoundError(f"Missing source video `{task.source_video_path}` for clip `{task.clip_id}`.")
+
+    max_needed = max(task.gt_frame_indices) + 1
+    wanted = set(task.gt_frame_indices)
+    loaded_by_idx: dict[int, Image.Image] = {}
+    reader = imageio.get_reader(task.source_video_path)
+    try:
+        meta = reader.get_meta_data()
+        fps = float(meta.get("fps", task.fps or 30.0))
+        for idx, raw in enumerate(reader):
+            if idx >= max_needed:
+                break
+            if idx in wanted:
+                loaded_by_idx[idx] = Image.fromarray(raw).convert("RGB")
+    finally:
+        reader.close()
+
+    missing = [idx for idx in task.gt_frame_indices if idx not in loaded_by_idx]
+    if missing:
+        raise ValueError(
+            f"Source video `{task.source_video_path}` ended early for clip `{task.clip_id}`; missing indices {missing[:5]}."
+        )
+    frames = [loaded_by_idx[idx] for idx in task.gt_frame_indices]
+    return frames, fps
+
+
+def apply_eval_spatial_protocol(
+    raw_frames: list[Image.Image],
+    spatial_protocol: str = "resize_crop_480p",
+    target_height: int = 480,
+    target_width: int = 832,
+) -> list[Image.Image]:
+    """
+    Produce the canonical evaluation GT frames for a given spatial protocol:
+      - `resize_crop_480p`: aspect-preserving center-crop + resize to `(target_height, target_width)`
+        (matching `Wan2.1-VFI` training & `infer_vfi.py`).
+      - `native_pad`: keep exact native resolution untouched (models pad internally to their divisor
+        and crop back to exact native `(W, H)` before saving predictions).
+    """
+    if spatial_protocol not in SPATIAL_PROTOCOLS:
+        raise ValueError(f"Unsupported spatial_protocol `{spatial_protocol}`. Expected one of {SPATIAL_PROTOCOLS}.")
+    if len(raw_frames) == 0:
+        return []
+    if spatial_protocol == "native_pad":
+        return [im.convert("RGB") for im in raw_frames]
+
+    if target_height % 16 != 0 or target_width % 16 != 0:
+        raise ValueError(
+            f"`resize_crop_480p` target dimensions must be divisible by 16, got ({target_height}, {target_width})."
+        )
+    cropper = ImageCropAndResize(
+        height=target_height,
+        width=target_width,
+        max_pixels=target_height * target_width,
+        height_division_factor=16,
+        width_division_factor=16,
+    )
+    return [cropper(im.convert("RGB")) for im in raw_frames]
+
+
+def extract_input_keyframes(eval_gt_frames: list[Image.Image], keyframe_positions: list[int]) -> list[Image.Image]:
+    return [eval_gt_frames[pos] for pos in keyframe_positions]
+
+
+def pad_frames_for_divisor(
+    frames: list[Image.Image],
+    divisor: int = 16,
+    mode: str = "reflect",
+) -> tuple[list[Image.Image], tuple[int, int, int, int]]:
+    """
+    Symmetrically pad a list of RGB PIL frames so `(height, width)` become multiples of `divisor`.
+    Returns `(padded_frames, (pad_top, pad_bottom, pad_left, pad_right))`.
+    """
+    if len(frames) == 0:
+        return [], (0, 0, 0, 0)
+    w, h = frames[0].size
+    pad_h = (divisor - (h % divisor)) % divisor
+    pad_w = (divisor - (w % divisor)) % divisor
+    if pad_h == 0 and pad_w == 0:
+        return frames, (0, 0, 0, 0)
+
+    pad_top = pad_h // 2
+    pad_bottom = pad_h - pad_top
+    pad_left = pad_w // 2
+    pad_right = pad_w - pad_left
+
+    # Fallback to `edge` if image is smaller than pad width (rare tiny synthetic tests)
+    eff_mode = mode
+    if mode == "reflect" and (h <= max(pad_top, pad_bottom) or w <= max(pad_left, pad_right)):
+        eff_mode = "edge"
+
+    padded: list[Image.Image] = []
+    for img in frames:
+        arr = np.asarray(img.convert("RGB"))
+        arr_pad = np.pad(
+            arr,
+            ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
+            mode=eff_mode,
+        )
+        padded.append(Image.fromarray(arr_pad))
+    return padded, (pad_top, pad_bottom, pad_left, pad_right)
+
+
+def unpad_frames(
+    frames: list[Image.Image],
+    pads: tuple[int, int, int, int],
+) -> list[Image.Image]:
+    pad_top, pad_bottom, pad_left, pad_right = pads
+    if pad_top == 0 and pad_bottom == 0 and pad_left == 0 and pad_right == 0:
+        return frames
+    if len(frames) == 0:
+        return []
+    w, h = frames[0].size
+    return [
+        img.crop((pad_left, pad_top, w - pad_right, h - pad_bottom))
+        for img in frames
+    ]
+
+
+def clip_prediction_dir(method_out_dir: str, clip_id: str) -> str:
+    rel_parts = [p for p in clip_id.replace("\\", "/").split("/") if p and p not in (".", "..")]
+    return os.path.join(method_out_dir, "predictions", *rel_parts)
+
+
+def save_prediction_frames_png(
+    frames: list[Image.Image],
+    method_out_dir: str,
+    clip_id: str,
+) -> str:
+    out_dir = clip_prediction_dir(method_out_dir, clip_id)
+    os.makedirs(out_dir, exist_ok=True)
+    for idx, img in enumerate(frames):
+        img.convert("RGB").save(os.path.join(out_dir, f"{idx:04d}.png"), format="PNG", compress_level=1)
+    return out_dir
+
+
+def has_complete_prediction_pngs(method_out_dir: str, clip_id: str, expected_len: int) -> bool:
+    out_dir = clip_prediction_dir(method_out_dir, clip_id)
+    if not os.path.isdir(out_dir):
+        return False
+    for idx in range(expected_len):
+        fpath = os.path.join(out_dir, f"{idx:04d}.png")
+        if not os.path.isfile(fpath) or os.path.getsize(fpath) == 0:
+            return False
+    return True
+
+
+def load_prediction_frames_png(
+    method_out_dir: str,
+    clip_id: str,
+    expected_len: int,
+) -> list[Image.Image]:
+    out_dir = clip_prediction_dir(method_out_dir, clip_id)
+    if not os.path.isdir(out_dir):
+        raise FileNotFoundError(f"Prediction directory missing for `{clip_id}`: `{out_dir}`")
+    frames: list[Image.Image] = []
+    for idx in range(expected_len):
+        fpath = os.path.join(out_dir, f"{idx:04d}.png")
+        if not os.path.isfile(fpath):
+            raise FileNotFoundError(f"Missing predicted frame `{fpath}` for clip `{clip_id}`.")
+        with Image.open(fpath) as im:
+            frames.append(im.convert("RGB"))
+    return frames

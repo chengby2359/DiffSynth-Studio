@@ -1,0 +1,303 @@
+import argparse
+import csv
+import json
+import os
+from collections import defaultdict
+from typing import Optional
+
+import numpy as np
+
+# `(metric_key, column_header, higher_is_better, decimals)`
+QUALITY_COLUMNS = [
+    ("psnr_interpolated", "PSNR(inter)↑", True, 2),
+    ("ssim_interpolated", "SSIM(inter)↑", True, 4),
+    ("lpips_alex_interpolated", "LPIPS↓", False, 4),
+    ("flolpips_interpolated", "FloLPIPS↓", False, 4),
+    ("fid", "FID↓", False, 2),
+    ("fvd_full", "FVD(full)↓", False, 2),
+    ("fvd_16f", "FVD(16f)↓", False, 2),
+    ("norm_boundary_jump_ratio", "JumpRatio↓", False, 3),
+    ("psnr_keyframes", "PSNR(key)↑", True, 2),
+]
+
+
+def discover_method_entries(search_paths: list[str]) -> list[dict]:
+    found_dirs: list[str] = []
+    for sp in search_paths:
+        abs_sp = os.path.abspath(sp)
+        if os.path.isfile(os.path.join(abs_sp, "eval_summary.json")):
+            found_dirs.append(abs_sp)
+            continue
+        for root, dirs, files in os.walk(abs_sp):
+            dirs.sort()
+            if "eval_summary.json" in files:
+                found_dirs.append(root)
+    found_dirs = sorted(set(found_dirs))
+
+    entries: list[dict] = []
+    for d in found_dirs:
+        with open(os.path.join(d, "eval_summary.json"), "r", encoding="utf-8") as f:
+            eval_sum = json.load(f)
+
+        eff_sum = {}
+        eff_path = os.path.join(d, "efficiency_summary.json")
+        if os.path.isfile(eff_path):
+            with open(eff_path, "r", encoding="utf-8") as f:
+                eff_sum = json.load(f).get("summary", {})
+
+        per_clip_map = {}
+        jsonl_path = os.path.join(d, "per_clip_metrics.jsonl")
+        if os.path.isfile(jsonl_path):
+            with open(jsonl_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        obj = json.loads(line)
+                        per_clip_map[obj["clip_id"]] = obj
+
+        steady = eff_sum.get("primary_steady_state", {})
+        entries.append(
+            {
+                "dir": d,
+                "method_tag": eval_sum["method_tag"],
+                "manifest_name": eval_sum["manifest_name"],
+                "dataset": eval_sum["dataset"],
+                "subset": eval_sum["subset"],
+                "interp_factor": eval_sum["interp_factor"],
+                "spatial_protocol": eval_sum["spatial_protocol"],
+                "valid_str": f"{eval_sum['num_valid_clips']}/{eval_sum['num_manifest_clips']}",
+                "headline": eval_sum.get("headline_metrics", {}),
+                "e2e_s": steady.get("mean_e2e_s"),
+                "ms_per_frame": steady.get("mean_ms_per_output_frame"),
+                "nfe": steady.get("mean_total_nfe"),
+                "tflops": eff_sum.get("task_tflops"),
+                "peak_vram_gib": steady.get("max_peak_allocated_gib"),
+                "per_clip": per_clip_map,
+            }
+        )
+    return entries
+
+
+def _rank_best_and_second(values: list[Optional[float]], higher_is_better: bool) -> tuple[Optional[float], Optional[float]]:
+    finite = sorted({v for v in values if v is not None and np.isfinite(v)}, reverse=higher_is_better)
+    if not finite:
+        return None, None
+    best = finite[0]
+    second = finite[1] if len(finite) > 1 else None
+    return best, second
+
+
+def _fmt_val(
+    val: Optional[float],
+    decimals: int,
+    best: Optional[float] = None,
+    second: Optional[float] = None,
+    style: str = "md",
+) -> str:
+    if val is None or not np.isfinite(val):
+        return "-"
+    txt = f"{val:.{decimals}f}"
+    if best is not None and abs(val - best) < 1e-12:
+        return f"**{txt}**" if style == "md" else f"\\textbf{{{txt}}}"
+    if second is not None and abs(val - second) < 1e-12:
+        return f"<u>{txt}</u>" if style == "md" else f"\\underline{{{txt}}}"
+    return txt
+
+
+def compute_paired_win_rate(
+    cand_entry: dict,
+    ref_entry: dict,
+    metric_key: str,
+    higher_is_better: bool,
+) -> Optional[str]:
+    common_ids = sorted(set(cand_entry["per_clip"].keys()) & set(ref_entry["per_clip"].keys()))
+    wins, ties, losses = 0, 0, 0
+    for cid in common_ids:
+        vc = cand_entry["per_clip"][cid].get(metric_key)
+        vr = ref_entry["per_clip"][cid].get(metric_key)
+        if vc is None or vr is None or not (np.isfinite(vc) and np.isfinite(vr)):
+            continue
+        if abs(vc - vr) < 1e-9:
+            ties += 1
+        elif (vc > vr and higher_is_better) or (vc < vr and not higher_is_better):
+            wins += 1
+        else:
+            losses += 1
+    total = wins + ties + losses
+    if total == 0:
+        return None
+    win_pct = 100.0 * wins / total
+    return f"{win_pct:.1f}% ({wins}W/{ties}T/{losses}L, N={total})"
+
+
+def render_markdown_tables(grouped: dict[tuple[str, str], list[dict]], reference_method: Optional[str] = None) -> str:
+    lines: list[str] = ["# VFI Public Benchmark Leaderboard\n"]
+    for (manifest_name, spatial_protocol), rows in sorted(grouped.items()):
+        rows = sorted(rows, key=lambda r: r["method_tag"])
+        lines.append(f"## Benchmark: `{manifest_name}` | Spatial Protocol: `{spatial_protocol}`\n")
+
+        # Determine active rankings per column
+        col_ranks = {}
+        for m_key, _, hib, _ in QUALITY_COLUMNS:
+            col_ranks[m_key] = _rank_best_and_second([r["headline"].get(m_key) for r in rows], hib)
+        e2e_ranks = _rank_best_and_second([r["e2e_s"] for r in rows], higher_is_better=False)
+
+        ref_entry = next((r for r in rows if r["method_tag"] == reference_method), None) if reference_method else None
+
+        headers = ["Method", "Valid"] + [hdr for _, hdr, _, _ in QUALITY_COLUMNS] + [
+            "E2E (s)↓",
+            "ms/f↓",
+            "NFE",
+            "TFLOPs",
+            "VRAM (GiB)",
+        ]
+        if ref_entry is not None:
+            headers.append(f"WinRate vs `{reference_method}` (LPIPS)")
+
+        lines.append("| " + " | ".join(headers) + " |")
+        lines.append("| " + " | ".join([":---"] + ["---:"] * (len(headers) - 1)) + " |")
+
+        for r in rows:
+            cells = [f"`{r['method_tag']}`", r["valid_str"]]
+            for m_key, _, _, dec in QUALITY_COLUMNS:
+                b, s = col_ranks[m_key]
+                cells.append(_fmt_val(r["headline"].get(m_key), dec, b, s, style="md"))
+            cells.append(_fmt_val(r["e2e_s"], 3, e2e_ranks[0], e2e_ranks[1], style="md"))
+            cells.append(_fmt_val(r["ms_per_frame"], 1, style="md"))
+            cells.append(f"{int(round(r['nfe']))}" if r["nfe"] is not None else "-")
+            cells.append(_fmt_val(r["tflops"], 2, style="md"))
+            cells.append(_fmt_val(r["peak_vram_gib"], 2, style="md"))
+            if ref_entry is not None:
+                if r["method_tag"] == reference_method:
+                    cells.append("ref")
+                else:
+                    wr = compute_paired_win_rate(r, ref_entry, "lpips_alex_interpolated", higher_is_better=False)
+                    if wr is None:
+                        wr = compute_paired_win_rate(r, ref_entry, "psnr_interpolated", higher_is_better=True)
+                    cells.append(wr or "-")
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def render_latex_tables(grouped: dict[tuple[str, str], list[dict]]) -> str:
+    blocks: list[str] = ["% Auto-generated LaTeX booktabs tables for VFI Benchmarks"]
+    tex_cols = [
+        ("psnr_interpolated", "PSNR$\\uparrow$", True, 2),
+        ("ssim_interpolated", "SSIM$\\uparrow$", True, 4),
+        ("lpips_alex_interpolated", "LPIPS$\\downarrow$", False, 4),
+        ("flolpips_interpolated", "FloLPIPS$\\downarrow$", False, 4),
+        ("fid", "FID$\\downarrow$", False, 2),
+        ("fvd_full", "FVD$\\downarrow$", False, 2),
+    ]
+    for (manifest_name, spatial_protocol), rows in sorted(grouped.items()):
+        rows = sorted(rows, key=lambda r: r["method_tag"])
+        col_ranks = {
+            m_key: _rank_best_and_second([r["headline"].get(m_key) for r in rows], hib)
+            for m_key, _, hib, _ in tex_cols
+        }
+        e2e_ranks = _rank_best_and_second([r["e2e_s"] for r in rows], higher_is_better=False)
+
+        safe_cap = f"{manifest_name} ({spatial_protocol})".replace("_", "\\_")
+        blocks.append("\\begin{table}[t]")
+        blocks.append("\\centering")
+        blocks.append(f"\\caption{{Quantitative and efficiency comparison on {safe_cap}.}}")
+        blocks.append("\\begin{tabular}{l" + "c" * (len(tex_cols) + 3) + "}")
+        blocks.append("\\toprule")
+        hdrs = ["Method"] + [h for _, h, _, _ in tex_cols] + ["Time (s)$\\downarrow$", "NFE", "VRAM (GiB)"]
+        blocks.append(" & ".join(hdrs) + " \\\\")
+        blocks.append("\\midrule")
+        for r in rows:
+            m_tex = r["method_tag"].replace("_", "\\_")
+            cells = [m_tex]
+            for m_key, _, _, dec in tex_cols:
+                b, s = col_ranks[m_key]
+                cells.append(_fmt_val(r["headline"].get(m_key), dec, b, s, style="tex"))
+            cells.append(_fmt_val(r["e2e_s"], 2, e2e_ranks[0], e2e_ranks[1], style="tex"))
+            cells.append(f"{int(round(r['nfe']))}" if r["nfe"] is not None else "-")
+            cells.append(_fmt_val(r["peak_vram_gib"], 2, style="tex"))
+            blocks.append(" & ".join(cells) + " \\\\")
+        blocks.append("\\bottomrule")
+        blocks.append("\\end{tabular}")
+        blocks.append("\\end{table}\n")
+    return "\n".join(blocks)
+
+
+def write_csv_table(entries: list[dict], csv_path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
+    fieldnames = (
+        ["manifest_name", "spatial_protocol", "method_tag", "valid_clips"]
+        + [k for k, _, _, _ in QUALITY_COLUMNS]
+        + ["e2e_s", "ms_per_frame", "nfe", "tflops", "peak_vram_gib"]
+    )
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in sorted(entries, key=lambda x: (x["manifest_name"], x["spatial_protocol"], x["method_tag"])):
+            row = {
+                "manifest_name": r["manifest_name"],
+                "spatial_protocol": r["spatial_protocol"],
+                "method_tag": r["method_tag"],
+                "valid_clips": r["valid_str"],
+                "e2e_s": r["e2e_s"],
+                "ms_per_frame": r["ms_per_frame"],
+                "nfe": r["nfe"],
+                "tflops": r["tflops"],
+                "peak_vram_gib": r["peak_vram_gib"],
+            }
+            for k, _, _, _ in QUALITY_COLUMNS:
+                row[k] = r["headline"].get(k)
+            writer.writerow(row)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Aggregate evaluated VFI benchmark directories into Markdown, CSV, and LaTeX leaderboards."
+    )
+    parser.add_argument(
+        "--search_dirs",
+        type=str,
+        nargs="+",
+        required=True,
+        help="Root directory (or multiple method directories) containing `eval_summary.json`.",
+    )
+    parser.add_argument("--output_dir", type=str, required=True, help="Directory to write `leaderboard.{md,csv,tex}`.")
+    parser.add_argument(
+        "--reference_method",
+        type=str,
+        default=None,
+        help="Optional `method_tag` to compute paired clip-level win/tie/loss rates against.",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    entries = discover_method_entries(args.search_dirs)
+    if not entries:
+        raise ValueError(f"No `eval_summary.json` files found under `{args.search_dirs}`.")
+
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for e in entries:
+        grouped[(e["manifest_name"], e["spatial_protocol"])].append(e)
+
+    out_dir = os.path.abspath(args.output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    md_text = render_markdown_tables(grouped, reference_method=args.reference_method)
+    tex_text = render_latex_tables(grouped)
+    md_path = os.path.join(out_dir, "leaderboard.md")
+    tex_path = os.path.join(out_dir, "leaderboard.tex")
+    csv_path = os.path.join(out_dir, "leaderboard.csv")
+
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(md_text)
+    with open(tex_path, "w", encoding="utf-8") as f:
+        f.write(tex_text)
+    write_csv_table(entries, csv_path)
+
+    print(md_text)
+    print(f"[Leaderboard] Exported:\n  - `{md_path}`\n  - `{csv_path}`\n  - `{tex_path}`")
+
+
+if __name__ == "__main__":
+    main()

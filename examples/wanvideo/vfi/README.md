@@ -75,7 +75,35 @@ bash examples/wanvideo/vfi/scripts/eval_gt_480p_8xa100.sh --save_side_by_side
 
 ---
 
-## 4. 单元测试与链路验证
+## 4. 公开数据集标准化评测框架（`benchmark/`，支持双协议与 100% 纯离线）
+
+面向科研论文横向对比与模型迭代归因，在 `examples/wanvideo/vfi/benchmark/` 下提供了**生成与评分完全解耦**的公开基准套件（完整的数据集下载链接、标准目录结构树与外部对比方法部署详见 [`benchmark/DATASETS_AND_BASELINES.md`](benchmark/DATASETS_AND_BASELINES.md)）：
+
+- **支持数据集**：`DAVIS-Seq`（65f/33f/Entire）、`SNU-FILM-Entire`（$4\times/8\times/16\times$）、`SNU-FILM 4-Splits`（Easy/Medium/Hard/Extreme）、`X-Test / X4K1000FPS`（33f $4\times/8\times/16\times$）、`OpenVidHD-Val`（源隔离验证集）及任意帧文件夹（`VFITex`、`DAVIS-7`）。
+- **双空间分辨率协议**：同时支持 `resize_crop_480p`（统一等比中心裁剪至 `480×832` 或 `448×832`）与 `native_pad`（保持原始 720p/1080p/4K 分辨率填充推理后逆裁剪还原，自动搭配 `--tiled`）。
+- **四维离线评测指标**：严格分离 `interpolated`（纯插值帧主指标）与 `keyframes`（关键帧重建保真），涵盖 `PSNR`、`SSIM`、`LPIPS (Alex/VGG)`、`FloLPIPS`（内置零 `cupy` 依赖纯 PyTorch PWC-Net）、`FID`、`FVD (Full & 16f)`、`Boundary Jump Ratio` 以及稳态 `E2E / Stage Latency / NFE / TFLOPs / Peak VRAM`。
+- **内置基线与外部 SOTA 适配器**：原生支持 `wan_vfi`、`wan_vae_oracle`、`wan_fun_inp`（`PAI/Wan2.1-Fun-1.3B-InP`）、`linear/nearest`，并在 `benchmark/adapters/` 提供 `RIFE`、`GIMM-VFI`、`BiM-VFI`、`EDEN`、`LDF-VFI`、`LDMVFI` 标准适配器。
+
+```bash
+# 1) (联网机器执行一次) 预下载打包离线评测模型权重 (LPIPS / FID / FloLPIPS / FVD)
+python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py --download --metric_weights_dir ./vfi_metric_weights
+
+# 2) 从服务器数据集目录生成确定性 Manifest JSON 清单 (零原图拷贝)
+python examples/wanvideo/vfi/benchmark/prepare_manifests.py davis-seq \
+  --data_root /data/vfi_benchmarks/DAVIS --output_dir ./outputs/vfi_manifests --split val --clip_lengths 65,33 --interp_factors 4,8
+
+# 3) 在 8× A100 纯离线节点一键执行双协议 (resize_crop_480p + native_pad) 生成、多维评分与 Markdown/CSV/LaTeX 排行榜导出
+MANIFEST_JSON=./outputs/vfi_manifests/davis_val_full_65f_4x.json \
+METRIC_WEIGHTS_DIR=/path/to/vfi_metric_weights \
+VAE_PATH=/path/to/Wan2.1_VAE.safetensors \
+DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
+bash examples/wanvideo/vfi/benchmark/scripts/run_tier1_suite_8xa100.sh
+```
+
+---
+
+## 5. 单元测试与链路验证
 ```bash
 python examples/wanvideo/vfi/test_vfi_pipeline.py
+python examples/wanvideo/vfi/benchmark/test_vfi_benchmark.py
 ```

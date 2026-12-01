@@ -1,0 +1,787 @@
+import argparse
+import datetime
+import json
+import os
+import sys
+import traceback
+from typing import Optional
+
+import imageio
+import numpy as np
+import torch
+import torch.distributed as dist
+from PIL import Image
+from tqdm import tqdm
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from diffsynth.core.loader.file import load_keys_dict
+from diffsynth.models.wan_video_vfi import (
+    DEFAULT_VFI_FIXED_PROMPT,
+    DEFAULT_VFI_NEGATIVE_PROMPT,
+    expand_wan_dit_for_vfi,
+    load_cached_prompt_context,
+    load_vfi_lora_and_patch_embedding,
+)
+from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
+from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
+    TaskEfficiencyProfiler,
+    measure_task_tflops_once,
+    query_device_memory_gib,
+    reset_device_peak_memory,
+    sync_and_perf_counter,
+)
+from examples.wanvideo.vfi.benchmark.manifest_schema import (
+    SPATIAL_PROTOCOLS,
+    BenchmarkClipTask,
+    BenchmarkManifest,
+    apply_eval_spatial_protocol,
+    enable_offline_environment,
+    extract_input_keyframes,
+    has_complete_prediction_pngs,
+    is_offline_mode,
+    load_task_raw_gt_frames,
+    pad_frames_for_divisor,
+    save_prediction_frames_png,
+    unpad_frames,
+)
+from examples.wanvideo.vfi.infer_vfi import (
+    WanVideoUnit_CachedPromptEmbedder,
+    build_side_by_side_frames,
+    save_video_silent,
+)
+
+NATIVE_METHODS = ("wan_vfi", "wan_vae_oracle", "wan_fun_inp", "linear", "nearest")
+
+
+def init_distributed(args) -> tuple[bool, int, int, int]:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1:
+        rank = int(os.environ.get("RANK", "0"))
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        if torch.cuda.is_available() and str(args.device).startswith("cuda"):
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+            backend = "nccl"
+        else:
+            backend = "gloo"
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend=backend,
+                init_method="env://",
+                timeout=datetime.timedelta(hours=4),
+            )
+        return True, rank, world_size, local_rank
+    return False, 0, 1, 0
+
+
+# ======================================================================================
+# Zero-Parameter Mathematical Anchors (`linear` & `nearest`)
+# ======================================================================================
+def interpolate_naive_sequence(
+    keyframes: list[Image.Image],
+    keyframe_positions: list[int],
+    num_frames: int,
+    mode: str = "linear",
+) -> list[Image.Image]:
+    if len(keyframes) != len(keyframe_positions):
+        raise ValueError("`keyframes` length must match `keyframe_positions` length.")
+    out: list[Optional[Image.Image]] = [None] * num_frames
+    for k_img, pos in zip(keyframes, keyframe_positions):
+        out[pos] = k_img.convert("RGB")
+
+    for seg_i in range(len(keyframe_positions) - 1):
+        p0 = keyframe_positions[seg_i]
+        p1 = keyframe_positions[seg_i + 1]
+        arr0 = np.asarray(keyframes[seg_i].convert("RGB"), dtype=np.float32)
+        arr1 = np.asarray(keyframes[seg_i + 1].convert("RGB"), dtype=np.float32)
+        span = float(p1 - p0)
+        for t in range(p0 + 1, p1):
+            alpha = float(t - p0) / span
+            if mode == "nearest":
+                chosen = keyframes[seg_i] if alpha < 0.5 else keyframes[seg_i + 1]
+                out[t] = chosen.convert("RGB")
+            elif mode == "linear":
+                blended = np.clip(np.round((1.0 - alpha) * arr0 + alpha * arr1), 0, 255).astype(np.uint8)
+                out[t] = Image.fromarray(blended)
+            else:
+                raise ValueError(f"Unsupported naive mode `{mode}`.")
+    return [f for f in out if f is not None]
+
+
+# ======================================================================================
+# Pipeline Builders (100% Offline-Ready)
+# ======================================================================================
+def _build_vram_kwargs(args) -> dict:
+    if not args.low_vram:
+        return {}
+    storage_dtype = torch.float8_e4m3fn if args.fp8_offload else torch.bfloat16
+    return {
+        "offload_dtype": storage_dtype,
+        "offload_device": "cpu",
+        "onload_dtype": storage_dtype,
+        "onload_device": "cpu",
+        "preparing_dtype": storage_dtype,
+        "preparing_device": args.device,
+        "computation_dtype": torch.bfloat16,
+        "computation_device": args.device,
+    }
+
+
+def _resolve_vfi_prompt_cache(args, rank: int = 0) -> Optional[torch.Tensor]:
+    if args.cfg_scale != 1.0:
+        return None
+    if args.cached_prompt_emb_path is not None:
+        if not os.path.isfile(args.cached_prompt_emb_path):
+            raise FileNotFoundError(f"`--cached_prompt_emb_path` not found: `{args.cached_prompt_emb_path}`")
+        _, ctx = load_cached_prompt_context(args.cached_prompt_emb_path, dtype=torch.bfloat16, device="cpu")
+        return ctx
+
+    for ckpt_arg in (args.dit_checkpoint, args.lora_checkpoint):
+        if ckpt_arg:
+            sibling = os.path.join(os.path.dirname(os.path.abspath(ckpt_arg)), "fixed_prompt_context.pt")
+            if os.path.isfile(sibling):
+                saved_prompt, ctx = load_cached_prompt_context(sibling, dtype=torch.bfloat16, device="cpu")
+                if saved_prompt == args.prompt:
+                    if rank == 0:
+                        print(f"[BenchInfer] Reusing `fixed_prompt_context.pt` at `{sibling}` (skipping UMT5).")
+                    return ctx
+    return None
+
+
+def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
+    vram_kwargs = _build_vram_kwargs(args)
+    cached_ctx = _resolve_vfi_prompt_cache(args, rank=rank)
+    offline = is_offline_mode(args.offline)
+
+    direct_36ch = False
+    if args.dit_checkpoint is not None:
+        keys_dict = load_keys_dict(args.dit_checkpoint)
+        if "patch_embedding.weight" in keys_dict and list(keys_dict["patch_embedding.weight"])[1] == 36:
+            direct_36ch = True
+
+    cfgs = []
+    if direct_36ch:
+        cfgs.append(ModelConfig(path=args.dit_checkpoint, **vram_kwargs))
+    elif args.base_dit_path is not None:
+        cfgs.append(ModelConfig(path=args.base_dit_path, **vram_kwargs))
+    else:
+        if offline:
+            raise ValueError("Offline `wan_vfi` requires `--dit_checkpoint` (36ch) or `--base_dit_path`.")
+        cfgs.append(
+            ModelConfig(model_id=args.base_model_id, origin_file_pattern="diffusion_pytorch_model*.safetensors", **vram_kwargs)
+        )
+
+    if cached_ctx is None:
+        if args.t5_path is not None:
+            cfgs.append(ModelConfig(path=args.t5_path, **vram_kwargs))
+        else:
+            if offline:
+                raise ValueError(
+                    "Offline `wan_vfi` without `fixed_prompt_context.pt` (or with `--cfg_scale != 1.0`) requires `--t5_path`."
+                )
+            cfgs.append(
+                ModelConfig(model_id=args.base_model_id, origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth", **vram_kwargs)
+            )
+
+    if args.vae_path is not None:
+        cfgs.append(ModelConfig(path=args.vae_path, **vram_kwargs))
+    else:
+        if offline:
+            raise ValueError("Offline `wan_vfi` requires `--vae_path` pointing to local `Wan2.1_VAE.pth`/`.safetensors`.")
+        cfgs.append(ModelConfig(model_id=args.base_model_id, origin_file_pattern="Wan2.1_VAE.pth", **vram_kwargs))
+
+    if cached_ctx is not None:
+        tok_cfg = None
+    elif args.tokenizer_path is not None:
+        tok_cfg = ModelConfig(path=args.tokenizer_path)
+    else:
+        if offline:
+            raise ValueError("Offline `wan_vfi` without prompt cache requires `--tokenizer_path`.")
+        tok_cfg = ModelConfig(model_id=args.base_model_id, origin_file_pattern="google/umt5-xxl/")
+
+    pipe = WanVideoPipeline.from_pretrained(
+        torch_dtype=torch.bfloat16,
+        device=args.device,
+        model_configs=cfgs,
+        tokenizer_config=tok_cfg,
+        vram_limit=args.vram_limit,
+    )
+    if cached_ctx is not None:
+        pipe.units = [
+            WanVideoUnit_CachedPromptEmbedder(cached_ctx)
+            if u.__class__.__name__ == "WanVideoUnit_PromptEmbedder"
+            else u
+            for u in pipe.units
+        ]
+    expand_wan_dit_for_vfi(pipe.dit, in_dim=36)
+    if args.dit_checkpoint is not None and not direct_36ch:
+        from diffsynth.core import load_state_dict
+
+        state_dict = load_state_dict(args.dit_checkpoint, torch_dtype=torch.bfloat16, device="cpu")
+        cleaned = {
+            (k[len("pipe.dit.") :] if k.startswith("pipe.dit.") else k): v
+            for k, v in state_dict.items()
+        }
+        pipe.dit.load_state_dict(cleaned, strict=True)
+
+    if args.lora_checkpoint is not None:
+        load_vfi_lora_and_patch_embedding(
+            pipe,
+            checkpoint=args.lora_checkpoint,
+            alpha=args.lora_alpha,
+            in_dim=36,
+            verbose=(1 if rank == 0 else 0),
+        )
+    return pipe
+
+
+def build_wan_vae_oracle_pipeline(args) -> WanVideoPipeline:
+    vram_kwargs = _build_vram_kwargs(args)
+    offline = is_offline_mode(args.offline)
+    if args.vae_path is not None:
+        vae_cfg = ModelConfig(path=args.vae_path, **vram_kwargs)
+    else:
+        if offline:
+            raise ValueError("Offline `wan_vae_oracle` requires `--vae_path`.")
+        vae_cfg = ModelConfig(model_id=args.base_model_id, origin_file_pattern="Wan2.1_VAE.pth", **vram_kwargs)
+
+    return WanVideoPipeline.from_pretrained(
+        torch_dtype=torch.bfloat16,
+        device=args.device,
+        model_configs=[vae_cfg],
+        tokenizer_config=None,
+        vram_limit=args.vram_limit,
+    )
+
+
+def build_wan_fun_inp_pipeline(args) -> WanVideoPipeline:
+    vram_kwargs = _build_vram_kwargs(args)
+    offline = is_offline_mode(args.offline)
+    inp_model_id = args.inp_model_id
+    cfgs = []
+
+    if args.base_dit_path is not None:
+        cfgs.append(ModelConfig(path=args.base_dit_path, **vram_kwargs))
+    else:
+        if offline:
+            raise ValueError("Offline `wan_fun_inp` requires `--base_dit_path` pointing to local InP/FLF2V DiT weights.")
+        cfgs.append(ModelConfig(model_id=inp_model_id, origin_file_pattern="diffusion_pytorch_model*.safetensors", **vram_kwargs))
+
+    if args.t5_path is not None:
+        cfgs.append(ModelConfig(path=args.t5_path, **vram_kwargs))
+    else:
+        if offline:
+            raise ValueError("Offline `wan_fun_inp` requires `--t5_path`.")
+        cfgs.append(ModelConfig(model_id=inp_model_id, origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth", **vram_kwargs))
+
+    if args.vae_path is not None:
+        cfgs.append(ModelConfig(path=args.vae_path, **vram_kwargs))
+    else:
+        if offline:
+            raise ValueError("Offline `wan_fun_inp` requires `--vae_path`.")
+        cfgs.append(ModelConfig(model_id=inp_model_id, origin_file_pattern="Wan2.1_VAE.pth", **vram_kwargs))
+
+    if args.clip_path is not None:
+        cfgs.append(ModelConfig(path=args.clip_path, **vram_kwargs))
+    else:
+        if offline:
+            raise ValueError("Offline `wan_fun_inp` requires `--clip_path` (models_clip_open-clip-xlm-roberta-large-vit-huge-14).")
+        cfgs.append(
+            ModelConfig(
+                model_id=inp_model_id,
+                origin_file_pattern="models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth",
+                **vram_kwargs,
+            )
+        )
+
+    if args.tokenizer_path is not None:
+        tok_cfg = ModelConfig(path=args.tokenizer_path)
+    else:
+        if offline:
+            raise ValueError("Offline `wan_fun_inp` requires `--tokenizer_path`.")
+        tok_cfg = ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
+
+    return WanVideoPipeline.from_pretrained(
+        torch_dtype=torch.bfloat16,
+        device=args.device,
+        model_configs=cfgs,
+        tokenizer_config=tok_cfg,
+        vram_limit=args.vram_limit,
+    )
+
+
+# ======================================================================================
+# Per-Clip Execution Logic Across Native Methods
+# ======================================================================================
+def _run_wan_vfi_on_padded(
+    pipe: WanVideoPipeline,
+    padded_keyframes: list[Image.Image],
+    interp_factor: int,
+    args,
+    show_progress: bool,
+) -> tuple[list[Image.Image], int, dict]:
+    w_proc, h_proc = padded_keyframes[0].size
+    pbar = tqdm if show_progress else (lambda x: x)
+    chunk_size = args.chunk_low_frames
+    cfg_mult = 2 if args.cfg_scale != 1.0 else 1
+
+    if chunk_size is None or chunk_size <= 0 or len(padded_keyframes) <= chunk_size:
+        stage_stats: dict = {}
+        out_frames = pipe(
+            prompt=args.prompt,
+            negative_prompt=args.negative_prompt,
+            vfi_video=padded_keyframes,
+            vfi_stride=interp_factor,
+            vfi_channel_order=args.vfi_channel_order,
+            height=h_proc,
+            width=w_proc,
+            cfg_scale=args.cfg_scale,
+            num_inference_steps=args.num_inference_steps,
+            sigma_shift=args.sigma_shift,
+            seed=args.seed,
+            tiled=args.tiled,
+            tile_size=(args.tile_size_h, args.tile_size_w),
+            tile_stride=(args.tile_stride_h, args.tile_stride_w),
+            progress_bar_cmd=pbar,
+            timing_stats=stage_stats,
+        )
+        nfe = int(args.num_inference_steps * cfg_mult)
+        return out_frames, nfe, stage_stats
+
+    step = chunk_size - 1
+    merged: list[Image.Image] = []
+    agg_stage = {"encoder_s": 0.0, "dit_s": 0.0, "decoder_s": 0.0}
+    total_nfe = 0
+    start = 0
+    chunk_idx = 0
+    while start < len(padded_keyframes) - 1:
+        end = min(start + chunk_size, len(padded_keyframes))
+        sub_low = padded_keyframes[start:end]
+        sub_stats: dict = {}
+        sub_out = pipe(
+            prompt=args.prompt,
+            negative_prompt=args.negative_prompt,
+            vfi_video=sub_low,
+            vfi_stride=interp_factor,
+            vfi_channel_order=args.vfi_channel_order,
+            height=h_proc,
+            width=w_proc,
+            cfg_scale=args.cfg_scale,
+            num_inference_steps=args.num_inference_steps,
+            sigma_shift=args.sigma_shift,
+            seed=(args.seed if args.seed is None else args.seed + chunk_idx),
+            tiled=args.tiled,
+            tile_size=(args.tile_size_h, args.tile_size_w),
+            tile_stride=(args.tile_stride_h, args.tile_stride_w),
+            progress_bar_cmd=pbar,
+            timing_stats=sub_stats,
+        )
+        for k in ("encoder_s", "dit_s", "decoder_s"):
+            agg_stage[k] += float(sub_stats.get(k, 0.0))
+        total_nfe += int(args.num_inference_steps * cfg_mult)
+        if chunk_idx == 0:
+            merged.extend(sub_out)
+        else:
+            merged.extend(sub_out[1:])
+        if end == len(padded_keyframes):
+            break
+        start += step
+        chunk_idx += 1
+
+    agg_stage["dit_per_step_s"] = agg_stage["dit_s"] / max(1, (chunk_idx + 1) * args.num_inference_steps)
+    return merged, total_nfe, agg_stage
+
+
+@torch.no_grad()
+def _run_wan_vae_oracle_on_padded(
+    pipe: WanVideoPipeline,
+    padded_gt_frames: list[Image.Image],
+    args,
+) -> tuple[list[Image.Image], int, dict]:
+    orig_len = len(padded_gt_frames)
+    rem = (orig_len - 1) % 4
+    if rem != 0:
+        pad_tail = 4 - rem
+        work_frames = padded_gt_frames + [padded_gt_frames[-1]] * pad_tail
+    else:
+        work_frames = padded_gt_frames
+
+    pipe.load_models_to_device(["vae"])
+    t0 = sync_and_perf_counter(pipe.device)
+    pixel = pipe.preprocess_video(work_frames)
+    z = pipe.vae.encode(
+        pixel,
+        device=pipe.device,
+        tiled=args.tiled,
+        tile_size=(args.tile_size_h, args.tile_size_w),
+        tile_stride=(args.tile_stride_h, args.tile_stride_w),
+    ).to(dtype=pipe.torch_dtype, device=pipe.device)
+    t1 = sync_and_perf_counter(pipe.device)
+    rec = pipe.vae.decode(
+        z,
+        device=pipe.device,
+        tiled=args.tiled,
+        tile_size=(args.tile_size_h, args.tile_size_w),
+        tile_stride=(args.tile_stride_h, args.tile_stride_w),
+    )
+    out_frames = pipe.vae_output_to_video(rec)[:orig_len]
+    t2 = sync_and_perf_counter(pipe.device)
+    stage = {
+        "encoder_s": float(t1 - t0),
+        "dit_s": 0.0,
+        "dit_per_step_s": 0.0,
+        "decoder_s": float(t2 - t1),
+    }
+    return out_frames, 0, stage
+
+
+def _run_wan_fun_inp_on_padded(
+    pipe: WanVideoPipeline,
+    padded_keyframes: list[Image.Image],
+    interp_factor: int,
+    args,
+    show_progress: bool,
+) -> tuple[list[Image.Image], int, dict]:
+    """
+    Evaluate `Wan2.1-Fun-1.3B-InP` / `Wan2.1-FLF2V` across adjacent keyframe pairs:
+      - Wan 3D VAE requires `gen_len % 4 == 1`.
+      - When `interp_factor % 4 == 0` (4x -> 5f, 8x -> 9f, 16x -> 17f), generates exact `interp_factor + 1` frames per pair.
+      - When `interp_factor == 2` (3f), generates `5` frames (4x) and uniformly samples `[0, 2, 4]` (following ArbInterp Sec. 4.3).
+    """
+    w_proc, h_proc = padded_keyframes[0].size
+    pbar = tqdm if show_progress else (lambda x: x)
+    cfg_mult = 2 if args.cfg_scale != 1.0 else 1
+
+    if interp_factor % 4 == 0:
+        gen_len = interp_factor + 1
+        subsample_stride = 1
+    elif interp_factor == 2:
+        gen_len = 5
+        subsample_stride = 2
+    else:
+        mult = ((interp_factor + 3) // 4) * 4
+        gen_len = mult + 1
+        subsample_stride = 0
+
+    merged: list[Image.Image] = []
+    total_nfe = 0
+    for seg_i in range(len(padded_keyframes) - 1):
+        img0 = padded_keyframes[seg_i]
+        img1 = padded_keyframes[seg_i + 1]
+        sub_out = pipe(
+            prompt=args.inp_prompt,
+            negative_prompt=args.negative_prompt,
+            input_image=img0,
+            end_image=img1,
+            height=h_proc,
+            width=w_proc,
+            num_frames=gen_len,
+            cfg_scale=args.cfg_scale,
+            num_inference_steps=args.num_inference_steps,
+            sigma_shift=args.sigma_shift,
+            seed=(args.seed if args.seed is None else args.seed + seg_i),
+            tiled=args.tiled,
+            tile_size=(args.tile_size_h, args.tile_size_w),
+            tile_stride=(args.tile_stride_h, args.tile_stride_w),
+            progress_bar_cmd=pbar,
+        )
+        total_nfe += int(args.num_inference_steps * cfg_mult)
+        if subsample_stride == 1:
+            seg_frames = sub_out
+        elif subsample_stride > 1:
+            seg_frames = sub_out[::subsample_stride]
+        else:
+            indices = np.round(np.linspace(0, len(sub_out) - 1, interp_factor + 1)).astype(int).tolist()
+            seg_frames = [sub_out[k] for k in indices]
+
+        if seg_i == 0:
+            merged.extend(seg_frames)
+        else:
+            merged.extend(seg_frames[1:])
+    return merged, total_nfe, {}
+
+
+def execute_single_clip_method(
+    pipe: Optional[WanVideoPipeline],
+    eval_gt_frames: list[Image.Image],
+    task: BenchmarkClipTask,
+    args,
+    show_progress: bool,
+) -> tuple[list[Image.Image], int, dict]:
+    if args.method in ("linear", "nearest"):
+        keyframes = extract_input_keyframes(eval_gt_frames, task.keyframe_positions)
+        preds = interpolate_naive_sequence(
+            keyframes=keyframes,
+            keyframe_positions=task.keyframe_positions,
+            num_frames=task.num_frames,
+            mode=args.method,
+        )
+        return preds, 0, {}
+
+    if args.method == "wan_vae_oracle":
+        padded_gt, pads = pad_frames_for_divisor(eval_gt_frames, divisor=16)
+        pred_pad, nfe, stage = _run_wan_vae_oracle_on_padded(pipe, padded_gt, args)
+        return unpad_frames(pred_pad, pads), nfe, stage
+
+    keyframes = extract_input_keyframes(eval_gt_frames, task.keyframe_positions)
+    padded_kf, pads = pad_frames_for_divisor(keyframes, divisor=16)
+
+    if args.method == "wan_vfi":
+        pred_pad, nfe, stage = _run_wan_vfi_on_padded(
+            pipe=pipe,
+            padded_keyframes=padded_kf,
+            interp_factor=task.interp_factor,
+            args=args,
+            show_progress=show_progress,
+        )
+    elif args.method == "wan_fun_inp":
+        pred_pad, nfe, stage = _run_wan_fun_inp_on_padded(
+            pipe=pipe,
+            padded_keyframes=padded_kf,
+            interp_factor=task.interp_factor,
+            args=args,
+            show_progress=show_progress,
+        )
+    else:
+        raise ValueError(f"Unknown method `{args.method}`.")
+
+    pred_frames = unpad_frames(pred_pad, pads)
+    if args.replace_keyframes:
+        for k_img, pos in zip(keyframes, task.keyframe_positions):
+            if pos < len(pred_frames):
+                pred_frames[pos] = k_img
+    return pred_frames, nfe, stage
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Run native VFI methods & baselines on a standardized public benchmark manifest."
+    )
+    parser.add_argument("--manifest", type=str, required=True, help="Path to benchmark manifest JSON.")
+    parser.add_argument("--output_dir", type=str, required=True, help="Canonical method output root directory.")
+    parser.add_argument("--method", choices=NATIVE_METHODS, default="wan_vfi")
+    parser.add_argument(
+        "--method_tag",
+        type=str,
+        default=None,
+        help="Human-readable tag recorded in `run_meta.json` (defaults to `--method` + checkpoint tag).",
+    )
+    parser.add_argument("--spatial_protocol", choices=SPATIAL_PROTOCOLS, default="resize_crop_480p")
+    parser.add_argument("--height", type=int, default=480, help="Height for `resize_crop_480p` (e.g. 480 or 448).")
+    parser.add_argument("--width", type=int, default=832, help="Width for `resize_crop_480p` (default: 832).")
+    parser.add_argument("--offline", action="store_true", help="Enforce 100% pure-offline mode (zero network access).")
+
+    # Checkpoints & local model paths
+    parser.add_argument("--base_model_id", type=str, default="Wan-AI/Wan2.1-T2V-1.3B")
+    parser.add_argument("--inp_model_id", type=str, default="PAI/Wan2.1-Fun-1.3B-InP")
+    parser.add_argument("--dit_checkpoint", type=str, default=None)
+    parser.add_argument("--lora_checkpoint", type=str, default=None)
+    parser.add_argument("--lora_alpha", type=float, default=1.0)
+    parser.add_argument("--base_dit_path", type=str, default=None)
+    parser.add_argument("--t5_path", type=str, default=None)
+    parser.add_argument("--vae_path", type=str, default=None)
+    parser.add_argument("--clip_path", type=str, default=None)
+    parser.add_argument("--tokenizer_path", type=str, default=None)
+    parser.add_argument("--cached_prompt_emb_path", type=str, default=None)
+
+    # Sampling & chunking options
+    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first")
+    parser.add_argument("--chunk_low_frames", type=int, default=17)
+    parser.add_argument("--prompt", type=str, default=DEFAULT_VFI_FIXED_PROMPT)
+    parser.add_argument("--inp_prompt", type=str, default="", help="Prompt for `wan_fun_inp` (RDVFI uses blank prompt '').")
+    parser.add_argument("--negative_prompt", type=str, default=DEFAULT_VFI_NEGATIVE_PROMPT)
+    parser.add_argument("--cfg_scale", type=float, default=1.0)
+    parser.add_argument("--num_inference_steps", type=int, default=50)
+    parser.add_argument("--sigma_shift", type=float, default=5.0)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--replace_keyframes", action="store_true")
+
+    # Efficiency & VRAM options
+    parser.add_argument("--warmup_runs", type=int, default=1, help="Untimed warmup runs on the first clip per GPU.")
+    parser.add_argument("--profile_flops", action="store_true", help="Measure task-level TFLOPs on first clip (Rank 0).")
+    parser.add_argument("--max_clips", type=int, default=None, help="Optional cap on number of clips for smoke testing.")
+    parser.add_argument("--skip_existing", action="store_true")
+    parser.add_argument("--save_preview_videos", type=int, default=4, help="Save up to N side-by-side preview MP4s.")
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--low_vram", action="store_true")
+    parser.add_argument("--fp8_offload", action="store_true")
+    parser.add_argument("--vram_limit", type=float, default=None)
+    parser.add_argument("--tiled", action="store_true", help="Enable spatial tiled VAE (recommended for >=1080p `native_pad`).")
+    parser.add_argument("--tile_size_h", type=int, default=30)
+    parser.add_argument("--tile_size_w", type=int, default=52)
+    parser.add_argument("--tile_stride_h", type=int, default=15)
+    parser.add_argument("--tile_stride_w", type=int, default=26)
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.offline:
+        enable_offline_environment()
+
+    is_dist, rank, world_size, _ = init_distributed(args)
+    manifest = BenchmarkManifest.load(args.manifest)
+    all_clips = manifest.clips[: args.max_clips] if args.max_clips is not None else manifest.clips
+    my_clips = all_clips[rank::world_size]
+
+    method_tag = args.method_tag or args.method
+    abs_out = os.path.abspath(args.output_dir)
+    if rank == 0:
+        os.makedirs(abs_out, exist_ok=True)
+        print(
+            f"[BenchInfer] Manifest: `{manifest.name}` ({len(all_clips)} clips, {manifest.interp_factor}x) | "
+            f"Protocol: `{args.spatial_protocol}` | Method: `{method_tag}` | GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"
+        )
+    if is_dist:
+        dist.barrier()
+
+    pipe: Optional[WanVideoPipeline] = None
+    if len(my_clips) > 0:
+        if args.method == "wan_vfi":
+            pipe = build_wan_vfi_pipeline(args, rank=rank)
+        elif args.method == "wan_vae_oracle":
+            pipe = build_wan_vae_oracle_pipeline(args)
+        elif args.method == "wan_fun_inp":
+            pipe = build_wan_fun_inp_pipeline(args)
+
+    profiler = TaskEfficiencyProfiler(device=args.device)
+    local_failures: list[dict] = []
+    exec_idx = 0
+
+    for clip_i, task in enumerate(my_clips):
+        rank_prefix = f"[GPU {rank}/{world_size} | {clip_i + 1}/{len(my_clips)}]"
+        try:
+            if args.skip_existing and has_complete_prediction_pngs(abs_out, task.clip_id, task.num_frames):
+                print(f"{rank_prefix} Skipping existing `{task.clip_id}`.")
+                continue
+
+            raw_gt, fps = load_task_raw_gt_frames(task)
+            eval_gt = apply_eval_spatial_protocol(
+                raw_gt,
+                spatial_protocol=args.spatial_protocol,
+                target_height=args.height,
+                target_width=args.width,
+            )
+
+            # Optional warmup & single-clip FLOPs probe before timed measurement
+            if exec_idx == 0 and pipe is not None:
+                for _ in range(max(0, args.warmup_runs)):
+                    _ = execute_single_clip_method(pipe, eval_gt, task, args, show_progress=False)
+                if args.profile_flops and rank == 0:
+                    profiler.measured_task_tflops = measure_task_tflops_once(
+                        lambda: execute_single_clip_method(pipe, eval_gt, task, args, show_progress=False)
+                    )
+
+            reset_device_peak_memory(args.device)
+            t0 = sync_and_perf_counter(args.device)
+            pred_frames, total_nfe, stage_stats = execute_single_clip_method(
+                pipe=pipe,
+                eval_gt_frames=eval_gt,
+                task=task,
+                args=args,
+                show_progress=(rank == 0),
+            )
+            t1 = sync_and_perf_counter(args.device)
+            mem_stats = query_device_memory_gib(args.device)
+
+            if len(pred_frames) != task.num_frames:
+                raise RuntimeError(
+                    f"Clip `{task.clip_id}` produced {len(pred_frames)} frames, expected {task.num_frames}."
+                )
+
+            save_prediction_frames_png(pred_frames, abs_out, task.clip_id)
+
+            if rank == 0 and exec_idx < args.save_preview_videos:
+                keyframes = extract_input_keyframes(eval_gt, task.keyframe_positions)
+                cmp_frames = build_side_by_side_frames(
+                    keyframes, pred_frames, vfi_stride=task.interp_factor, gt_frames=eval_gt
+                )
+                safe_name = task.clip_id.replace("/", "__")
+                preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
+                save_video_silent(cmp_frames, preview_path, fps=fps)
+
+            is_steady = bool(args.warmup_runs > 0 or exec_idx > 0 or pipe is None)
+            rec = profiler.record_clip(
+                clip_id=task.clip_id,
+                e2e_s=t1 - t0,
+                num_input_frames=len(task.keyframe_positions),
+                num_output_frames=task.num_frames,
+                num_interpolated_frames=len(task.interp_positions),
+                resolution=pred_frames[0].size,
+                total_nfe=total_nfe,
+                is_steady_state=is_steady,
+                stage_stats=stage_stats,
+                mem_stats=mem_stats,
+            )
+            exec_idx += 1
+            print(
+                f"{rank_prefix} Done `{task.clip_id}` ({rec['resolution']}) | "
+                f"E2E={rec['e2e_s']:.3f}s ({rec['ms_per_output_frame']:.1f}ms/f, NFE={total_nfe})"
+            )
+        except Exception as e:
+            local_failures.append({"clip_id": task.clip_id, "rank": rank, "error": str(e)})
+            print(f"{rank_prefix} FAILED `{task.clip_id}`: {e}\n{traceback.format_exc()}")
+
+    if is_dist:
+        gathered_recs = [None for _ in range(world_size)]
+        gathered_fails = [None for _ in range(world_size)]
+        dist.all_gather_object(gathered_recs, profiler.records)
+        dist.all_gather_object(gathered_fails, local_failures)
+        all_recs = [item for sub in gathered_recs for item in sub]
+        all_fails = [item for sub in gathered_fails for item in sub]
+    else:
+        all_recs = profiler.records
+        all_fails = local_failures
+
+    if rank == 0:
+        eff_summary = TaskEfficiencyProfiler.summarize_records(
+            all_recs, measured_task_tflops=profiler.measured_task_tflops
+        )
+        run_meta = {
+            "method": args.method,
+            "method_tag": method_tag,
+            "manifest_name": manifest.name,
+            "manifest_hash": manifest.manifest_hash,
+            "dataset": manifest.dataset,
+            "subset": manifest.subset,
+            "interp_factor": manifest.interp_factor,
+            "spatial_protocol": args.spatial_protocol,
+            "target_480p_size": f"{args.width}x{args.height}" if args.spatial_protocol == "resize_crop_480p" else "native",
+            "offline": is_offline_mode(args.offline),
+            "dit_checkpoint": args.dit_checkpoint,
+            "lora_checkpoint": args.lora_checkpoint,
+            "cfg_scale": args.cfg_scale,
+            "num_inference_steps": args.num_inference_steps,
+            "sigma_shift": args.sigma_shift,
+            "seed": args.seed,
+            "tiled": args.tiled,
+            "replace_keyframes": args.replace_keyframes,
+            "num_total_clips": len(all_clips),
+            "num_failed_clips": len(all_fails),
+            "failed_clips": all_fails,
+            "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        with open(os.path.join(abs_out, "run_meta.json"), "w", encoding="utf-8") as f:
+            json.dump(run_meta, f, indent=2, ensure_ascii=False)
+        with open(os.path.join(abs_out, "efficiency_summary.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {"method_tag": method_tag, "summary": eff_summary, "per_clip": all_recs},
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
+        print(f"[BenchInfer] Wrote `run_meta.json` and `efficiency_summary.json` under `{abs_out}`.")
+
+    if is_dist and dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
+
+    if len(all_fails) > 0 and len(all_fails) == len(all_clips):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

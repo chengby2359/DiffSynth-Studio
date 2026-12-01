@@ -1,0 +1,387 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import imageio
+import numpy as np
+import torch
+from PIL import Image
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from diffsynth.models.lpips import LPIPSCompute, LPIPSModel
+from examples.wanvideo.vfi.benchmark.adapters.base_adapter import (
+    interpolate_sequence_via_arbitrary_pair,
+    interpolate_sequence_via_pairwise_2x,
+)
+from examples.wanvideo.vfi.benchmark.manifest_schema import (
+    BenchmarkManifest,
+    apply_eval_spatial_protocol,
+    enable_offline_environment,
+    pad_frames_for_divisor,
+    unpad_frames,
+)
+from examples.wanvideo.vfi.benchmark.metrics.distortion import (
+    compute_psnr_per_frame,
+    compute_ssim_per_frame,
+    compute_temporal_boundary_jump,
+    frames_to_uint8_array,
+    partition_frame_scores,
+)
+from examples.wanvideo.vfi.benchmark.metrics.perceptual import (
+    PurePyTorchPWCNet,
+    compute_flolpips_from_models,
+)
+from examples.wanvideo.vfi.benchmark.prepare_manifests import (
+    build_davis_seq_manifests,
+    build_openvidhd_val_manifests,
+    build_snu_film_entire_manifests,
+    build_snu_film_splits_manifests,
+    build_xtest_manifests,
+)
+
+
+def _make_moving_square_frames(num_frames: int, width: int = 160, height: int = 96) -> list[Image.Image]:
+    frames: list[Image.Image] = []
+    box_w, box_h = 24, 24
+    for t in range(num_frames):
+        canvas = np.zeros((height, width, 3), dtype=np.uint8)
+        canvas[:, :, 0] = 20
+        canvas[:, :, 1] = 35
+        canvas[:, :, 2] = 50
+        alpha = float(t) / max(1, num_frames - 1)
+        x0 = int(round(alpha * (width - box_w - 8))) + 4
+        y0 = int(round(0.5 * (height - box_h)))
+        canvas[y0 : y0 + box_h, x0 : x0 + box_w, 0] = 240
+        canvas[y0 : y0 + box_h, x0 : x0 + box_w, 1] = 180
+        canvas[y0 : y0 + box_h, x0 : x0 + box_w, 2] = 60
+        frames.append(Image.fromarray(canvas))
+    return frames
+
+
+class TestVFIBenchmarkSuite(unittest.TestCase):
+    def setUp(self):
+        enable_offline_environment()
+
+    def test_01_lpips_eval_mode_determinism_and_full_res_batch(self):
+        model = LPIPSModel(net="alex", use_dropout=True)
+        self.assertFalse(model.training, "LPIPSModel should initialize in `.eval()` mode.")
+        engine = LPIPSCompute(model=model, device="cpu", batch_size=2)
+        self.assertFalse(engine.training)
+
+        torch.manual_seed(0)
+        # Non-square 480p aspect ratio (e.g. 120x208) must NOT be center-cropped to square
+        x0 = torch.rand((3, 3, 120, 208), dtype=torch.float32) * 2.0 - 1.0
+        x1 = torch.rand((3, 3, 120, 208), dtype=torch.float32) * 2.0 - 1.0
+        s1 = engine.compute_tensor_batch(x0, x1)
+        s2 = engine.compute_tensor_batch(x0, x1)
+        self.assertEqual(tuple(s1.shape), (3,))
+        self.assertTrue(torch.equal(s1, s2), "LPIPS scores must be strictly deterministic across calls.")
+
+        # Identical inputs must yield exact 0.0 LPIPS
+        s_zero = engine.compute_tensor_batch(x0, x0)
+        self.assertTrue(torch.allclose(s_zero, torch.zeros_like(s_zero), atol=1e-7))
+
+    def test_02_dual_spatial_protocols_and_reversible_padding(self):
+        # 854x480 is standard DAVIS-480p resolution (not divisible by 16 in width)
+        rng = np.random.default_rng(123)
+        raw = [Image.fromarray(rng.integers(0, 256, size=(480, 854, 3), dtype=np.uint8)) for _ in range(3)]
+
+        native = apply_eval_spatial_protocol(raw, spatial_protocol="native_pad")
+        self.assertEqual(native[0].size, (854, 480))
+
+        padded, pads = pad_frames_for_divisor(native, divisor=16)
+        self.assertEqual(padded[0].size, (864, 480))
+        restored = unpad_frames(padded, pads)
+        self.assertEqual(restored[0].size, (854, 480))
+        self.assertTrue(np.array_equal(np.asarray(raw[0]), np.asarray(restored[0])))
+
+        cropped_480p = apply_eval_spatial_protocol(
+            raw, spatial_protocol="resize_crop_480p", target_height=480, target_width=832
+        )
+        self.assertEqual(cropped_480p[0].size, (832, 480))
+
+    def test_03_tier1_dataset_manifest_builders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Synthetic DAVIS-2017 layout
+            davis_root = os.path.join(tmp, "DAVIS")
+            os.makedirs(os.path.join(davis_root, "ImageSets", "2017"), exist_ok=True)
+            with open(os.path.join(davis_root, "ImageSets", "2017", "val.txt"), "w", encoding="utf-8") as f:
+                f.write("parkour\nshort_seq\n")
+            for seq_name, n_f in (("parkour", 70), ("short_seq", 40)):
+                sdir = os.path.join(davis_root, "JPEGImages", "Full-Resolution", seq_name)
+                os.makedirs(sdir, exist_ok=True)
+                for idx, im in enumerate(_make_moving_square_frames(n_f, 64, 48)):
+                    im.save(os.path.join(sdir, f"{idx:05d}.jpg"))
+
+            out_m = os.path.join(tmp, "manifests")
+            davis_paths = build_davis_seq_manifests(
+                data_root=davis_root,
+                output_dir=out_m,
+                interp_factors=[4, 8],
+                clip_lengths=[65, 33],
+                resolution_variant="full",
+                split="val",
+            )
+            self.assertEqual(len(davis_paths), 4)
+            m_65_4x = BenchmarkManifest.load(os.path.join(out_m, "davis_val_full_65f_4x.json"))
+            self.assertEqual(len(m_65_4x.clips), 1)  # only `parkour` has >= 65 frames
+            self.assertEqual(len(m_65_4x.clips[0].keyframe_positions), 17)
+            self.assertEqual(len(m_65_4x.clips[0].interp_positions), 48)
+
+            m_33_4x = BenchmarkManifest.load(os.path.join(out_m, "davis_val_full_33f_4x.json"))
+            self.assertEqual(len(m_33_4x.clips), 2)  # both `parkour` and `short_seq` have >= 33 frames
+
+            # 2) Synthetic SNU-FILM (Entire + Splits with `data/SNU-FILM/` prefix)
+            snu_root = os.path.join(tmp, "SNU-FILM")
+            gopro_seq = os.path.join(snu_root, "test", "GOPRO_test", "seq_01")
+            os.makedirs(gopro_seq, exist_ok=True)
+            for idx, im in enumerate(_make_moving_square_frames(35, 64, 48)):
+                im.save(os.path.join(gopro_seq, f"{idx + 1:04d}.png"))
+            with open(os.path.join(snu_root, "test-hard.txt"), "w", encoding="utf-8") as f:
+                f.write(
+                    "data/SNU-FILM/test/GOPRO_test/seq_01/0001.png "
+                    "data/SNU-FILM/test/GOPRO_test/seq_01/0005.png "
+                    "data/SNU-FILM/test/GOPRO_test/seq_01/0009.png\n"
+                )
+            snu_ent = build_snu_film_entire_manifests(snu_root, out_m, interp_factors=[4, 16], clip_lengths=[0])
+            self.assertEqual(len(snu_ent), 2)
+            m_snu_16 = BenchmarkManifest.load(os.path.join(out_m, "snu_film_entire_16x.json"))
+            self.assertEqual(m_snu_16.clips[0].num_frames, 33)  # 35 truncated to 2*16 + 1 = 33
+
+            snu_sp = build_snu_film_splits_manifests(snu_root, out_m, splits=["hard"])
+            self.assertEqual(len(snu_sp), 1)
+            m_hard = BenchmarkManifest.load(snu_sp[0])
+            self.assertEqual(len(m_hard.clips), 1)
+            self.assertEqual(m_hard.clips[0].keyframe_positions, [0, 2])
+            self.assertEqual(m_hard.clips[0].interp_positions, [1])
+
+            # 3) Synthetic X4K1000FPS (X-Test 33 frames)
+            x4k_seq = os.path.join(tmp, "X4K1000FPS", "test", "Type1", "TEST01")
+            os.makedirs(x4k_seq, exist_ok=True)
+            for idx, im in enumerate(_make_moving_square_frames(33, 64, 48)):
+                im.save(os.path.join(x4k_seq, f"{idx:04d}.png"))
+            x_paths = build_xtest_manifests(os.path.join(tmp, "X4K1000FPS"), out_m, interp_factors=[4, 8, 16])
+            self.assertEqual(len(x_paths), 3)
+
+            # 4) Synthetic OpenVidHD-Val MP4 split + exclude list
+            ovid_dir = os.path.join(tmp, "OpenVidHD_videos")
+            os.makedirs(ovid_dir, exist_ok=True)
+            vp = os.path.join(ovid_dir, "demo_clip.mp4")
+            writer = imageio.get_writer(vp, fps=24)
+            for im in _make_moving_square_frames(66, 64, 48):
+                writer.append_data(np.asarray(im))
+            writer.close()
+            ovid_paths = build_openvidhd_val_manifests(
+                videos_dir=ovid_dir, output_dir=out_m, interp_factors=[4], num_videos=5, clip_length=65
+            )
+            self.assertEqual(len(ovid_paths), 1)
+            self.assertTrue(os.path.isfile(os.path.join(out_m, "openvidhd_val_exclude_filenames.txt")))
+
+    def test_04_recursive_eden_and_arbitrary_pair_schedulers(self):
+        # Verify recursive 2x -> 4x & 8x scheduler (used by EDEN and LDMVFI)
+        # Create intensity ramp 0, 64, 128, 192, 256-clipped -> test exact midpoint averaging & NFE count
+        kf = [
+            Image.fromarray(np.full((16, 16, 3), val, dtype=np.uint8))
+            for val in (0, 64, 128)
+        ]
+
+        def _mock_eden_2step(img0: Image.Image, img1: Image.Image):
+            a0 = np.asarray(img0, dtype=np.float32)
+            a1 = np.asarray(img1, dtype=np.float32)
+            mid = Image.fromarray(np.round(0.5 * (a0 + a1)).astype(np.uint8))
+            return mid, 2  # 2 NFE per 2x diffusion call (EDEN default)
+
+        seq_4x, nfe_4x = interpolate_sequence_via_pairwise_2x(kf, interp_factor=4, pair_2x_fn=_mock_eden_2step)
+        self.assertEqual(len(seq_4x), 9)  # 2 intervals * 4 + 1 = 9 frames
+        # 2 intervals * (4 - 1) calls * 2 steps = 12 NFE
+        self.assertEqual(nfe_4x, 12)
+        means = [int(round(np.asarray(im).mean())) for im in seq_4x]
+        self.assertEqual(means, [0, 16, 32, 48, 64, 80, 96, 112, 128])
+
+        # Verify arbitrary-timestep pair scheduler (used by RIFE / GIMM-VFI / BiM-VFI)
+        def _mock_arb(img0: Image.Image, img1: Image.Image, factor: int):
+            a0 = np.asarray(img0, dtype=np.float32)
+            a1 = np.asarray(img1, dtype=np.float32)
+            mids = [
+                Image.fromarray(np.round((1.0 - m / factor) * a0 + (m / factor) * a1).astype(np.uint8))
+                for m in range(1, factor)
+            ]
+            return mids, factor - 1
+
+        seq_arb, nfe_arb = interpolate_sequence_via_arbitrary_pair(kf, interp_factor=4, interval_fn=_mock_arb)
+        self.assertEqual(len(seq_arb), 9)
+        self.assertEqual(nfe_arb, 6)
+
+    def test_05_pure_pytorch_pwcnet_and_flolpips_equivalence(self):
+        lpips_model = LPIPSModel(net="alex", use_dropout=True).eval()
+        pwc_model = PurePyTorchPWCNet().eval()
+
+        torch.manual_seed(7)
+        pred_curr = torch.rand((2, 3, 64, 96), dtype=torch.float32) * 2.0 - 1.0
+        gt_curr = torch.rand((2, 3, 64, 96), dtype=torch.float32) * 2.0 - 1.0
+        anchor = torch.rand((2, 3, 64, 96), dtype=torch.float32)
+
+        # When pred_curr == gt_curr, FloLPIPS must be 0.0
+        zero_flolpips = compute_flolpips_from_models(
+            lpips_alex_model=lpips_model,
+            pwc_model=pwc_model,
+            pred_curr_m11=gt_curr,
+            gt_curr_m11=gt_curr,
+            pred_prev_01=anchor,
+            gt_prev_01=anchor,
+            pred_next_01=anchor,
+            gt_next_01=anchor,
+        )
+        self.assertEqual(tuple(zero_flolpips.shape), (2,))
+        self.assertTrue(torch.allclose(zero_flolpips, torch.zeros_like(zero_flolpips), atol=1e-6))
+
+        # Non-identical frames must produce finite, deterministic scores without CuPy
+        s1 = compute_flolpips_from_models(
+            lpips_model, pwc_model, pred_curr, gt_curr, anchor, anchor, anchor, anchor
+        )
+        s2 = compute_flolpips_from_models(
+            lpips_model, pwc_model, pred_curr, gt_curr, anchor, anchor, anchor, anchor
+        )
+        self.assertTrue(torch.isfinite(s1).all())
+        self.assertTrue(torch.equal(s1, s2))
+
+    def test_06_keyframe_separation_and_boundary_jump_detection(self):
+        gt_frames = _make_moving_square_frames(17, width=128, height=80)  # 4 intervals of 4x
+        key_pos = [0, 4, 8, 12, 16]
+        interp_pos = [i for i in range(17) if i not in set(key_pos)]
+        gt_np = frames_to_uint8_array(gt_frames)
+
+        # Construct `nearest` (staircase) vs `linear`
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import interpolate_naive_sequence
+
+        kf = [gt_frames[p] for p in key_pos]
+        nearest_np = frames_to_uint8_array(interpolate_naive_sequence(kf, key_pos, 17, mode="nearest"))
+        linear_np = frames_to_uint8_array(interpolate_naive_sequence(kf, key_pos, 17, mode="linear"))
+
+        psnr_nearest = partition_frame_scores(compute_psnr_per_frame(nearest_np, gt_np), key_pos, interp_pos)
+        self.assertEqual(psnr_nearest["keyframes"], 100.0)
+        self.assertLess(psnr_nearest["interpolated"], 35.0)
+        self.assertGreater(psnr_nearest["all"], psnr_nearest["interpolated"])
+
+        ssim_vals = compute_ssim_per_frame(linear_np, gt_np, device="cpu")
+        self.assertEqual(len(ssim_vals), 17)
+
+        jump_gt = compute_temporal_boundary_jump(gt_np, gt_np, key_pos)
+        jump_linear = compute_temporal_boundary_jump(linear_np, gt_np, key_pos)
+        jump_nearest = compute_temporal_boundary_jump(nearest_np, gt_np, key_pos)
+        self.assertAlmostEqual(jump_gt["norm_boundary_jump_ratio"], 1.0, places=4)
+        self.assertLess(abs(jump_linear["norm_boundary_jump_ratio"] - 1.0), 0.25)
+        self.assertGreater(jump_nearest["norm_boundary_jump_ratio"], 2.5 * jump_linear["norm_boundary_jump_ratio"])
+
+    def test_07_end_to_end_offline_cli_infer_evaluate_and_leaderboard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build 2 synthetic 17-frame clips in non-16-divisible resolution (150x90)
+            seq_root = os.path.join(tmp, "xtest_mock", "test")
+            for name in ("TEST01", "TEST02"):
+                sdir = os.path.join(seq_root, name)
+                os.makedirs(sdir, exist_ok=True)
+                for idx, im in enumerate(_make_moving_square_frames(33, width=150, height=90)):
+                    im.save(os.path.join(sdir, f"{idx:04d}.png"))
+
+            manifest_dir = os.path.join(tmp, "manifests")
+            m_paths = build_xtest_manifests(os.path.join(tmp, "xtest_mock"), manifest_dir, interp_factors=[4])
+            manifest_json = m_paths[0]
+
+            eval_root = os.path.join(tmp, "eval_runs")
+            infer_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "run_benchmark_infer.py")
+            eval_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "evaluate_benchmark.py")
+            lead_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "export_leaderboard.py")
+
+            # Run both `resize_crop_480p` (using small 96x160 16-divisible size) and `native_pad` (150x90)
+            for proto in ("resize_crop_480p", "native_pad"):
+                for method in ("linear", "nearest"):
+                    out_dir = os.path.join(eval_root, proto, method)
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            infer_py,
+                            "--offline",
+                            "--manifest",
+                            manifest_json,
+                            "--output_dir",
+                            out_dir,
+                            "--method",
+                            method,
+                            "--method_tag",
+                            method,
+                            "--spatial_protocol",
+                            proto,
+                            "--height",
+                            "96",
+                            "--width",
+                            "160",
+                            "--save_preview_videos",
+                            "1",
+                            "--device",
+                            "cpu",
+                        ],
+                        check=True,
+                    )
+
+                # Deliberately delete one frame from `nearest` in `native_pad` to verify missing-clip audit
+                if proto == "native_pad":
+                    victim = os.path.join(eval_root, proto, "nearest", "predictions", "TEST02_33f_4x", "0005.png")
+                    os.remove(victim)
+
+                subprocess.run(
+                    [
+                        sys.executable,
+                        eval_py,
+                        "--offline",
+                        "--manifest",
+                        manifest_json,
+                        "--pred_dirs",
+                        os.path.join(eval_root, proto, "linear"),
+                        os.path.join(eval_root, proto, "nearest"),
+                        "--spatial_protocol",
+                        proto,
+                        "--height",
+                        "96",
+                        "--width",
+                        "160",
+                        "--device",
+                        "cpu",
+                    ],
+                    check=True,
+                )
+
+            # Verify missing clip was cleanly audited without crashing
+            with open(os.path.join(eval_root, "native_pad", "nearest", "eval_summary.json"), "r", encoding="utf-8") as f:
+                nearest_native_sum = json.load(f)
+            self.assertEqual(nearest_native_sum["num_manifest_clips"], 2)
+            self.assertEqual(nearest_native_sum["num_valid_clips"], 1)
+            self.assertEqual(nearest_native_sum["num_missing_or_failed_clips"], 1)
+
+            # Export combined dual-protocol leaderboard
+            lb_dir = os.path.join(eval_root, "leaderboards")
+            subprocess.run(
+                [
+                    sys.executable,
+                    lead_py,
+                    "--search_dirs",
+                    eval_root,
+                    "--output_dir",
+                    lb_dir,
+                    "--reference_method",
+                    "nearest",
+                ],
+                check=True,
+            )
+            for fn in ("leaderboard.md", "leaderboard.csv", "leaderboard.tex"):
+                p = os.path.join(lb_dir, fn)
+                self.assertTrue(os.path.isfile(p) and os.path.getsize(p) > 0, f"Missing `{p}`")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

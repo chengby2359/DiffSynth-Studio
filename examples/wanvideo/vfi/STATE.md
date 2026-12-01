@@ -41,6 +41,9 @@
 | `examples/wanvideo/vfi/infer_vfi.py` | 单视频/文件夹多卡并行推理、长视频滑窗、`--first_clip_only`、PSNR/SSIM 评测与分阶段时延统计 |
 | `examples/wanvideo/vfi/scripts/` | 8× A100 Full/LoRA 训练启动脚本（`train_*_480p_8xa100.sh`）、推理与 GT 评测脚本（`infer_vfi_480p.sh`、`eval_gt_480p_8xa100.sh`） |
 | `examples/wanvideo/vfi/test_vfi_pipeline.py` | 自包含单元测试套件（对齐/掩码、`model_hash`、零初始化等价性、Full/LoRA 梯度更新、数据集、评测与时延汇总） |
+| `examples/wanvideo/vfi/benchmark/` | **公开数据集标准评测框架**（支持 `DAVIS-Seq` / `SNU-FILM` / `X-Test` / `OpenVidHD-Val`、`resize_crop_480p` & `native_pad` 双空间协议、100% 纯离线 `PSNR/SSIM/LPIPS/FloLPIPS/FID/FVD/JumpRatio` 多维指标、`Wan-VAE Oracle` / `Wan-Fun-InP` 及 `RIFE` / `GIMM-VFI` / `BiM-VFI` / `EDEN` / `LDF-VFI` / `LDMVFI` 适配器、Markdown/CSV/LaTeX 排行榜导出） |
+| `examples/wanvideo/vfi/benchmark/DATASETS_AND_BASELINES.md` | 公开测试集下载与目录结构规范、离线评测模型权重打包流程及 6 大开源对比方法接入指南 |
+| `examples/wanvideo/vfi/benchmark/test_vfi_benchmark.py` | 公开基准评测框架端到端单元测试套件（LPIPS `.eval()` 确定性、双空间协议、Manifest 解析、递归调度器、纯 PyTorch FloLPIPS、离线闭环与排行榜导出） |
 
 ---
 
@@ -50,17 +53,19 @@
 - **2026-11-26 — 480p 训推适配与固定 Prompt 缓存**：训推默认分辨率切换至 `480×832` 以提升 8× A100 吞吐效率；新增 Rank-0 预缓存 `fixed_prompt_context.pt`，消除训练期 8 卡重复加载 9.5GB UMT5 的显存开销。
 - **2026-11-26 (`886fa42`) — 默认通道顺序调整为 `latent_first`**：将 `y` 拼接顺序默认由 `mask_first` 调整为 `latent_first`（即 `[z_cond(16), mask(4)]`，总输入 `[latents(16), z_cond(16), mask(4)]`）。
 - **2026-11-26 ~ 2026-11-30 (`9a47f24` ~ `dfa2993`) — 评测与推理剖析体系完善**：支持文件夹递归扫描 8 卡并行推理、`vfi/`+`input_low/`+`gt/` 分目录带 `<ckpt_tag>` 归档、`--first_clip_only` 首片段快速评测，以及 E2E / Encoder / DiT / Decoder 分阶段 CUDA 同步时延统计。
+- **2026-12-01 — 公开数据集标准评测框架（`benchmark/`）落地**：完成对 `LDMVFI`、`SpeedVFI`、`ArbInterp`、`RDVFI`、`LDF-VFI` 等代表性论文与代码的系统对齐；修复 `diffsynth/models/lpips.py` 推理态 `Dropout` 未关闭隐患；搭建支持 `resize_crop_480p` 与 `native_pad` 双协议、100% 纯离线执行、插值帧/关键帧严格分离统计的序列级与帧对级公开基准框架，并接入同底座基线与 `RIFE` / `GIMM-VFI` / `BiM-VFI` / `EDEN` / `LDF-VFI` / `LDMVFI` 六大外部开源对比适配器。
 
 ---
 
 ## 3. 质量与速度实验台账（Quality & Speed Leaderboard）
 
-> 每次在 8× A100 完成训练评测或测速后在此表追加记录（默认评测设定：480p `480×832`，65f GT / 17f low-fps，`first_clip_only`）：
+> 每次在 8× A100 完成训练评测或测速后在此表追加记录（主指标默认统计纯插值帧 `interpolated`，支持 `resize_crop_480p` 与 `native_pad` 双协议）：
 
-| 日期 | 方案版本 / 实验名 | 训练模式 & 步数 | 相比上一版核心变化 | PSNR / SSIM | 时延 E2E (`Enc` / `DiT` / `Dec`) | 视觉现象与分析结论 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 待回填 | Baseline v1 (Full) | Full ZeRO-2 / `step-?` | 36ch `latent_first` + `T=5->17` 复制对齐 + 4ch 相位掩码 | *待评测* | *待测速* | 待在 8× A100 启动 OpenVidHD 基线训练并采集基准指标 |
-| 待回填 | Baseline v1 (LoRA) | LoRA r32 + `patch_embedding` / `step-?` | 参数高效微调对照 | *待评测* | *待测速* | 对比与 Full 微调的收敛速度与画质上限差距 |
+| 日期 | 基准 & 协议 | 方案版本 / 对比方法 | 训练模式 & 步数 | PSNR(inter)↑ / SSIM↑ | LPIPS↓ / FloLPIPS↓ | FID↓ / FVD↓ | 时延 E2E (`Enc`/`DiT`/`Dec`) & 显存 | 视觉现象与分析结论 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 待回填 | `DAVIS-65f (4x)` / `480p` | `wan_vae_oracle` | 免训练上界诊断 | *待评测* | *待评测* | *待评测* | *待测速* | 测定 Wan2.1 3D VAE 编解码物理画质天花板与耗时下限 |
+| 待回填 | `DAVIS-65f (4x)` / `480p` | Baseline v1 (Full) | Full ZeRO-2 / `step-?` | *待评测* | *待评测* | *待评测* | *待测速* | 待在 8× A100 启动 OpenVidHD 基线训练并运行 `run_tier1_suite_8xa100.sh` |
+| 待回填 | `DAVIS-65f (4x)` / `480p` | Baseline v1 (LoRA) | LoRA r32 + `patch_embedding` | *待评测* | *待评测* | *待评测* | *待测速* | 对比与 Full 微调的收敛速度与画质上限差距 |
 
 ---
 
