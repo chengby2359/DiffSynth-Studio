@@ -605,7 +605,12 @@ def parse_args():
     parser.add_argument("--profile_flops", action="store_true", help="Measure task-level TFLOPs on first clip (Rank 0).")
     parser.add_argument("--max_clips", type=int, default=None, help="Optional cap on number of clips for smoke testing.")
     parser.add_argument("--skip_existing", action="store_true")
-    parser.add_argument("--save_preview_videos", type=int, default=4, help="Save up to N side-by-side preview MP4s.")
+    parser.add_argument(
+        "--save_preview_videos",
+        type=int,
+        default=4,
+        help="Save up to N side-by-side preview MP4s globally across all ranks (0=none, <0=all).",
+    )
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--low_vram", action="store_true")
     parser.add_argument("--fp8_offload", action="store_true")
@@ -632,6 +637,8 @@ def main():
     abs_out = os.path.abspath(args.output_dir)
     if rank == 0:
         os.makedirs(abs_out, exist_ok=True)
+        if args.save_preview_videos != 0:
+            os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
         print(
             f"[BenchInfer] Manifest: `{manifest.name}` ({len(all_clips)} clips, {manifest.interp_factor}x) | "
             f"Protocol: `{args.spatial_protocol}` | Method: `{method_tag}` | GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"
@@ -657,6 +664,7 @@ def main():
     exec_idx = 0
 
     for clip_i, task in enumerate(my_clips):
+        global_idx = rank + clip_i * world_size
         rank_prefix = f"[GPU {rank}/{world_size} | {clip_i + 1}/{len(my_clips)}]"
         try:
             if args.skip_existing and has_complete_prediction_pngs(abs_out, task.clip_id, task.num_frames):
@@ -699,7 +707,8 @@ def main():
 
             save_prediction_frames_png(pred_frames, abs_out, task.clip_id)
 
-            if rank == 0 and exec_idx < args.save_preview_videos:
+            save_preview = args.save_preview_videos < 0 or global_idx < args.save_preview_videos
+            if save_preview:
                 keyframes = extract_input_keyframes(eval_gt, task.keyframe_positions)
                 cmp_frames = build_side_by_side_frames(
                     keyframes, pred_frames, vfi_stride=task.interp_factor, gt_frames=eval_gt
