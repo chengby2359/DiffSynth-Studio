@@ -31,6 +31,7 @@ from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
     measure_task_tflops_once,
     query_device_memory_gib,
     reset_device_peak_memory,
+    save_efficiency_summary,
     sync_and_perf_counter,
 )
 from examples.wanvideo.vfi.benchmark.manifest_schema import (
@@ -638,8 +639,12 @@ def main():
     if is_dist:
         dist.barrier()
 
+    needs_infer = any(
+        not (args.skip_existing and has_complete_prediction_pngs(abs_out, task.clip_id, task.num_frames))
+        for task in my_clips
+    )
     pipe: Optional[WanVideoPipeline] = None
-    if len(my_clips) > 0:
+    if needs_infer:
         if args.method == "wan_vfi":
             pipe = build_wan_vfi_pipeline(args, rank=rank)
         elif args.method == "wan_vae_oracle":
@@ -737,8 +742,14 @@ def main():
         all_fails = local_failures
 
     if rank == 0:
-        eff_summary = TaskEfficiencyProfiler.summarize_records(
-            all_recs, measured_task_tflops=profiler.measured_task_tflops
+        eff_path = os.path.join(abs_out, "efficiency_summary.json")
+        had_existing_eff = os.path.isfile(eff_path)
+        save_efficiency_summary(
+            path=eff_path,
+            method_tag=method_tag,
+            new_records=all_recs,
+            measured_task_tflops=profiler.measured_task_tflops,
+            merge_existing=args.skip_existing,
         )
         run_meta = {
             "method": args.method,
@@ -766,14 +777,12 @@ def main():
         }
         with open(os.path.join(abs_out, "run_meta.json"), "w", encoding="utf-8") as f:
             json.dump(run_meta, f, indent=2, ensure_ascii=False)
-        with open(os.path.join(abs_out, "efficiency_summary.json"), "w", encoding="utf-8") as f:
-            json.dump(
-                {"method_tag": method_tag, "summary": eff_summary, "per_clip": all_recs},
-                f,
-                indent=2,
-                ensure_ascii=False,
+        if args.skip_existing and not all_recs and had_existing_eff:
+            print(
+                f"[BenchInfer] Preserved existing `efficiency_summary.json` (no new clips run) and updated `run_meta.json` under `{abs_out}`."
             )
-        print(f"[BenchInfer] Wrote `run_meta.json` and `efficiency_summary.json` under `{abs_out}`.")
+        else:
+            print(f"[BenchInfer] Wrote `run_meta.json` and `efficiency_summary.json` under `{abs_out}`.")
 
     if is_dist and dist.is_initialized():
         dist.barrier()

@@ -16,6 +16,7 @@ if REPO_ROOT not in sys.path:
 
 from diffsynth.models.lpips import LPIPSCompute, LPIPSModel
 from examples.wanvideo.vfi.benchmark.adapters.base_adapter import (
+    ExternalVFIAdapter,
     interpolate_sequence_via_arbitrary_pair,
     interpolate_sequence_via_pairwise_2x,
 )
@@ -381,6 +382,193 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             for fn in ("leaderboard.md", "leaderboard.csv", "leaderboard.tex"):
                 p = os.path.join(lb_dir, fn)
                 self.assertTrue(os.path.isfile(p) and os.path.getsize(p) > 0, f"Missing `{p}`")
+
+    def test_08_skip_existing_preserves_and_merges_efficiency_summary(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seq_root = os.path.join(tmp, "xtest_mock", "test")
+            for name in ("TEST01", "TEST02"):
+                sdir = os.path.join(seq_root, name)
+                os.makedirs(sdir, exist_ok=True)
+                for idx, im in enumerate(_make_moving_square_frames(17, width=96, height=64)):
+                    im.save(os.path.join(sdir, f"{idx:04d}.png"))
+
+            manifest_dir = os.path.join(tmp, "manifests")
+            m_paths = build_xtest_manifests(
+                os.path.join(tmp, "xtest_mock"), manifest_dir, interp_factors=[4], clip_length=17
+            )
+            manifest_json = m_paths[0]
+            infer_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "run_benchmark_infer.py")
+
+            # --- Part A: `run_benchmark_infer.py` preservation & incremental merge ---
+            out_dir = os.path.join(tmp, "native_linear")
+            base_cmd = [
+                sys.executable,
+                infer_py,
+                "--offline",
+                "--manifest",
+                manifest_json,
+                "--output_dir",
+                out_dir,
+                "--method",
+                "linear",
+                "--method_tag",
+                "linear",
+                "--spatial_protocol",
+                "native_pad",
+                "--save_preview_videos",
+                "0",
+                "--device",
+                "cpu",
+            ]
+            subprocess.run(base_cmd, check=True)
+            eff_path = os.path.join(out_dir, "efficiency_summary.json")
+            with open(eff_path, "r", encoding="utf-8") as f:
+                eff_initial = json.load(f)
+            self.assertEqual(len(eff_initial["per_clip"]), 2)
+            self.assertIn("primary_steady_state", eff_initial["summary"])
+            self.assertEqual(eff_initial["summary"]["primary_steady_state"]["num_clips"], 2)
+
+            # Inject sentinel task_tflops & distinct clip1 timing to verify untouched preservation + merge
+            eff_initial["summary"]["task_tflops"] = 12.34
+            clip1_id = eff_initial["per_clip"][0]["clip_id"]
+            clip2_id = eff_initial["per_clip"][1]["clip_id"]
+            eff_initial["per_clip"][0]["e2e_s"] = 9.876
+            with open(eff_path, "w", encoding="utf-8") as f:
+                json.dump(eff_initial, f, indent=2)
+
+            # 1) Full no-op `--skip_existing`: must NOT overwrite existing efficiency_summary.json
+            subprocess.run(base_cmd + ["--skip_existing"], check=True)
+            with open(eff_path, "r", encoding="utf-8") as f:
+                eff_after_noop = json.load(f)
+            self.assertEqual(eff_after_noop, eff_initial)
+
+            # 2) Partial resume `--skip_existing`: delete clip2 PNGs and re-run -> clip1 preserved, clip2 updated
+            shutil.rmtree(os.path.join(out_dir, "predictions", clip2_id))
+            subprocess.run(base_cmd + ["--skip_existing"], check=True)
+            with open(eff_path, "r", encoding="utf-8") as f:
+                eff_after_resume = json.load(f)
+            by_id = {r["clip_id"]: r for r in eff_after_resume["per_clip"]}
+            self.assertEqual(set(by_id.keys()), {clip1_id, clip2_id})
+            self.assertAlmostEqual(by_id[clip1_id]["e2e_s"], 9.876, places=6)
+            self.assertLess(by_id[clip2_id]["e2e_s"], 9.0)
+            self.assertAlmostEqual(eff_after_resume["summary"]["task_tflops"], 12.34, places=6)
+            self.assertEqual(eff_after_resume["summary"]["primary_steady_state"]["num_clips"], 2)
+
+            # --- Part B: `ExternalVFIAdapter` (`base_adapter.py`) preservation & incremental merge ---
+            class _MockAdapter(ExternalVFIAdapter):
+                method_name = "mock_ext"
+
+                def setup_model(self) -> None:
+                    self.calls = 0
+
+                def interpolate_clip(self, keyframes, task):
+                    self.calls += 1
+                    from examples.wanvideo.vfi.benchmark.run_benchmark_infer import interpolate_naive_sequence
+
+                    preds = interpolate_naive_sequence(
+                        keyframes, task.keyframe_positions, task.num_frames, mode="linear"
+                    )
+                    return preds, 4
+
+            mock_repo = os.path.join(tmp, "mock_repo")
+            os.makedirs(mock_repo, exist_ok=True)
+            ext_out = os.path.join(tmp, "ext_out")
+            parser = _MockAdapter.build_arg_parser()
+
+            # Step 1: run only clip 1 (`--max_clips 1`)
+            args_1 = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--output_dir",
+                    ext_out,
+                    "--repo_dir",
+                    mock_repo,
+                    "--spatial_protocol",
+                    "native_pad",
+                    "--max_clips",
+                    "1",
+                    "--warmup_runs",
+                    "0",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            _MockAdapter(args_1).run()
+            ext_eff_path = os.path.join(ext_out, "efficiency_summary.json")
+            with open(ext_eff_path, "r", encoding="utf-8") as f:
+                ext_eff_1 = json.load(f)
+            self.assertEqual(len(ext_eff_1["per_clip"]), 1)
+            ext_eff_1["per_clip"][0]["e2e_s"] = 3.21
+            with open(ext_eff_path, "w", encoding="utf-8") as f:
+                json.dump(ext_eff_1, f, indent=2)
+
+            # Step 2: no-op `--skip_existing` on `--max_clips 1` preserves file identically
+            args_1_skip = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--output_dir",
+                    ext_out,
+                    "--repo_dir",
+                    mock_repo,
+                    "--spatial_protocol",
+                    "native_pad",
+                    "--max_clips",
+                    "1",
+                    "--warmup_runs",
+                    "0",
+                    "--skip_existing",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            adapter_noop = _MockAdapter(args_1_skip)
+            adapter_noop.run()
+            self.assertEqual(adapter_noop.calls, 0)
+            with open(ext_eff_path, "r", encoding="utf-8") as f:
+                ext_eff_noop = json.load(f)
+            self.assertEqual(ext_eff_noop, ext_eff_1)
+
+            # Step 3: resume full 2 clips with `--skip_existing` -> merges clip 1 (preserved) + clip 2 (new)
+            args_full_skip = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--output_dir",
+                    ext_out,
+                    "--repo_dir",
+                    mock_repo,
+                    "--spatial_protocol",
+                    "native_pad",
+                    "--warmup_runs",
+                    "0",
+                    "--skip_existing",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            adapter_resume = _MockAdapter(args_full_skip)
+            adapter_resume.run()
+            self.assertEqual(adapter_resume.calls, 1)
+            with open(ext_eff_path, "r", encoding="utf-8") as f:
+                ext_eff_merged = json.load(f)
+            ext_by_id = {r["clip_id"]: r for r in ext_eff_merged["per_clip"]}
+            self.assertEqual(set(ext_by_id.keys()), {clip1_id, clip2_id})
+            self.assertAlmostEqual(ext_by_id[clip1_id]["e2e_s"], 3.21, places=6)
+            self.assertEqual(ext_eff_merged["summary"]["all_clips"]["num_clips"], 2)
+
+            # Step 4: fresh run WITHOUT `--skip_existing` on `--max_clips 1` overwrites cleanly
+            _MockAdapter(args_1).run()
+            with open(ext_eff_path, "r", encoding="utf-8") as f:
+                ext_eff_fresh = json.load(f)
+            self.assertEqual(len(ext_eff_fresh["per_clip"]), 1)
+            self.assertNotAlmostEqual(ext_eff_fresh["per_clip"][0]["e2e_s"], 3.21, places=4)
 
 
 if __name__ == "__main__":

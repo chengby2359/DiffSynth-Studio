@@ -63,8 +63,9 @@
 
 | 日期 | 基准 & 协议 | 方案版本 / 对比方法 | 训练模式 & 步数 | PSNR(inter)↑ / SSIM↑ | LPIPS↓ / FloLPIPS↓ | FID↓ / FVD↓ | 时延 E2E (`Enc`/`DiT`/`Dec`) & 显存 | 视觉现象与分析结论 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 待回填 | `DAVIS-65f (4x)` / `480p` | `wan_vae_oracle` | 免训练上界诊断 | *待评测* | *待评测* | *待评测* | *待测速* | 测定 Wan2.1 3D VAE 编解码物理画质天花板与耗时下限 |
-| 待回填 | `DAVIS-65f (4x)` / `480p` | Baseline v1 (Full) | Full ZeRO-2 / `step-?` | *待评测* | *待评测* | *待评测* | *待测速* | 待在 8× A100 启动 OpenVidHD 基线训练并运行 `run_tier1_suite_8xa100.sh` |
+| 2026-12-01 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `linear` | 无参数下界锚点 | `20.61` / `0.5491` | `0.1888` / `0.2398` | `43.71` / `725.52` (`16f: 667.10`) | *待补测* | 像素线性混合基准，`JumpRatio=0.926`，`PSNR(key)=100.00` |
+| 2026-12-01 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `wan_vae_oracle` | 免训练上界诊断 | `29.69` / `0.8397` | `0.0711` / `0.0773` | `10.58` / `23.63` (`16f: 39.36`) | *待补测* | Wan2.1 3D VAE 物理重建天花板，`JumpRatio=1.011`，`PSNR(key)=29.65` |
+| 2026-12-01 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `wan_vfi_112620_step30000` (Baseline v1 Full) | Full ZeRO-2 / `step-30000` | `23.29` / `0.6774` | `0.1339` / `0.1720` | `30.17` / `118.52` (`16f: 161.44`) | *待补测* | 相对 `linear` LPIPS 胜率 `93.8% (15W/0T/1L)`，FVD 降幅约 84%，`JumpRatio=1.000` 时序节奏自然；但 `PSNR(key)=27.41` 较 VAE 上限低 `2.24 dB`，且距 VAE 感知/像素上限仍有较大提升空间 |
 | 待回填 | `DAVIS-65f (4x)` / `480p` | Baseline v1 (LoRA) | LoRA r32 + `patch_embedding` | *待评测* | *待评测* | *待评测* | *待测速* | 对比与 Full 微调的收敛速度与画质上限差距 |
 
 ---

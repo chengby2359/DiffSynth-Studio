@@ -21,6 +21,7 @@ from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
     TaskEfficiencyProfiler,
     query_device_memory_gib,
     reset_device_peak_memory,
+    save_efficiency_summary,
     sync_and_perf_counter,
 )
 from examples.wanvideo.vfi.benchmark.manifest_schema import (
@@ -270,7 +271,15 @@ class ExternalVFIAdapter(ABC):
                 failures.append({"clip_id": task.clip_id, "error": str(e)})
                 print(f"[{method_tag} | {idx + 1}/{len(clips)}] FAILED `{task.clip_id}`: {e}\n{traceback.format_exc()}")
 
-        eff_summary = TaskEfficiencyProfiler.summarize_records(profiler.records)
+        eff_path = os.path.join(abs_out, "efficiency_summary.json")
+        had_existing_eff = os.path.isfile(eff_path)
+        save_efficiency_summary(
+            path=eff_path,
+            method_tag=method_tag,
+            new_records=profiler.records,
+            measured_task_tflops=profiler.measured_task_tflops,
+            merge_existing=self.args.skip_existing,
+        )
         run_meta = {
             "method": self.method_name,
             "method_tag": method_tag,
@@ -290,11 +299,9 @@ class ExternalVFIAdapter(ABC):
         }
         with open(os.path.join(abs_out, "run_meta.json"), "w", encoding="utf-8") as f:
             json.dump(run_meta, f, indent=2, ensure_ascii=False)
-        with open(os.path.join(abs_out, "efficiency_summary.json"), "w", encoding="utf-8") as f:
-            json.dump(
-                {"method_tag": method_tag, "summary": eff_summary, "per_clip": profiler.records},
-                f,
-                indent=2,
-                ensure_ascii=False,
+        if self.args.skip_existing and not profiler.records and had_existing_eff:
+            print(
+                f"[{method_tag}] Preserved existing `efficiency_summary.json` (no new clips run) and updated `run_meta.json` under `{abs_out}`."
             )
-        print(f"[{method_tag}] Saved predictions & `efficiency_summary.json` to `{abs_out}`.")
+        else:
+            print(f"[{method_tag}] Saved predictions & `efficiency_summary.json` to `{abs_out}`.")

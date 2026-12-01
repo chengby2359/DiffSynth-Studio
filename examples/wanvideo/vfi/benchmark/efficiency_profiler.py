@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from typing import Callable, Optional
@@ -173,3 +174,69 @@ class TaskEfficiencyProfiler:
             "all_clips": _agg(records),
             "used_steady_state_subset": len(steady) > 0,
         }
+
+
+def save_efficiency_summary(
+    path: str,
+    method_tag: str,
+    new_records: list[dict],
+    measured_task_tflops: Optional[float] = None,
+    merge_existing: bool = False,
+) -> dict:
+    """
+    Save `efficiency_summary.json` with optional preservation and incremental merging across `--skip_existing` runs:
+      - If `merge_existing=True` and `new_records` is empty while an existing valid JSON file exists,
+        preserve the existing file untouched instead of overwriting prior timings/VRAM with `num_clips=0`.
+      - If `merge_existing=True` and `new_records` is non-empty, merge existing `per_clip` entries with
+        `new_records` keyed by `clip_id` (new entries override existing entries for the same `clip_id`)
+        and re-compute `summary` over the merged records.
+      - If `merge_existing=False`, write a fresh summary from `new_records` only.
+    """
+    abs_path = os.path.abspath(path)
+    existing_payload: Optional[dict] = None
+    if merge_existing and os.path.isfile(abs_path):
+        try:
+            with open(abs_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                existing_payload = loaded
+        except Exception:
+            existing_payload = None
+
+    if merge_existing and not new_records and existing_payload is not None:
+        return existing_payload
+
+    merged_by_id: dict[str, dict] = {}
+    existing_tflops: Optional[float] = None
+    existing_gpu_name: Optional[str] = None
+    if merge_existing and existing_payload is not None:
+        for rec in existing_payload.get("per_clip", []):
+            if isinstance(rec, dict) and rec.get("clip_id"):
+                merged_by_id[str(rec["clip_id"])] = rec
+        ex_sum = existing_payload.get("summary")
+        if isinstance(ex_sum, dict):
+            existing_tflops = ex_sum.get("task_tflops")
+            existing_gpu_name = ex_sum.get("gpu_name")
+
+    for rec in new_records:
+        if isinstance(rec, dict) and rec.get("clip_id"):
+            merged_by_id[str(rec["clip_id"])] = rec
+
+    merged_records = [merged_by_id[cid] for cid in sorted(merged_by_id.keys())]
+    eff_tflops = measured_task_tflops if measured_task_tflops is not None else existing_tflops
+    eff_summary = TaskEfficiencyProfiler.summarize_records(
+        merged_records,
+        measured_task_tflops=eff_tflops,
+    )
+    if eff_summary.get("gpu_name") is None and existing_gpu_name is not None:
+        eff_summary["gpu_name"] = existing_gpu_name
+
+    payload = {
+        "method_tag": method_tag,
+        "summary": eff_summary,
+        "per_clip": merged_records,
+    }
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    with open(abs_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    return payload
