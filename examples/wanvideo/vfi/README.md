@@ -81,7 +81,7 @@ bash examples/wanvideo/vfi/scripts/eval_gt_480p_8xa100.sh --save_side_by_side
 
 ## 4. 公开数据集标准化评测框架（`benchmark/`，支持双协议与 100% 纯离线）
 
-面向科研论文横向对比与模型迭代归因，在 `examples/wanvideo/vfi/benchmark/` 下提供了**生成与评分完全解耦**的公开基准套件（完整的数据集下载链接、标准目录结构树与外部对比方法部署详见 [`benchmark/DATASETS_AND_BASELINES.md`](benchmark/DATASETS_AND_BASELINES.md)）：
+面向科研论文横向对比与模型迭代归因，在 `examples/wanvideo/vfi/benchmark/` 下提供了**生成与评分完全解耦**的公开基准套件（数据集下载与外部方法部署详见 [`benchmark/DATASETS_AND_BASELINES.md`](benchmark/DATASETS_AND_BASELINES.md)，全部质量/时序/分布/效率指标的定义与解读详见 [`benchmark/METRICS_GUIDE.md`](benchmark/METRICS_GUIDE.md)）：
 
 - **支持数据集**：`DAVIS-Seq`（65f/33f/Entire）、`SNU-FILM-Entire`（$4\times/8\times/16\times$）、`SNU-FILM 4-Splits`（Easy/Medium/Hard/Extreme）、`X-Test / X4K1000FPS`（33f $4\times/8\times/16\times$）、`OpenVidHD-Val`（源隔离验证集）及任意帧文件夹（`VFITex`、`DAVIS-7`）。
 - **双空间分辨率协议**：同时支持 `resize_crop_480p`（统一等比中心裁剪至 `480×832` 或 `448×832`）与 `native_pad`（保持原始 720p/1080p/4K 分辨率填充推理后逆裁剪还原，自动搭配 `--tiled`）。

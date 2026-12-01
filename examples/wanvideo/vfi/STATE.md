@@ -43,6 +43,7 @@
 | `examples/wanvideo/vfi/test_vfi_pipeline.py` | 自包含单元测试套件（对齐/掩码、`model_hash`、零初始化等价性、Full/LoRA 梯度更新、数据集、评测与时延汇总） |
 | `examples/wanvideo/vfi/benchmark/` | **公开数据集标准评测框架**（支持 `DAVIS-Seq` / `SNU-FILM` / `X-Test` / `OpenVidHD-Val`、`resize_crop_480p` & `native_pad` 双空间协议、100% 纯离线 `PSNR/SSIM/LPIPS/FloLPIPS/FID/FVD/JumpRatio` 多维指标、`Wan-VAE Oracle` / `Wan-Fun-InP` 及 `RIFE` / `GIMM-VFI` / `BiM-VFI` / `EDEN` / `LDF-VFI` / `LDMVFI` 适配器、Markdown/CSV/LaTeX 排行榜导出） |
 | `examples/wanvideo/vfi/benchmark/DATASETS_AND_BASELINES.md` | 公开测试集下载与目录结构规范、离线评测模型权重打包流程及 6 大开源对比方法接入指南 |
+| `examples/wanvideo/vfi/benchmark/METRICS_GUIDE.md` | 评测指标详解手册（像素/结构、LPIPS/FloLPIPS、FID/FVD、JumpRatio、稳态效率与配对胜率的定义及诊断对照表） |
 | `examples/wanvideo/vfi/benchmark/test_vfi_benchmark.py` | 公开基准评测框架端到端单元测试套件（LPIPS `.eval()` 确定性、双空间协议、Manifest 解析、递归调度器、纯 PyTorch FloLPIPS、离线闭环与排行榜导出） |
 
 ---
