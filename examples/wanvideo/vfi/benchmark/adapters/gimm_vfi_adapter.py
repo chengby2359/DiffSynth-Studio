@@ -44,6 +44,17 @@ class GIMMVFIAdapter(ExternalVFIAdapter):
         parser.add_argument("--ds_factor", type=float, default=1.0, help="Motion encoder downsample factor (0.5 for 4K).")
 
     @staticmethod
+    def _resolve_existing_weight(raw_path: str, search_dirs: list[str]) -> str:
+        if os.path.isfile(raw_path):
+            return raw_path
+        bname = os.path.basename(raw_path)
+        for base in search_dirs:
+            for cand in (os.path.join(base, raw_path), os.path.join(base, bname)):
+                if os.path.isfile(cand):
+                    return os.path.abspath(cand)
+        return raw_path
+
+    @staticmethod
     def _resolve_cfg_weight_paths(node, search_dirs: list[str]) -> None:
         """
         Rewrite missing relative `.pt`/`.pth`/`.ckpt` paths inside GIMM-VFI YAML configs
@@ -58,16 +69,9 @@ class GIMMVFIAdapter(ExternalVFIAdapter):
                 if isinstance(val, (DictConfig, ListConfig)):
                     GIMMVFIAdapter._resolve_cfg_weight_paths(val, search_dirs)
                 elif isinstance(val, str) and val.lower().endswith((".pt", ".pth", ".ckpt", ".safetensors")):
-                    if not os.path.isfile(val):
-                        bname = os.path.basename(val)
-                        for base in search_dirs:
-                            for cand in (os.path.join(base, val), os.path.join(base, bname)):
-                                if os.path.isfile(cand):
-                                    node[key] = os.path.abspath(cand)
-                                    break
-                            else:
-                                continue
-                            break
+                    resolved = GIMMVFIAdapter._resolve_existing_weight(val, search_dirs)
+                    if resolved != val:
+                        node[key] = resolved
         elif isinstance(node, ListConfig):
             for item in node:
                 if isinstance(item, (DictConfig, ListConfig)):
@@ -98,10 +102,25 @@ class GIMMVFIAdapter(ExternalVFIAdapter):
         cfg_path = self.args.config_path or os.path.join(self.repo_dir, "configs", "gimmvfi", "gimmvfi_r_arb.yaml")
         cfg = OmegaConf.load(cfg_path)
         ckpt_dir = os.path.dirname(os.path.abspath(self.args.ckpt_path))
-        self._resolve_cfg_weight_paths(cfg, search_dirs=[ckpt_dir, self.repo_dir, os.path.join(self.repo_dir, "pretrained_ckpt")])
+        search_dirs = [ckpt_dir, self.repo_dir, os.path.join(self.repo_dir, "pretrained_ckpt")]
+        self._resolve_cfg_weight_paths(cfg, search_dirs=search_dirs)
 
         arch_cfg = cfg.arch if hasattr(cfg, "arch") else cfg
-        created = create_model(arch_cfg)
+        # `GIMM-VFI` hardcodes relative paths like `pretrained_ckpt/raft-things.pth` or
+        # `pretrained_ckpt/flowformer_sintel.pth` inside `initialize_RAFT()` / `initialize_FlowFormer()`.
+        # Temporarily resolve missing relative file paths in `torch.load` against `ckpt_dir` & `repo_dir`.
+        orig_torch_load = torch.load
+
+        def _redirect_torch_load(f, *args, **kwargs):
+            if isinstance(f, str) and not os.path.isfile(f):
+                f = self._resolve_existing_weight(f, search_dirs)
+            return orig_torch_load(f, *args, **kwargs)
+
+        torch.load = _redirect_torch_load
+        try:
+            created = create_model(arch_cfg)
+        finally:
+            torch.load = orig_torch_load
         model = created[0] if isinstance(created, tuple) else created
 
         ckpt = torch_load_compat(self.args.ckpt_path, map_location="cpu")
