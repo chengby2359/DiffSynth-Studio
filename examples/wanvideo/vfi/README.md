@@ -98,6 +98,11 @@ METRIC_WEIGHTS_DIR=/path/to/vfi_metric_weights \
 VAE_PATH=/path/to/Wan2.1_VAE.safetensors \
 DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
 bash examples/wanvideo/vfi/benchmark/scripts/run_tier1_suite_8xa100.sh
+
+# 4) 后续增量评测单个新 checkpoint（如不同 step 或新模型结构）并自动合并到同一个排行榜
+DIT_CKPT=models/train/Wan2.1-VFI-1.3B_480p_full_112620/step-1000.safetensors \
+METHOD_TAG=wan_vfi_112620_step1000 \
+bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 ```
 
 ---
