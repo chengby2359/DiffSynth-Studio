@@ -91,36 +91,61 @@ class GIMMVFIAdapter(ExternalVFIAdapter):
                 sys.path.remove(src_dir)
             sys.path.insert(0, src_dir)
 
-        # Clear any previously cached implicit namespace package `models` (e.g. DiffSynth-Studio/models/)
-        existing_models = sys.modules.get("models")
-        if existing_models is not None and getattr(existing_models, "__file__", None) is None:
-            del sys.modules["models"]
+        # Clear any previously cached implicit namespace packages `models`/`utils` (e.g. DiffSynth-Studio/models/)
+        for pkg_name in ("models", "utils"):
+            existing_mod = sys.modules.get(pkg_name)
+            if existing_mod is not None and getattr(existing_mod, "__file__", None) is None:
+                del sys.modules[pkg_name]
 
         from omegaconf import OmegaConf
         from models import create_model
 
         cfg_path = self.args.config_path or os.path.join(self.repo_dir, "configs", "gimmvfi", "gimmvfi_r_arb.yaml")
-        cfg = OmegaConf.load(cfg_path)
+        try:
+            from utils.config import augment_defaults, load_config
+
+            cfg = augment_defaults(load_config(cfg_path))
+        except ImportError:
+            cfg = OmegaConf.load(cfg_path)
+
         ckpt_dir = os.path.dirname(os.path.abspath(self.args.ckpt_path))
         search_dirs = [ckpt_dir, self.repo_dir, os.path.join(self.repo_dir, "pretrained_ckpt")]
         self._resolve_cfg_weight_paths(cfg, search_dirs=search_dirs)
 
         arch_cfg = cfg.arch if hasattr(cfg, "arch") else cfg
         # `GIMM-VFI` hardcodes relative paths like `pretrained_ckpt/raft-things.pth` or
-        # `pretrained_ckpt/flowformer_sintel.pth` inside `initialize_RAFT()` / `initialize_FlowFormer()`.
-        # Temporarily resolve missing relative file paths in `torch.load` against `ckpt_dir` & `repo_dir`.
+        # `pretrained_ckpt/flowformer_sintel.pth` inside `initialize_RAFT()` / `initialize_Flowformer()`.
+        # Also `FlowFormer`'s `twins_svt_large(pretrained=True)` triggers a `timm` download even though
+        # `flowformer_sintel.pth` + `gimmvfi_f_arb*.pt` immediately overwrite 100% of weights.
         orig_torch_load = torch.load
+        timm_mod = None
+        orig_timm_create = None
+        try:
+            import timm as _timm
+
+            timm_mod = _timm
+            orig_timm_create = _timm.create_model
+        except ImportError:
+            pass
 
         def _redirect_torch_load(f, *args, **kwargs):
             if isinstance(f, str) and not os.path.isfile(f):
                 f = self._resolve_existing_weight(f, search_dirs)
             return orig_torch_load(f, *args, **kwargs)
 
+        def _offline_timm_create(*args, **kwargs):
+            kwargs["pretrained"] = False
+            return orig_timm_create(*args, **kwargs)
+
         torch.load = _redirect_torch_load
+        if timm_mod is not None and orig_timm_create is not None:
+            timm_mod.create_model = _offline_timm_create
         try:
             created = create_model(arch_cfg)
         finally:
             torch.load = orig_torch_load
+            if timm_mod is not None and orig_timm_create is not None:
+                timm_mod.create_model = orig_timm_create
         model = created[0] if isinstance(created, tuple) else created
 
         ckpt = torch_load_compat(self.args.ckpt_path, map_location="cpu")
