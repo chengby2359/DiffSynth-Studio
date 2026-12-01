@@ -43,6 +43,36 @@ class GIMMVFIAdapter(ExternalVFIAdapter):
         )
         parser.add_argument("--ds_factor", type=float, default=1.0, help="Motion encoder downsample factor (0.5 for 4K).")
 
+    @staticmethod
+    def _resolve_cfg_weight_paths(node, search_dirs: list[str]) -> None:
+        """
+        Rewrite missing relative `.pt`/`.pth`/`.ckpt` paths inside GIMM-VFI YAML configs
+        (e.g. `pretrained_ckpt/raft-things.pth` or `flowformer_sintel.pth`) to existing files
+        under `ckpt_dir` or `repo_dir`.
+        """
+        from omegaconf import DictConfig, ListConfig
+
+        if isinstance(node, DictConfig):
+            for key in list(node.keys()):
+                val = node[key]
+                if isinstance(val, (DictConfig, ListConfig)):
+                    GIMMVFIAdapter._resolve_cfg_weight_paths(val, search_dirs)
+                elif isinstance(val, str) and val.lower().endswith((".pt", ".pth", ".ckpt", ".safetensors")):
+                    if not os.path.isfile(val):
+                        bname = os.path.basename(val)
+                        for base in search_dirs:
+                            for cand in (os.path.join(base, val), os.path.join(base, bname)):
+                                if os.path.isfile(cand):
+                                    node[key] = os.path.abspath(cand)
+                                    break
+                            else:
+                                continue
+                            break
+        elif isinstance(node, ListConfig):
+            for item in node:
+                if isinstance(item, (DictConfig, ListConfig)):
+                    GIMMVFIAdapter._resolve_cfg_weight_paths(item, search_dirs)
+
     def setup_model(self) -> None:
         if self.args.cli_template is not None:
             self.model = None
@@ -50,14 +80,32 @@ class GIMMVFIAdapter(ExternalVFIAdapter):
         if not self.args.ckpt_path:
             raise ValueError("`GIMMVFIAdapter` requires `--ckpt_path` (e.g. `gimmvfi_r_arb.pt` or `gimmvfi_f_arb.pt`).")
 
+        # Official `GSeanCDAT/GIMM-VFI` puts `models/` under `<repo_dir>/src/models/`.
+        src_dir = os.path.join(self.repo_dir, "src")
+        if os.path.isdir(src_dir):
+            if src_dir in sys.path:
+                sys.path.remove(src_dir)
+            sys.path.insert(0, src_dir)
+
+        # Clear any previously cached implicit namespace package `models` (e.g. DiffSynth-Studio/models/)
+        existing_models = sys.modules.get("models")
+        if existing_models is not None and getattr(existing_models, "__file__", None) is None:
+            del sys.modules["models"]
+
         from omegaconf import OmegaConf
         from models import create_model
 
         cfg_path = self.args.config_path or os.path.join(self.repo_dir, "configs", "gimmvfi", "gimmvfi_r_arb.yaml")
         cfg = OmegaConf.load(cfg_path)
-        model, _ = create_model(cfg.arch)
+        ckpt_dir = os.path.dirname(os.path.abspath(self.args.ckpt_path))
+        self._resolve_cfg_weight_paths(cfg, search_dirs=[ckpt_dir, self.repo_dir, os.path.join(self.repo_dir, "pretrained_ckpt")])
+
+        arch_cfg = cfg.arch if hasattr(cfg, "arch") else cfg
+        created = create_model(arch_cfg)
+        model = created[0] if isinstance(created, tuple) else created
+
         ckpt = torch_load_compat(self.args.ckpt_path, map_location="cpu")
-        sd = ckpt.get("state_dict", ckpt)
+        sd = ckpt.get("state_dict", ckpt.get("model", ckpt)) if isinstance(ckpt, dict) else ckpt
         sd = {k.replace("module.", ""): v for k, v in sd.items()}
         model.load_state_dict(sd, strict=False)
         self.model = model.to(self.args.device).eval()
