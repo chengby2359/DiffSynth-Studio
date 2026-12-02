@@ -148,6 +148,7 @@ SEA_RAFT_CKPT=/path/to/Tartan-C-T-TSKH-spring540x960-M.pth \
 bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
 
 # 2) 全量 OpenVidHD 单遍流式打分 (~1.5-3h，支持中断续跑) + 一键导出三档标准预设 (ablation_50k / main_100k / anneal_20k)
+# 多卡默认使用 `torchrun --standalone` 自动分配空闲端口（不会与同机 29500 端口训练冲突）；若同机已有训练占卡，可指定空闲卡如 `CUDA_VISIBLE_DEVICES=4,5,6,7 NUM_GPUS=4`（`NUM_GPUS=1` 自动走单卡 `python`）
 MODE=full \
 VIDEOS_DIR=/path/to/OpenVidHD/videos \
 METADATA_CSV=/path/to/OpenVidHD/OpenVidHD.csv \

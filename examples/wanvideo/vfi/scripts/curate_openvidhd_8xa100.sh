@@ -21,6 +21,17 @@ fi
 
 MODE="${MODE:-full}"  # pilot | full | synth | curriculum
 NUM_GPUS="${NUM_GPUS:-8}"
+MASTER_PORT="${MASTER_PORT:-}"
+
+if [[ "${NUM_GPUS}" -gt 1 ]]; then
+  if [[ -n "${MASTER_PORT}" ]]; then
+    DIST_LAUNCHER=(torchrun --nproc_per_node="${NUM_GPUS}" --master_port="${MASTER_PORT}")
+  else
+    DIST_LAUNCHER=(torchrun --standalone --nproc_per_node="${NUM_GPUS}")
+  fi
+else
+  DIST_LAUNCHER=(python)
+fi
 
 VIDEOS_DIR="${VIDEOS_DIR:-./data/OpenVidHD/videos}"
 METADATA_CSV="${METADATA_CSV:-./data/OpenVidHD/OpenVidHD.csv}"
@@ -54,7 +65,7 @@ if [[ "${MODE}" == "pilot" ]]; then
   PILOT_TARGET="${PILOT_TARGET:-2000}"
   PILOT_DIR="${CURATION_OUT_DIR}/pilot_${PILOT_VIDEOS}"
 
-  torchrun --nproc_per_node="${NUM_GPUS}" \
+  "${DIST_LAUNCHER[@]}" \
     examples/wanvideo/vfi/data_curation/score_openvidhd.py \
     --videos_dir "${VIDEOS_DIR}" \
     --metadata_path "${METADATA_CSV}" \
@@ -78,7 +89,7 @@ elif [[ "${MODE}" == "full" ]]; then
   FULL_SCORE_DIR="${CURATION_OUT_DIR}/openvidhd_full_scores"
   MANIFEST_DIR="${CURATION_OUT_DIR}/manifests"
 
-  torchrun --nproc_per_node="${NUM_GPUS}" \
+  "${DIST_LAUNCHER[@]}" \
     examples/wanvideo/vfi/data_curation/score_openvidhd.py \
     --videos_dir "${VIDEOS_DIR}" \
     --metadata_path "${METADATA_CSV}" \
