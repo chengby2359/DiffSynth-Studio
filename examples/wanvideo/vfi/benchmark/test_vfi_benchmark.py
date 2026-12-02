@@ -605,6 +605,163 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertEqual(args.vfi_pre_interp_mode, "rife")
             self.assertTrue(resolved["is_direct_vfi_ckpt"])
 
+    def test_10_rife_adapter_v4_128_padding_external_ckpt_and_legacy_fallback(self):
+        from examples.wanvideo.vfi.benchmark.adapters.rife_adapter import RIFEAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Create a synthetic 4x manifest at 480x832 (divisible by 32, NOT divisible by 64 or 128)
+            seq_dir = os.path.join(tmp, "xtest_mock", "test", "TEST01")
+            os.makedirs(seq_dir, exist_ok=True)
+            for idx, im in enumerate(_make_moving_square_frames(9, width=832, height=480)):
+                im.save(os.path.join(seq_dir, f"{idx:04d}.png"))
+            manifest_json = build_xtest_manifests(
+                os.path.join(tmp, "xtest_mock"),
+                os.path.join(tmp, "manifests"),
+                interp_factors=[4],
+                clip_length=9,
+            )[0]
+
+            # 2) Build a mock Practical-RIFE repo (only model/warplayer.py, no train_log/ inside repo)
+            repo_dir = os.path.join(tmp, "Practical-RIFE")
+            os.makedirs(os.path.join(repo_dir, "model"), exist_ok=True)
+            with open(os.path.join(repo_dir, "model", "warplayer.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import torch\n"
+                    "def warp(tenInput, tenFlow):\n"
+                    "    assert tenInput.device == tenFlow.device\n"
+                    "    return tenInput\n"
+                )
+
+            # 3) External custom-named ckpt dir (NOT inside repo_dir and NOT named `train_log`)
+            #    Mimics Practical-RIFE v4.25: requires 128-divisibility, imports `train_log.IFNet_HDv3` & `model.warplayer`,
+            #    and calls raw `torch.load` without `map_location`/`weights_only`.
+            ckpt_v425 = os.path.join(tmp, "weights_rife_v425")
+            os.makedirs(ckpt_v425, exist_ok=True)
+            with open(os.path.join(ckpt_v425, "IFNet_HDv3.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import torch\n"
+                    "import torch.nn as nn\n"
+                    "from model.warplayer import warp\n"
+                    "class IFNet(nn.Module):\n"
+                    "    def __init__(self):\n"
+                    "        super().__init__()\n"
+                    "        self.dummy = nn.Parameter(torch.zeros(1))\n"
+                    "    def forward(self, img0, img1, timestep=0.5, scale=1.0):\n"
+                    "        h, w = img0.shape[-2], img0.shape[-1]\n"
+                    "        req = max(128, int(round(128.0 / scale)))\n"
+                    "        assert h % req == 0 and w % req == 0, f'Expected multiple of {req}, got {(h, w)}'\n"
+                    "        assert img0.device == self.dummy.device\n"
+                    "        flow = torch.zeros((img0.shape[0], 2, h, w), device=img0.device, dtype=img0.dtype)\n"
+                    "        w0 = warp(img0, flow)\n"
+                    "        return (1.0 - float(timestep)) * w0 + float(timestep) * img1\n"
+                )
+            with open(os.path.join(ckpt_v425, "RIFE_HDv3.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import torch\n"
+                    "from train_log.IFNet_HDv3 import IFNet\n"
+                    "class Model:\n"
+                    "    def __init__(self):\n"
+                    "        self.flownet = IFNet()\n"
+                    "        self.version = 4.25\n"
+                    "    def eval(self):\n"
+                    "        self.flownet.eval()\n"
+                    "    def device(self):\n"
+                    "        self.flownet.to(torch.device('cuda' if torch.cuda.is_available() else 'cpu'))\n"
+                    "    def load_model(self, path, rank=0):\n"
+                    "        sd = torch.load(f'{path}/flownet.pkl')\n"
+                    "        self.flownet.load_state_dict({k.replace('module.', ''): v for k, v in sd.items()}, strict=True)\n"
+                    "    def inference(self, img0, img1, timestep=0.5, scale=1.0):\n"
+                    "        return self.flownet(img0, img1, timestep=timestep, scale=scale)\n"
+                )
+            torch.save({"module.dummy": torch.zeros(1)}, os.path.join(ckpt_v425, "flownet.pkl"))
+
+            out_v425 = os.path.join(tmp, "out_v425")
+            parser = RIFEAdapter.build_arg_parser()
+            args = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--repo_dir",
+                    repo_dir,
+                    "--ckpt_path",
+                    ckpt_v425,
+                    "--output_dir",
+                    out_v425,
+                    "--spatial_protocol",
+                    "resize_crop_480p",
+                    "--height",
+                    "480",
+                    "--width",
+                    "832",
+                    "--warmup_runs",
+                    "0",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            RIFEAdapter(args).run()
+            with open(os.path.join(out_v425, "run_meta.json"), "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual(meta["num_failed_clips"], 0)
+            with open(os.path.join(out_v425, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                eff = json.load(f)
+            # 9 frames with 4x => 2 intervals * 3 mids = 6 NFE
+            self.assertEqual(eff["per_clip"][0]["total_nfe"], 6)
+            self.assertEqual(eff["per_clip"][0]["resolution"], "832x480")
+
+            # 4) Legacy RIFE v3.8 (no `timestep` arg) + nested `train_log/train_log` directory -> auto recursive 2x
+            ckpt_v38_parent = os.path.join(tmp, "weights_rife_v38")
+            ckpt_v38 = os.path.join(ckpt_v38_parent, "train_log")
+            os.makedirs(ckpt_v38, exist_ok=True)
+            with open(os.path.join(ckpt_v38, "RIFE_HDv3.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import torch\n"
+                    "import torch.nn as nn\n"
+                    "class Model:\n"
+                    "    def __init__(self):\n"
+                    "        self.flownet = nn.Identity()\n"
+                    "        self.version = 3.8\n"
+                    "    def eval(self):\n"
+                    "        self.flownet.eval()\n"
+                    "    def device(self):\n"
+                    "        pass\n"
+                    "    def load_model(self, path, rank=0):\n"
+                    "        _ = torch.load(f'{path}/flownet.pkl')\n"
+                    "    def inference(self, img0, img1, scale=1.0):\n"
+                    "        return 0.5 * (img0 + img1)\n"
+                )
+            torch.save({}, os.path.join(ckpt_v38, "flownet.pkl"))
+
+            out_v38 = os.path.join(tmp, "out_v38")
+            args_v38 = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--repo_dir",
+                    repo_dir,
+                    "--ckpt_path",
+                    ckpt_v38_parent,  # parent dir containing nested `train_log/`
+                    "--output_dir",
+                    out_v38,
+                    "--spatial_protocol",
+                    "resize_crop_480p",
+                    "--height",
+                    "480",
+                    "--width",
+                    "832",
+                    "--warmup_runs",
+                    "0",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            RIFEAdapter(args_v38).run()
+            with open(os.path.join(out_v38, "run_meta.json"), "r", encoding="utf-8") as f:
+                meta_v38 = json.load(f)
+            self.assertEqual(meta_v38["num_failed_clips"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

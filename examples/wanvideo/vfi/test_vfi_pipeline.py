@@ -484,8 +484,8 @@ def test_pre_interp_framewise_32ch_and_config_autoresolve():
     rife_seen_shapes = []
 
     def _mock_rife_pair_fn(b0: torch.Tensor, b1: torch.Tensor, t_val: float) -> torch.Tensor:
-        # Must always receive 32-divisible H, W in [0, 1]
-        assert b0.shape[-2] % 32 == 0 and b0.shape[-1] % 32 == 0, f"Expected 32-divisible shape, got {b0.shape[-2:]}"
+        # Must always receive 128-divisible H, W in [0, 1] (required by Practical-RIFE v4.25/v4.26 5-scale pyramid)
+        assert b0.shape[-2] % 128 == 0 and b0.shape[-1] % 128 == 0, f"Expected 128-divisible shape, got {b0.shape[-2:]}"
         assert float(b0.min().item()) >= 0.0 and float(b0.max().item()) <= 1.0
         rife_seen_shapes.append(tuple(b0.shape[-2:]))
         rife_calls.append(t_val)
@@ -493,7 +493,7 @@ def test_pre_interp_framewise_32ch_and_config_autoresolve():
 
     rife_interp = VFI_RIFEPreInterpolator(pair_batch_size=10, pair_interp_fn=_mock_rife_pair_fn)
     out_rife = pre_interpolate_vfi_pixel(vfi_px, vfi_stride=4, mode="rife", rife_interpolator=rife_interp)
-    assert (64, 64) in rife_seen_shapes, f"Expected 36x50 to pad to 64x64, got {rife_seen_shapes}"
+    assert (128, 128) in rife_seen_shapes, f"Expected 36x50 to pad to 128x128, got {rife_seen_shapes}"
     assert out_rife.shape == (2, 3, 65, 36, 50)
     assert torch.equal(out_rife[:, :, ::4], vfi_px), "RIFE pre-interp must keep keyframes bit-exact!"
     assert torch.allclose(out_rife, out_lin, atol=1e-5)

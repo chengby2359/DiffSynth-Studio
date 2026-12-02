@@ -1,7 +1,9 @@
+import importlib
 import json
 import math
 import os
 import sys
+import types
 from typing import Callable, Optional, Union
 
 import torch
@@ -130,38 +132,74 @@ class VFI_RIFEPreInterpolator:
             return
         if self._rife_model is None:
             abs_repo = os.path.abspath(self.repo_dir)
-            train_log_dir = os.path.join(abs_repo, "train_log")
-            for p in (train_log_dir, abs_repo):
-                if os.path.isdir(p) and p not in sys.path:
-                    sys.path.insert(0, p)
-
-            ckpt_dir = self.ckpt_path or train_log_dir
-            if os.path.isfile(ckpt_dir):
-                ckpt_dir = os.path.dirname(ckpt_dir)
+            ckpt_raw = os.path.abspath(self.ckpt_path or os.path.join(abs_repo, "train_log"))
+            ckpt_dir = os.path.dirname(ckpt_raw) if os.path.isfile(ckpt_raw) else ckpt_raw
             if not os.path.isdir(ckpt_dir):
                 raise FileNotFoundError(f"RIFE checkpoint directory not found: `{ckpt_dir}`")
+            has_direct = os.path.isfile(os.path.join(ckpt_dir, "RIFE_HDv3.py")) or os.path.isfile(
+                os.path.join(ckpt_dir, "flownet.pkl")
+            )
+            nested = os.path.join(ckpt_dir, "train_log")
+            if not has_direct and os.path.isdir(nested):
+                if os.path.isfile(os.path.join(nested, "RIFE_HDv3.py")) or os.path.isfile(
+                    os.path.join(nested, "flownet.pkl")
+                ):
+                    ckpt_dir = nested
 
-            try:
-                from train_log.RIFE_HDv3 import Model
-            except ImportError:
+            for p in (ckpt_dir, abs_repo):
+                if p in sys.path:
+                    sys.path.remove(p)
+                sys.path.insert(0, p)
+
+            if os.path.isfile(os.path.join(ckpt_dir, "RIFE_HDv3.py")):
+                for k in [k for k in sys.modules if k == "train_log" or k.startswith("train_log.")]:
+                    del sys.modules[k]
+                pkg = types.ModuleType("train_log")
+                pkg.__path__ = [ckpt_dir]
+                pkg.__package__ = "train_log"
+                sys.modules["train_log"] = pkg
+                Model = importlib.import_module("train_log.RIFE_HDv3").Model
+            else:
                 from model.RIFE import Model
 
             model = Model()
-            model.load_model(ckpt_dir, -1)
+            orig_torch_load = torch.load
+
+            def _compat_cpu_load(f, *args, **kwargs):
+                if len(args) >= 1:
+                    args = ("cpu",) + args[1:]
+                    kwargs.pop("map_location", None)
+                else:
+                    kwargs["map_location"] = "cpu"
+                if "weights_only" not in kwargs:
+                    try:
+                        return orig_torch_load(f, *args, weights_only=False, **kwargs)
+                    except TypeError:
+                        return orig_torch_load(f, *args, **kwargs)
+                return orig_torch_load(f, *args, **kwargs)
+
+            torch.load = _compat_cpu_load
+            try:
+                model.load_model(ckpt_dir, -1)
+            finally:
+                torch.load = orig_torch_load
             model.eval()
             self._rife_model = model
 
         if self._loaded_device != target_device:
-            flownet = getattr(self._rife_model, "flownet", None)
-            if isinstance(flownet, nn.Module):
-                flownet.to(device=target_device)
-                flownet.eval()
-                flownet.requires_grad_(False)
-            elif isinstance(self._rife_model, nn.Module):
+            moved_any = False
+            for attr in vars(self._rife_model).values():
+                if isinstance(attr, nn.Module):
+                    attr.to(device=target_device)
+                    attr.eval()
+                    attr.requires_grad_(False)
+                    moved_any = True
+            if isinstance(self._rife_model, nn.Module):
                 self._rife_model.to(device=target_device)
                 self._rife_model.eval()
                 self._rife_model.requires_grad_(False)
-            elif hasattr(self._rife_model, "device"):
+                moved_any = True
+            if not moved_any and hasattr(self._rife_model, "device"):
                 self._rife_model.device()
             self._loaded_device = target_device
 
@@ -220,7 +258,7 @@ class VFI_RIFEPreInterpolator:
         self._ensure_loaded(target_device)
 
         x01 = ((vfi_pixel.detach().float() + 1.0) * 0.5).clamp_(0.0, 1.0)
-        divisor = max(32, int(round(32.0 / max(self.scale, 0.125))))
+        divisor = max(128, int(round(128.0 / max(self.scale, 0.125))))
         pad_h = (divisor - (h % divisor)) % divisor
         pad_w = (divisor - (w % divisor)) % divisor
 
