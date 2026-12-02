@@ -10,19 +10,65 @@ from PIL import Image
 from diffsynth.core.data.operators import ImageCropAndResize, LoadTorchPickle
 from diffsynth.models.wan_video_vfi import DEFAULT_VFI_FIXED_PROMPT
 
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
+
+
+def _parse_base_paths(base_path_spec: str) -> tuple[str, dict[str, str]]:
+    """
+    Parse `base_path` supporting BOTH:
+      1) Legacy single directory string: `"/data/OpenVidHD/videos"`
+      2) Multi-source comma-separated mapping:
+         `"openvidhd=/data/OpenVidHD/videos,x4k1000fps_train=/data/X4K1000FPS/train,synth_parallax=./outputs/synth"`
+    Returns `(default_root, source_map)`.
+    """
+    if "=" not in base_path_spec:
+        return base_path_spec, {}
+
+    source_map: dict[str, str] = {}
+    default_root: Optional[str] = None
+    for part in base_path_spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k_clean = k.strip().lower()
+            v_clean = v.strip()
+            source_map[k_clean] = v_clean
+            if default_root is None:
+                default_root = v_clean
+        elif default_root is None:
+            default_root = part
+    return (default_root or ""), source_map
+
+
+def _load_exclude_set(exclude_list_path: Optional[str]) -> set[str]:
+    if not exclude_list_path or not os.path.isfile(exclude_list_path):
+        return set()
+    excluded: set[str] = set()
+    with open(exclude_list_path, "r", encoding="utf-8") as f:
+        for ln in f:
+            tok = ln.strip().replace("\\", "/")
+            if tok and not tok.startswith("#"):
+                excluded.add(tok)
+                excluded.add(os.path.basename(tok))
+    return excluded
+
 
 class OpenVidHDVFIDataset(torch.utils.data.Dataset):
     """
-    Dataset for Video Frame Interpolation (VFI) training on OpenVidHD (or any video dataset).
+    Dataset for Video Frame Interpolation (VFI) training on OpenVidHD, multi-source HFR datasets,
+    and synthetic frame-directory sequences.
 
     Tailored for 8x A100 multi-worker training at 480p (480 x 832, 65 GT frames -> 17 low-FPS frames):
-      - Stores slim metadata arrays (`video_paths` and optional `prompts`) rather than full dicts to
-        prevent Linux fork Copy-on-Write memory amplification across 8 GPUs x N DataLoader workers.
-      - Uses PyTorch worker-seeded RNG (`torch.randint` / `torch.rand`) for reproducible multi-worker
-        random temporal window sampling.
-      - Decodes a contiguous `num_frames` window (default: 65, satisfying `num_frames = 16*k + 1`
-        for `vfi_stride == 4`), center-crops & resizes to `(height, width)` (default: 480 x 832),
-        and extracts `vfi_video = gt_frames[::vfi_stride]` (17 frames) from the exact same cropped frames.
+      - Stores slim metadata arrays (`video_paths`, compact NumPy window bounds `_win_starts`, `_win_ends`,
+        `_win_strides`, `_media_types`, `_source_ids`) rather than Python dicts to prevent Linux fork
+        Copy-on-Write memory amplification across 8 GPUs x N DataLoader workers.
+      - Fully backward-compatible with raw `OpenVidHD.csv` whole-video random cropping AND natively supports
+        window-pinned curated JSONL manifests (`start_frame`, `end_frame`, `sample_stride`, `media_type`
+        in `{"video", "frame_dir"}`, `source_dataset`, `sampling_weight`).
+      - Supports held-out benchmark exclusion (`exclude_list_path`, e.g. `openvidhd_val_exclude_filenames.txt`).
     """
 
     def __init__(
@@ -46,6 +92,7 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
         max_data_items: Optional[int] = None,
         max_retries: int = 10,
         decord_num_threads: int = 1,
+        exclude_list_path: Optional[str] = None,
     ):
         super().__init__()
         if num_frames < vfi_stride + 1 or (num_frames - 1) % (4 * vfi_stride) != 0:
@@ -55,7 +102,7 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
                 f"got num_frames={num_frames}."
             )
 
-        self.base_path = base_path
+        self.base_path, self.source_base_map = _parse_base_paths(base_path)
         self.metadata_path = metadata_path
         self.repeat = repeat
         self.num_frames = num_frames
@@ -72,6 +119,7 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
         self.max_data_items = max_data_items
         self.max_retries = max_retries
         self.decord_num_threads = max(1, int(decord_num_threads))
+        self.exclude_list_path = exclude_list_path
 
         self.frame_processor = ImageCropAndResize(
             height=height,
@@ -85,7 +133,18 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
         self.video_paths: list[str] = []
         self.prompts: Optional[list[str]] = None
         self.cached_data: list[str] = []
-        self._basename_index: Optional[dict[str, str]] = None
+
+        # Compact NumPy arrays for window-pinned & multi-source curated manifests (0 dict CoW overhead)
+        self._win_starts: Optional[np.ndarray] = None
+        self._win_ends: Optional[np.ndarray] = None
+        self._win_strides: Optional[np.ndarray] = None
+        self._media_types: Optional[np.ndarray] = None  # 0 = video, 1 = frame_dir
+        self._source_ids: Optional[np.ndarray] = None
+        self._source_names: tuple[str, ...] = ("",)
+        self.sampling_weights: Optional[np.ndarray] = None
+        self.has_custom_weights: bool = False
+
+        self._basename_index_by_root: dict[str, dict[str, str]] = {}
         self.load_from_cache = metadata_path is None
 
         try:
@@ -106,9 +165,16 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
 
     def _extract_field(self, rec: dict, candidates: tuple[str, ...]) -> Optional[str]:
         for k in candidates:
-            if k and k in rec and isinstance(rec[k], str):
-                return rec[k]
+            if k and k in rec and isinstance(rec[k], str) and rec[k].strip():
+                return rec[k].strip()
         return None
+
+    @staticmethod
+    def _is_excluded(vpath: str, excluded: set[str]) -> bool:
+        if not excluded:
+            return False
+        norm = vpath.replace("\\", "/")
+        return (norm in excluded) or (os.path.basename(norm) in excluded)
 
     def _load_metadata(self, metadata_path: Optional[str]):
         if metadata_path is None:
@@ -119,8 +185,11 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
             print(f"[OpenVidHDVFIDataset] Found {len(self.cached_data)} cached data items.")
             return
 
-        min_raw_frames = (self.num_frames - 1) * self.temporal_sample_stride + 1
-        video_candidates = (self.video_key, "video", "video_path", "file_name", "path")
+        excluded = _load_exclude_set(self.exclude_list_path)
+        excluded_cnt = 0
+
+        default_min_raw_frames = (self.num_frames - 1) * self.temporal_sample_stride + 1
+        video_candidates = (self.video_key, "path", "video", "video_path", "file_name")
         prompt_candidates = (self.prompt_key,) if self.prompt_key else ("prompt", "caption", "text")
 
         if metadata_path.endswith((".json", ".jsonl")):
@@ -135,29 +204,91 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
                         if line:
                             raw_records.append(json.loads(line))
 
-            video_list = []
-            prompt_list = [] if not self.use_fixed_prompt else None
+            video_list: list[str] = []
+            prompt_list: Optional[list[str]] = [] if not self.use_fixed_prompt else None
+            starts_list: list[int] = []
+            ends_list: list[int] = []
+            strides_list: list[int] = []
+            mtypes_list: list[int] = []
+            src_ids_list: list[int] = []
+            weights_list: list[float] = []
+            src_name_to_id: dict[str, int] = {"": 0}
+            saw_curated_fields = False
+            saw_non_unit_weight = False
+
             for rec in raw_records:
-                frame_cnt = rec.get("frame", rec.get("frames", rec.get("num_frames", None)))
-                if isinstance(frame_cnt, (int, float)) and not np.isnan(frame_cnt):
-                    if int(frame_cnt) < min_raw_frames:
-                        continue
                 vpath = self._extract_field(rec, video_candidates)
                 if vpath is None:
                     continue
+                if self._is_excluded(vpath, excluded):
+                    excluded_cnt += 1
+                    continue
+
+                rec_stride = int(rec.get("sample_stride", self.temporal_sample_stride) or self.temporal_sample_stride)
+                min_req = (self.num_frames - 1) * rec_stride + 1
+
+                w_start = int(rec["start_frame"]) if ("start_frame" in rec and rec["start_frame"] is not None) else -1
+                w_end = int(rec["end_frame"]) if ("end_frame" in rec and rec["end_frame"] is not None) else -1
+                if w_start >= 0 and w_end >= 0:
+                    saw_curated_fields = True
+                    if (w_end - w_start + 1) < min_req:
+                        continue
+                else:
+                    frame_cnt = rec.get("frame", rec.get("frames", rec.get("num_frames", None)))
+                    if isinstance(frame_cnt, (int, float)) and not np.isnan(frame_cnt):
+                        if int(frame_cnt) < min_req:
+                            continue
+
+                mtype_str = str(rec.get("media_type", "video")).strip().lower()
+                mtype_code = 1 if mtype_str == "frame_dir" else 0
+                if mtype_code == 1 or rec_stride != self.temporal_sample_stride:
+                    saw_curated_fields = True
+
+                src_ds = str(rec.get("source_dataset", "")).strip().lower()
+                if src_ds not in src_name_to_id:
+                    src_name_to_id[src_ds] = len(src_name_to_id)
+                    saw_curated_fields = True
+
+                w_val = float(rec.get("sampling_weight", 1.0) or 1.0)
+                if abs(w_val - 1.0) > 1e-6:
+                    saw_non_unit_weight = True
+
                 video_list.append(vpath)
+                starts_list.append(w_start)
+                ends_list.append(w_end)
+                strides_list.append(rec_stride)
+                mtypes_list.append(mtype_code)
+                src_ids_list.append(src_name_to_id[src_ds])
+                weights_list.append(w_val)
+
                 if prompt_list is not None:
                     prompt_list.append(self._extract_field(rec, prompt_candidates) or "")
+
+            if saw_curated_fields and len(video_list) > 0:
+                self._win_starts = np.asarray(starts_list, dtype=np.int32)
+                self._win_ends = np.asarray(ends_list, dtype=np.int32)
+                self._win_strides = np.asarray(strides_list, dtype=np.int16)
+                self._media_types = np.asarray(mtypes_list, dtype=np.uint8)
+                self._source_ids = np.asarray(src_ids_list, dtype=np.int16)
+                id_to_name = [""] * len(src_name_to_id)
+                for k, idx_v in src_name_to_id.items():
+                    id_to_name[idx_v] = k
+                self._source_names = tuple(id_to_name)
+
+            if len(video_list) > 0:
+                self.sampling_weights = np.asarray(weights_list, dtype=np.float32)
+                self.has_custom_weights = saw_non_unit_weight
         else:
             import pandas as pd
+
             df = pd.read_csv(metadata_path)
             for frame_col in ("frame", "frames", "num_frames"):
                 if frame_col in df.columns:
                     before_cnt = len(df)
-                    df = df[df[frame_col] >= min_raw_frames]
+                    df = df[df[frame_col] >= default_min_raw_frames]
                     if len(df) < before_cnt:
                         print(
-                            f"[OpenVidHDVFIDataset] Filtered {before_cnt - len(df)} clips with `{frame_col} < {min_raw_frames}`."
+                            f"[OpenVidHDVFIDataset] Filtered {before_cnt - len(df)} clips with `{frame_col} < {default_min_raw_frames}`."
                         )
                     break
 
@@ -167,47 +298,79 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
                     f"Could not find video path column ({video_candidates}) in `{metadata_path}`. Columns: {list(df.columns)}"
                 )
             df = df[df[v_col].notna()]
-            video_list = df[v_col].astype(str).tolist()
+            raw_vlist = df[v_col].astype(str).tolist()
 
             if not self.use_fixed_prompt:
                 p_col = next((c for c in prompt_candidates if c and c in df.columns), None)
-                if p_col is not None:
-                    prompt_list = df[p_col].fillna("").astype(str).tolist()
-                else:
-                    prompt_list = [""] * len(video_list)
+                raw_plist = df[p_col].fillna("").astype(str).tolist() if p_col is not None else [""] * len(raw_vlist)
             else:
-                prompt_list = None
+                raw_plist = None
+
+            if excluded:
+                video_list = []
+                prompt_list = [] if raw_plist is not None else None
+                for i, vp in enumerate(raw_vlist):
+                    if self._is_excluded(vp, excluded):
+                        excluded_cnt += 1
+                        continue
+                    video_list.append(vp)
+                    if prompt_list is not None and raw_plist is not None:
+                        prompt_list.append(raw_plist[i])
+            else:
+                video_list = raw_vlist
+                prompt_list = raw_plist
+
+        if excluded_cnt > 0:
+            print(f"[OpenVidHDVFIDataset] Excluded {excluded_cnt} held-out benchmark/validation entries via `{self.exclude_list_path}`.")
 
         if len(video_list) == 0:
             raise ValueError(
-                f"No valid video records (>= {min_raw_frames} frames) found in `{metadata_path}`."
+                f"No valid video records (>= {default_min_raw_frames} frames) found in `{metadata_path}`."
             )
         self.video_paths = video_list
         self.prompts = prompt_list
-        print(f"[OpenVidHDVFIDataset] Loaded {len(self.video_paths)} valid entries from `{metadata_path}`.")
+        mode_tag = "window-pinned curated" if self._win_starts is not None else "whole-video"
+        print(f"[OpenVidHDVFIDataset] Loaded {len(self.video_paths)} valid ({mode_tag}) entries from `{metadata_path}`.")
 
-    def _build_basename_index(self) -> dict[str, str]:
-        index = {}
-        for root, _, files in os.walk(self.base_path):
+    def _build_basename_index(self, root_dir: str) -> dict[str, str]:
+        index: dict[str, str] = {}
+        if not root_dir or not os.path.isdir(root_dir):
+            return index
+        for root, _, files in os.walk(root_dir):
             for fname in files:
-                if fname.lower().endswith((".mp4", ".mkv", ".mov", ".avi", ".webm")):
+                if fname.lower().endswith(VIDEO_EXTS):
                     index.setdefault(fname, os.path.join(root, fname))
         return index
 
-    def _resolve_video_path(self, rel_path: str) -> str:
+    def _get_root_for_idx(self, idx: int) -> str:
+        if self._source_ids is not None and len(self.source_base_map) > 0:
+            sname = self._source_names[int(self._source_ids[idx])]
+            if sname and sname in self.source_base_map:
+                return self.source_base_map[sname]
+        return self.base_path
+
+    def _resolve_media_path(self, idx: int, rel_path: str, is_frame_dir: bool) -> str:
         if os.path.isabs(rel_path) and os.path.exists(rel_path):
             return rel_path
-        direct_path = os.path.join(self.base_path, rel_path)
+        root_dir = self._get_root_for_idx(idx)
+        direct_path = os.path.join(root_dir, rel_path)
         if os.path.exists(direct_path):
             return direct_path
 
-        # Fallback for multi-part extracted OpenVidHD subdirectories where CSV stores bare filenames
-        if self._basename_index is None:
-            self._basename_index = self._build_basename_index()
-        basename = os.path.basename(rel_path)
-        if basename in self._basename_index:
-            return self._basename_index[basename]
-        raise FileNotFoundError(f"Video file not found: `{direct_path}`.")
+        # Check other configured roots in multi-source mode
+        for alt_root in self.source_base_map.values():
+            alt_cand = os.path.join(alt_root, rel_path)
+            if os.path.exists(alt_cand):
+                return alt_cand
+
+        if not is_frame_dir:
+            if root_dir not in self._basename_index_by_root:
+                self._basename_index_by_root[root_dir] = self._build_basename_index(root_dir)
+            basename = os.path.basename(rel_path)
+            if basename in self._basename_index_by_root[root_dir]:
+                return self._basename_index_by_root[root_dir][basename]
+
+        raise FileNotFoundError(f"Media path not found: `{direct_path}`.")
 
     def _resolve_prompt(self, idx: int) -> str:
         if self.use_fixed_prompt:
@@ -216,35 +379,65 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
             return ""
         return self.prompts[idx] if self.prompts is not None else ""
 
-    def _sample_start_index(self, max_start: int) -> int:
+    def _choose_window_start(self, total_frames: int, required_span: int, idx: int) -> int:
+        if total_frames < required_span:
+            raise ValueError(f"Sequence has {total_frames} frames < required {required_span}.")
+
+        if self._win_starts is not None:
+            w_start = int(self._win_starts[idx])
+            w_end = int(self._win_ends[idx])
+            if w_start >= 0 and w_end >= w_start:
+                clamped_end = min(w_end, total_frames - 1)
+                max_valid_start = clamped_end - required_span + 1
+                if max_valid_start < w_start:
+                    # Fallback if stored end_frame slightly exceeded decoded container count
+                    return max(0, min(w_start, total_frames - required_span))
+                if self.random_temporal_crop and max_valid_start > w_start:
+                    return int(torch.randint(w_start, max_valid_start + 1, (1,)).item())
+                return w_start
+
+        max_start = total_frames - required_span
         if self.random_temporal_crop and max_start > 0:
             return int(torch.randint(0, max_start + 1, (1,)).item())
         return 0
 
-    def _decode_frames(self, video_path: str) -> list[Image.Image]:
-        required_span = (self.num_frames - 1) * self.temporal_sample_stride + 1
+    def _decode_frame_dir(self, seq_dir: str, idx: int, sample_stride: int) -> list[Image.Image]:
+        required_span = (self.num_frames - 1) * sample_stride + 1
+        files = [
+            os.path.join(seq_dir, fn)
+            for fn in sorted(os.listdir(seq_dir))
+            if os.path.splitext(fn)[1].lower() in IMAGE_EXTS
+        ]
+        start_idx = self._choose_window_start(len(files), required_span, idx)
+        out: list[Image.Image] = []
+        for i in range(self.num_frames):
+            fpath = files[start_idx + i * sample_stride]
+            with Image.open(fpath) as im:
+                out.append(self.frame_processor(im.convert("RGB")))
+        return out
+
+    def _decode_video_frames(self, video_path: str, idx: int, sample_stride: int) -> list[Image.Image]:
+        required_span = (self.num_frames - 1) * sample_stride + 1
 
         if self._has_decord:
             import decord
+
             vr = decord.VideoReader(video_path, num_threads=self.decord_num_threads)
             total_frames = len(vr)
-            if total_frames < required_span:
-                raise ValueError(f"Video `{video_path}` has {total_frames} frames < required {required_span}.")
-            start_idx = self._sample_start_index(total_frames - required_span)
-            frame_indices = [start_idx + i * self.temporal_sample_stride for i in range(self.num_frames)]
+            start_idx = self._choose_window_start(total_frames, required_span, idx)
+            frame_indices = [start_idx + i * sample_stride for i in range(self.num_frames)]
             raw_frames = vr.get_batch(frame_indices).asnumpy()  # (T, H, W, 3) uint8
             return [self.frame_processor(Image.fromarray(raw_frames[i]).convert("RGB")) for i in range(self.num_frames)]
 
         import imageio
+
         reader = imageio.get_reader(video_path)
         try:
             total_frames = reader.count_frames()
-            if total_frames < required_span:
-                raise ValueError(f"Video `{video_path}` has {total_frames} frames < required {required_span}.")
-            start_idx = self._sample_start_index(total_frames - required_span)
+            start_idx = self._choose_window_start(total_frames, required_span, idx)
             frames = []
             for i in range(self.num_frames):
-                fid = start_idx + i * self.temporal_sample_stride
+                fid = start_idx + i * sample_stride
                 frame = Image.fromarray(reader.get_data(fid)).convert("RGB")
                 frames.append(self.frame_processor(frame))
             return frames
@@ -268,15 +461,25 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
         for attempt in range(self.max_retries):
             idx = (data_id + attempt) % num_entries
             try:
-                video_path = self._resolve_video_path(self.video_paths[idx])
-                gt_frames = self._decode_frames(video_path)
+                is_frame_dir = bool(self._media_types is not None and int(self._media_types[idx]) == 1)
+                sample_stride = (
+                    int(self._win_strides[idx])
+                    if self._win_strides is not None
+                    else self.temporal_sample_stride
+                )
+                media_path = self._resolve_media_path(idx, self.video_paths[idx], is_frame_dir=is_frame_dir)
+                if is_frame_dir:
+                    gt_frames = self._decode_frame_dir(media_path, idx=idx, sample_stride=sample_stride)
+                else:
+                    gt_frames = self._decode_video_frames(media_path, idx=idx, sample_stride=sample_stride)
+
                 vfi_frames = gt_frames[::self.vfi_stride]
                 prompt = self._resolve_prompt(idx)
                 return {
                     "video": gt_frames,
                     "vfi_video": vfi_frames,
                     "prompt": prompt,
-                    "video_path": video_path,
+                    "video_path": media_path,
                 }
             except Exception as e:
                 last_err = e

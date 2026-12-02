@@ -458,7 +458,8 @@ class WanVFITrainingModule(DiffusionTrainingModule):
 
 
 def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
-    if args.max_train_steps is None:
+    use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
+    if args.max_train_steps is None and not use_weights:
         return launch_training_task(accelerator, dataset, model, model_logger, args=args)
 
     if accelerator.is_main_process:
@@ -471,9 +472,23 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: min(1.0, (s + 1) / max(1, args.warm_up_steps))
     )
-    dataloader = torch.utils.data.DataLoader(
-        dataset, shuffle=True, collate_fn=lambda x: x[0], num_workers=args.dataset_num_workers
-    )
+    if use_weights:
+        base_weights = torch.as_tensor(dataset.sampling_weights, dtype=torch.double)
+        if len(dataset) != len(base_weights):
+            idx_mod = torch.arange(len(dataset), dtype=torch.long) % len(base_weights)
+            sample_weights = base_weights[idx_mod]
+        else:
+            sample_weights = base_weights
+        sampler = torch.utils.data.WeightedRandomSampler(
+            weights=sample_weights, num_samples=len(dataset), replacement=True
+        )
+        dataloader = torch.utils.data.DataLoader(
+            dataset, sampler=sampler, collate_fn=lambda x: x[0], num_workers=args.dataset_num_workers
+        )
+    else:
+        dataloader = torch.utils.data.DataLoader(
+            dataset, shuffle=True, collate_fn=lambda x: x[0], num_workers=args.dataset_num_workers
+        )
 
     if args.enable_model_cpu_offload:
         optimizer, dataloader = accelerator.prepare(optimizer, dataloader)
@@ -505,7 +520,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                     completed_updates += 1
                 optimizer.zero_grad()
                 model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
-            if completed_updates >= args.max_train_steps:
+            if args.max_train_steps is not None and completed_updates >= args.max_train_steps:
                 stopped_early = True
                 break
         if stopped_early:
@@ -557,6 +572,8 @@ def wan_vfi_parser():
     parser.add_argument("--disable_random_temporal_crop", default=False, action="store_true", help="Always sample from frame 0 instead of random temporal window.")
     parser.add_argument("--temporal_sample_stride", type=int, default=1, help="Raw video frame step when sampling GT clips (default: 1).")
     parser.add_argument("--decord_num_threads", type=int, default=1, help="Threads per Decord VideoReader worker (default: 1 to avoid CPU oversubscription across 8 GPUs).")
+    parser.add_argument("--exclude_videos_txt", type=str, default=None, help="Optional path to held-out benchmark exclusion list (e.g. `openvidhd_val_exclude_filenames.txt`).")
+    parser.add_argument("--use_manifest_weights", default=False, action="store_true", help="Sample training windows proportionally to `sampling_weight` in curated JSONL manifests.")
     parser.add_argument("--max_data_items", type=int, default=None, help="Optional cap on dataset length for debugging/pilot runs.")
     parser.add_argument("--max_train_steps", type=int, default=None, help="Optional max optimizer update steps before stopping.")
 
@@ -620,6 +637,7 @@ if __name__ == "__main__":
         prompt_drop_prob=args.prompt_drop_prob,
         max_data_items=args.max_data_items,
         decord_num_threads=args.decord_num_threads,
+        exclude_list_path=args.exclude_videos_txt,
     )
     model = WanVFITrainingModule(
         model_paths=filtered_model_paths,

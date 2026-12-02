@@ -1,0 +1,680 @@
+import argparse
+from collections import Counter
+import json
+import os
+import random
+import sys
+import time
+from typing import Optional
+
+import numpy as np
+from PIL import Image
+import torch
+from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from diffsynth.core.data.operators import ImageCropAndResize
+from examples.wanvideo.vfi.data_curation.quality_metrics import (
+    FLOW_BACKENDS,
+    VFIMotionComplexityScorer,
+    compute_composite_vfi_score,
+    compute_linear_interp_gain,
+    compute_spatial_cleanliness_metrics,
+    compute_temporal_integrity_metrics,
+    passes_hard_quality_gates,
+    segment_single_shots,
+)
+from examples.wanvideo.vfi.data_curation.schema import (
+    DEFAULT_CAPTION_BLACKLIST_KEYWORDS,
+    CuratedWindowRecord,
+    CurationGateConfig,
+    assign_motion_bucket,
+)
+
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
+
+
+def load_exclude_set(exclude_list_path: Optional[str]) -> set[str]:
+    if not exclude_list_path or not os.path.isfile(exclude_list_path):
+        return set()
+    excluded: set[str] = set()
+    with open(exclude_list_path, "r", encoding="utf-8") as f:
+        for line in f:
+            tok = line.strip().replace("\\", "/")
+            if tok and not tok.startswith("#"):
+                excluded.add(tok)
+                excluded.add(os.path.basename(tok))
+    return excluded
+
+
+def is_path_excluded(rel_or_abs_path: str, excluded: set[str]) -> bool:
+    if not excluded:
+        return False
+    norm = rel_or_abs_path.replace("\\", "/")
+    base = os.path.basename(norm)
+    return (norm in excluded) or (base in excluded)
+
+
+def _find_col(columns: list[str], candidates: tuple[str, ...]) -> Optional[str]:
+    norm_map = {c.strip().lower().replace("_", " "): c for c in columns}
+    for cand in candidates:
+        key = cand.strip().lower().replace("_", " ")
+        if key in norm_map:
+            return norm_map[key]
+    return None
+
+
+def stage0_filter_openvidhd_metadata(
+    videos_dir: str,
+    metadata_path: Optional[str],
+    exclude_list_path: Optional[str] = None,
+    min_frames: int = 65,
+    min_fps: float = 20.0,
+    min_aesthetic_score: float = 4.0,
+    min_meta_motion_score: Optional[float] = None,
+    apply_caption_blacklist: bool = True,
+    max_source_videos: Optional[int] = None,
+    pilot_seed: int = 42,
+) -> tuple[list[dict], dict]:
+    """
+    Stage 0 (pure CPU, <5s for 433K rows):
+      - Excludes held-out validation videos (`openvidhd_val_exclude_filenames.txt`) FIRST before any sampling;
+      - Optionally subsamples `max_source_videos` deterministically for 2-minute Pilot runs;
+      - Applies fast metadata gates (frame count, FPS, aesthetic score, caption blacklist).
+    """
+    excluded = load_exclude_set(exclude_list_path)
+    stats = Counter()
+    raw_items: list[dict] = []
+
+    if metadata_path is None:
+        for root, dirs, files in os.walk(videos_dir):
+            dirs.sort()
+            for fn in sorted(files):
+                if fn.lower().endswith(VIDEO_EXTS):
+                    rel = os.path.relpath(os.path.join(root, fn), videos_dir).replace("\\", "/")
+                    raw_items.append({"path": rel, "caption": "", "aesthetic_score": 5.0, "temporal_consistency": 1.0, "fps": 0.0, "frames": None})
+        stats["raw_total"] = len(raw_items)
+    elif metadata_path.endswith((".json", ".jsonl")):
+        if metadata_path.endswith(".json"):
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+        else:
+            rows = []
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.strip():
+                        rows.append(json.loads(ln))
+        stats["raw_total"] = len(rows)
+        for r in rows:
+            vp = r.get("video") or r.get("video_path") or r.get("path") or r.get("file_name")
+            if not vp:
+                continue
+            raw_items.append(
+                {
+                    "path": str(vp).strip(),
+                    "caption": str(r.get("caption") or r.get("prompt") or ""),
+                    "aesthetic_score": float(r.get("aesthetic_score", r.get("aesthetic score", 5.0)) or 5.0),
+                    "meta_motion": r.get("motion_score", r.get("motion score", None)),
+                    "temporal_consistency": float(r.get("temporal_consistency_score", r.get("temporal consistency score", 1.0)) or 1.0),
+                    "fps": float(r.get("fps", 0.0) or 0.0),
+                    "frames": r.get("frame", r.get("frames", r.get("num_frames", None))),
+                }
+            )
+    else:
+        import pandas as pd
+
+        df = pd.read_csv(metadata_path)
+        stats["raw_total"] = len(df)
+        cols = list(df.columns)
+        v_col = _find_col(cols, ("video", "video_path", "path", "file_name"))
+        if v_col is None:
+            raise KeyError(f"Cannot locate video path column in `{metadata_path}`. Columns={cols}")
+        c_col = _find_col(cols, ("caption", "prompt", "text"))
+        a_col = _find_col(cols, ("aesthetic score", "aesthetic_score"))
+        m_col = _find_col(cols, ("motion score", "motion_score"))
+        t_col = _find_col(cols, ("temporal consistency score", "temporal_consistency_score", "temporal consistency"))
+        fps_col = _find_col(cols, ("fps",))
+        fr_col = _find_col(cols, ("frame", "frames", "num_frames"))
+
+        v_vals = df[v_col].astype(str).tolist()
+        c_vals = df[c_col].fillna("").astype(str).tolist() if c_col else [""] * len(df)
+        a_vals = df[a_col].fillna(5.0).astype(float).tolist() if a_col else [5.0] * len(df)
+        m_vals = df[m_col].tolist() if m_col else [None] * len(df)
+        t_vals = df[t_col].fillna(1.0).astype(float).tolist() if t_col else [1.0] * len(df)
+        fps_vals = df[fps_col].fillna(0.0).astype(float).tolist() if fps_col else [0.0] * len(df)
+        fr_vals = df[fr_col].tolist() if fr_col else [None] * len(df)
+
+        for i in range(len(v_vals)):
+            raw_items.append(
+                {
+                    "path": v_vals[i].strip(),
+                    "caption": c_vals[i],
+                    "aesthetic_score": a_vals[i],
+                    "meta_motion": m_vals[i],
+                    "temporal_consistency": t_vals[i],
+                    "fps": fps_vals[i],
+                    "frames": fr_vals[i],
+                }
+            )
+
+    # Step 1: Held-out benchmark/validation exclusion (MUST happen before pilot sampling!)
+    leak_free: list[dict] = []
+    for item in raw_items:
+        if is_path_excluded(item["path"], excluded):
+            stats["rejected_excluded_val"] += 1
+            continue
+        fr = item.get("frames")
+        if fr is not None and not (isinstance(fr, float) and np.isnan(fr)):
+            if int(fr) < min_frames:
+                stats["rejected_short_frames"] += 1
+                continue
+        leak_free.append(item)
+
+    # Step 2: Optional Pilot deterministic subsampling (before quality filtering so Pilot measures true funnel rate!)
+    if max_source_videos is not None and 0 < max_source_videos < len(leak_free):
+        rng = random.Random(pilot_seed)
+        pilot_pool = list(leak_free)
+        rng.shuffle(pilot_pool)
+        leak_free = sorted(pilot_pool[:max_source_videos], key=lambda x: x["path"])
+        stats["pilot_sampled_pool"] = len(leak_free)
+    else:
+        stats["pilot_sampled_pool"] = len(leak_free)
+
+    # Step 3: Fast metadata quality gates
+    kept: list[dict] = []
+    for item in leak_free:
+        fps_v = float(item.get("fps") or 0.0)
+        if fps_v > 0.0 and fps_v < min_fps:
+            stats["rejected_low_fps"] += 1
+            continue
+        if float(item.get("aesthetic_score", 5.0)) < min_aesthetic_score:
+            stats["rejected_low_aesthetic"] += 1
+            continue
+        mm = item.get("meta_motion")
+        if min_meta_motion_score is not None and mm is not None and not (isinstance(mm, float) and np.isnan(mm)):
+            if float(mm) < min_meta_motion_score:
+                stats["rejected_low_meta_motion"] += 1
+                continue
+        if apply_caption_blacklist and item.get("caption"):
+            cap_low = item["caption"].lower()
+            if any(kw in cap_low for kw in DEFAULT_CAPTION_BLACKLIST_KEYWORDS):
+                stats["rejected_caption_blacklist"] += 1
+                continue
+        kept.append(item)
+
+    stats["stage0_kept"] = len(kept)
+    return kept, dict(stats)
+
+
+class _SinglePassStage1WorkerDataset(Dataset):
+    """
+    CPU DataLoader worker executing Stage 1 in a single video decode pass:
+      1) Decode video at proxy aspect size `(240, 416)` (exact 1/2 scale of `480x832`);
+      2) Split into cut-free single-shot segments (`segment_single_shots`);
+      3) Slide 65-frame candidate windows (and `stride=2` 129-frame spans when `fps >= 48`);
+      4) Run D1 & D2 hard quality gates on CPU (`dup_ratio`, `overlay_ratio`, `sharpness`, `blur_ratio`, `linear_psnr`);
+      5) Return at most `max_windows_per_video` clean non-overlapping candidate windows to the main GPU process!
+    """
+
+    def __init__(
+        self,
+        items: list[dict],
+        videos_dir: str,
+        basename_index: Optional[dict[str, str]],
+        num_frames: int = 65,
+        vfi_stride: int = 4,
+        proxy_size: tuple[int, int] = (240, 416),
+        window_step: int = 32,
+        max_windows_per_video: int = 2,
+        gates: CurationGateConfig = CurationGateConfig(),
+        enable_hfr_stride2: bool = True,
+        decord_num_threads: int = 1,
+    ):
+        self.items = items
+        self.videos_dir = videos_dir
+        self.basename_index = basename_index or {}
+        self.num_frames = num_frames
+        self.vfi_stride = vfi_stride
+        self.proxy_h, self.proxy_w = proxy_size
+        self.window_step = max(8, int(window_step))
+        self.max_windows_per_video = max(1, int(max_windows_per_video))
+        self.gates = gates
+        self.enable_hfr_stride2 = enable_hfr_stride2
+        self.decord_num_threads = max(1, int(decord_num_threads))
+        self.frame_resizer = ImageCropAndResize(
+            height=self.proxy_h,
+            width=self.proxy_w,
+            height_division_factor=8,
+            width_division_factor=8,
+        )
+        try:
+            import decord  # noqa: F401
+            self._has_decord = True
+        except ImportError:
+            self._has_decord = False
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def _resolve_path(self, rel_path: str) -> str:
+        if os.path.isabs(rel_path) and os.path.isfile(rel_path):
+            return rel_path
+        direct = os.path.join(self.videos_dir, rel_path)
+        if os.path.isfile(direct):
+            return direct
+        base = os.path.basename(rel_path)
+        if base in self.basename_index:
+            return self.basename_index[base]
+        raise FileNotFoundError(f"Video file not found: `{direct}`")
+
+    def _decode_proxy_video(self, abs_path: str, max_decode_frames: int = 600) -> tuple[np.ndarray, float]:
+        if self._has_decord:
+            import decord
+
+            vr = decord.VideoReader(abs_path, num_threads=self.decord_num_threads)
+            total = min(len(vr), max_decode_frames)
+            fps = float(vr.get_avg_fps() or 24.0)
+            if total < self.num_frames:
+                raise ValueError(f"Short video ({total} < {self.num_frames})")
+            raw = vr.get_batch(list(range(total))).asnumpy()  # (T, H, W, 3) uint8
+            resized = [np.asarray(self.frame_resizer(Image.fromarray(raw[i]).convert("RGB")), dtype=np.uint8) for i in range(total)]
+            return np.stack(resized, axis=0), fps
+
+        import imageio
+
+        reader = imageio.get_reader(abs_path)
+        try:
+            meta = reader.get_meta_data()
+            fps = float(meta.get("fps", 24.0) or 24.0)
+            frames = []
+            for idx, frame in enumerate(reader):
+                if idx >= max_decode_frames:
+                    break
+                pil_f = Image.fromarray(frame).convert("RGB")
+                frames.append(np.asarray(self.frame_resizer(pil_f), dtype=np.uint8))
+            if len(frames) < self.num_frames:
+                raise ValueError(f"Short video ({len(frames)} < {self.num_frames})")
+            return np.stack(frames, axis=0), fps
+        finally:
+            reader.close()
+
+    def __getitem__(self, index: int) -> dict:
+        item = self.items[index]
+        rel_path = item["path"]
+        reject_counts: dict[str, int] = {}
+        try:
+            abs_path = self._resolve_path(rel_path)
+            proxy_frames, detected_fps = self._decode_proxy_video(abs_path)
+        except Exception as e:
+            return {"path": rel_path, "ok": False, "error": str(e), "candidates": [], "reject_counts": {"decode_error": 1}}
+
+        fps = float(item.get("fps") or 0.0)
+        if fps <= 0.0:
+            fps = detected_fps
+
+        shots, _ = segment_single_shots(
+            proxy_frames,
+            min_segment_len=self.num_frames,
+            cut_peak_ratio_thresh=self.gates.max_cut_peak_ratio,
+            hist_cut_thresh=self.gates.max_hist_cut_dist,
+            device="cpu",
+        )
+        if not shots:
+            return {
+                "path": rel_path,
+                "ok": True,
+                "fps": fps,
+                "candidates": [],
+                "reject_counts": {"no_cut_free_shot_65f": 1},
+            }
+
+        strides_to_try = [1]
+        if self.enable_hfr_stride2 and fps >= 48.0:
+            strides_to_try.append(2)
+
+        scored_candidates: list[dict] = []
+        for s_start, s_end in shots:
+            seg_len = s_end - s_start
+            for sample_stride in strides_to_try:
+                span = (self.num_frames - 1) * sample_stride + 1
+                if seg_len < span:
+                    continue
+                starts = list(range(s_start, s_end - span + 1, self.window_step * sample_stride))
+                if not starts:
+                    starts = [s_start]
+                for w_start in starts:
+                    win = proxy_frames[w_start : w_start + span : sample_stride]  # (65, H_p, W_p, 3)
+                    m_temp = compute_temporal_integrity_metrics(
+                        win, dup_pixel_diff_thresh=self.gates.dup_pixel_diff_thresh, device="cpu"
+                    )
+                    m_spat = compute_spatial_cleanliness_metrics(win, vfi_stride=self.vfi_stride, device="cpu")
+                    m_gain = compute_linear_interp_gain(win, vfi_stride=self.vfi_stride, device="cpu")
+                    stage1_metrics = {
+                        **m_temp,
+                        **m_spat,
+                        **m_gain,
+                        "aesthetic_score": float(item.get("aesthetic_score", 5.0)),
+                        "temporal_consistency": float(item.get("temporal_consistency", 1.0)),
+                    }
+                    passed, reason = passes_hard_quality_gates(stage1_metrics, self.gates)
+                    if not passed:
+                        reject_counts[reason or "gate_failed"] = reject_counts.get(reason or "gate_failed", 0) + 1
+                        continue
+
+                    pre_rank = 0.4 * min(stage1_metrics["sharpness"] / 40.0, 1.0) + 0.6 * min(stage1_metrics["vfi_info_gain"] / 16.0, 1.0)
+                    # Bonus for HFR stride=2 sharp motion windows
+                    if sample_stride > 1:
+                        pre_rank += 0.08
+                    scored_candidates.append(
+                        {
+                            "start_frame": int(w_start),
+                            "end_frame": int(w_start + span - 1),
+                            "sample_stride": int(sample_stride),
+                            "pre_rank": float(pre_rank),
+                            "stage1_metrics": stage1_metrics,
+                            "proxy_window": win,
+                        }
+                    )
+
+        # Non-maximum suppression across overlapping windows so selected clips cover distinct actions
+        scored_candidates.sort(key=lambda c: c["pre_rank"], reverse=True)
+        chosen: list[dict] = []
+        for cand in scored_candidates:
+            overlaps = any(
+                not (cand["end_frame"] < prev["start_frame"] or cand["start_frame"] > prev["end_frame"])
+                for prev in chosen
+            )
+            if not overlaps:
+                chosen.append(cand)
+                if len(chosen) >= self.max_windows_per_video:
+                    break
+
+        return {
+            "path": rel_path,
+            "caption": item.get("caption", ""),
+            "fps": fps,
+            "ok": True,
+            "candidates": chosen,
+            "reject_counts": reject_counts,
+        }
+
+
+def _build_basename_map(videos_dir: str) -> dict[str, str]:
+    idx: dict[str, str] = {}
+    if not os.path.isdir(videos_dir):
+        return idx
+    for root, _, files in os.walk(videos_dir):
+        for fn in files:
+            if fn.lower().endswith(VIDEO_EXTS):
+                idx.setdefault(fn, os.path.join(root, fn))
+    return idx
+
+
+def merge_rank_score_files(output_dir: str, source_dataset: str = "openvidhd") -> tuple[str, dict]:
+    rank_files = sorted(
+        os.path.join(output_dir, fn)
+        for fn in os.listdir(output_dir)
+        if fn.startswith("scores_rank") and fn.endswith(".jsonl")
+    )
+    merged_by_id: dict[str, str] = {}
+    bucket_counts = Counter()
+    for rf in rank_files:
+        with open(rf, "r", encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                obj = json.loads(ln)
+                cid = obj["clip_id"]
+                if cid not in merged_by_id:
+                    merged_by_id[cid] = ln
+                    bucket_counts[obj.get("motion_bucket", "medium")] += 1
+
+    merged_path = os.path.join(output_dir, "window_scores.jsonl")
+    tmp_path = merged_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        for cid in sorted(merged_by_id.keys()):
+            f.write(merged_by_id[cid] + "\n")
+    os.replace(tmp_path, merged_path)
+
+    summary = {
+        "source_dataset": source_dataset,
+        "total_scored_clean_windows": len(merged_by_id),
+        "motion_bucket_counts": dict(bucket_counts),
+        "merged_jsonl": merged_path,
+    }
+    return merged_path, summary
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        description="Single-pass 8x A100 OpenVidHD (or general video corpus) VFI quality & SEA-RAFT motion scorer."
+    )
+    p.add_argument("--videos_dir", type=str, required=True, help="Root directory containing OpenVidHD MP4 files.")
+    p.add_argument("--metadata_path", type=str, default=None, help="Path to `OpenVidHD.csv` (or `.json`/`.jsonl`).")
+    p.add_argument("--output_dir", type=str, required=True, help="Output directory for `window_scores.jsonl` & funnel report.")
+    p.add_argument("--source_dataset", type=str, default="openvidhd")
+    p.add_argument("--exclude_list", type=str, default=None, help="Path to `openvidhd_val_exclude_filenames.txt`.")
+
+    # Pilot fast testing mode
+    p.add_argument("--max_source_videos", type=int, default=None, help="Pilot mode: deterministically subsample N source videos (e.g. 5000 for ~2min test).")
+    p.add_argument("--pilot_seed", type=int, default=42)
+
+    # Window & gate parameters
+    p.add_argument("--num_frames", type=int, default=65)
+    p.add_argument("--vfi_stride", type=int, default=4)
+    p.add_argument("--window_step", type=int, default=32, help="Sliding window step inside each single-shot segment.")
+    p.add_argument("--max_windows_per_video", type=int, default=2, help="Max non-overlapping candidate windows kept per video.")
+    p.add_argument("--min_aesthetic_score", type=float, default=4.0)
+    p.add_argument("--min_sharpness", type=float, default=8.0)
+    p.add_argument("--min_blur_ratio", type=float, default=0.78)
+    p.add_argument("--max_dup_ratio", type=float, default=0.02)
+    p.add_argument("--max_overlay_ratio", type=float, default=0.12)
+    p.add_argument("--max_linear_psnr", type=float, default=36.0)
+    p.add_argument("--disable_hfr_stride2", action="store_true", help="Disable evaluating `sample_stride=2` on >=48fps videos.")
+
+    # Optical flow backend options
+    p.add_argument("--flow_backend", choices=list(FLOW_BACKENDS), default="sea_raft")
+    p.add_argument("--sea_raft_repo_dir", type=str, default=None, help="Local path to `SEA-RAFT` repo (e.g. `D:\\Code\\vfi\\SEA-RAFT`).")
+    p.add_argument("--sea_raft_cfg", type=str, default=None, help="SEA-RAFT config JSON (default: `config/eval/spring-M.json`).")
+    p.add_argument("--sea_raft_ckpt_path", type=str, default=None, help="Local SEA-RAFT `.pth` checkpoint or snapshot dir.")
+    p.add_argument("--sea_raft_iters", type=int, default=4, help="SEA-RAFT refinement iterations (default: 4).")
+    p.add_argument("--metric_weights_dir", type=str, default=None, help="Offline metric weights dir when `--flow_backend pwcnet`.")
+    p.add_argument("--raft_ckpt_path", type=str, default=None, help="Local torchvision `raft_small` weight path.")
+    p.add_argument("--flow_batch_size", type=int, default=32)
+
+    # Parallelism & resume
+    p.add_argument("--num_workers", type=int, default=4, help="CPU decode workers per GPU rank.")
+    p.add_argument("--decord_num_threads", type=int, default=1)
+    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--merge_only", action="store_true", help="Only merge existing `scores_rank*.jsonl` files.")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    if args.merge_only:
+        merged_path, summary = merge_rank_score_files(args.output_dir, source_dataset=args.source_dataset)
+        print(f"[Merge] Wrote `{merged_path}` ({summary['total_scored_clean_windows']} windows).")
+        return
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_dist = world_size > 1
+    if is_dist and torch.cuda.is_available() and not torch.distributed.is_initialized():
+        torch.cuda.set_device(local_rank)
+        torch.distributed.init_process_group(backend="nccl")
+        device = f"cuda:{local_rank}"
+    else:
+        device = args.device
+
+    t0 = time.time()
+    kept_items, stage0_stats = stage0_filter_openvidhd_metadata(
+        videos_dir=args.videos_dir,
+        metadata_path=args.metadata_path,
+        exclude_list_path=args.exclude_list,
+        min_frames=args.num_frames,
+        min_aesthetic_score=args.min_aesthetic_score,
+        max_source_videos=args.max_source_videos,
+        pilot_seed=args.pilot_seed,
+    )
+    if rank == 0:
+        print(f"[Stage 0] Completed in {time.time() - t0:.2f}s | stats={stage0_stats}")
+        if args.max_source_videos is not None:
+            pilot_pool_path = os.path.join(args.output_dir, "pilot_candidate_pool.jsonl")
+            with open(pilot_pool_path, "w", encoding="utf-8") as pf:
+                for it in kept_items:
+                    pf.write(json.dumps({"video": it["path"], "caption": it.get("caption", ""), "fps": it.get("fps", 24.0)}, ensure_ascii=False) + "\n")
+            print(f"[Pilot] Saved candidate pool ({len(kept_items)} videos) -> `{pilot_pool_path}`")
+
+    # Shard deterministically across ranks and skip already-processed videos for crash-safe resume
+    rank_items = kept_items[rank::world_size]
+    done_log_path = os.path.join(args.output_dir, f"processed_videos_rank{rank:02d}.txt")
+    rank_score_path = os.path.join(args.output_dir, f"scores_rank{rank:02d}.jsonl")
+    done_paths: set[str] = set()
+    if os.path.isfile(done_log_path):
+        with open(done_log_path, "r", encoding="utf-8") as df:
+            done_paths = {ln.strip() for ln in df if ln.strip()}
+    todo_items = [it for it in rank_items if it["path"] not in done_paths]
+    if rank == 0 or len(done_paths) > 0:
+        print(f"[Rank {rank}/{world_size}] Assigned={len(rank_items)}, AlreadyDone={len(done_paths)}, Remaining={len(todo_items)}")
+
+    gates = CurationGateConfig(
+        max_dup_ratio=args.max_dup_ratio,
+        max_overlay_ratio=args.max_overlay_ratio,
+        min_sharpness=args.min_sharpness,
+        min_blur_ratio=args.min_blur_ratio,
+        max_linear_psnr=args.max_linear_psnr,
+        min_aesthetic_score=args.min_aesthetic_score,
+    )
+    basename_map = _build_basename_map(args.videos_dir)
+    worker_ds = _SinglePassStage1WorkerDataset(
+        items=todo_items,
+        videos_dir=args.videos_dir,
+        basename_index=basename_map,
+        num_frames=args.num_frames,
+        vfi_stride=args.vfi_stride,
+        window_step=args.window_step,
+        max_windows_per_video=args.max_windows_per_video,
+        gates=gates,
+        enable_hfr_stride2=not args.disable_hfr_stride2,
+        decord_num_threads=args.decord_num_threads,
+    )
+    loader = DataLoader(
+        worker_ds,
+        batch_size=1,
+        shuffle=False,
+        num_workers=args.num_workers,
+        collate_fn=lambda batch: batch[0],
+        prefetch_factor=2 if args.num_workers > 0 else None,
+    )
+
+    motion_scorer = VFIMotionComplexityScorer(
+        backend=args.flow_backend,
+        device=device,
+        sea_raft_repo_dir=args.sea_raft_repo_dir,
+        sea_raft_cfg=args.sea_raft_cfg,
+        sea_raft_ckpt_path=args.sea_raft_ckpt_path,
+        sea_raft_iters=args.sea_raft_iters,
+        metric_weights_dir=args.metric_weights_dir,
+        raft_ckpt_path=args.raft_ckpt_path,
+        batch_size=args.flow_batch_size,
+    )
+
+    reject_agg = Counter()
+    scored_cnt = 0
+    with open(rank_score_path, "a", encoding="utf-8") as sf, open(done_log_path, "a", encoding="utf-8") as pf:
+        pbar = tqdm(loader, desc=f"Scoring [Rank {rank}]", disable=(rank != 0))
+        for idx, res in enumerate(pbar):
+            for k, v in res.get("reject_counts", {}).items():
+                reject_agg[k] += v
+            for cand in res.get("candidates", []):
+                m_flow = motion_scorer.score_window(cand["proxy_window"], vfi_stride=args.vfi_stride)
+                full_m = {**cand["stage1_metrics"], **m_flow}
+                q_score = compute_composite_vfi_score(full_m)
+                bucket = assign_motion_bucket(full_m["flow_p95_480p"])
+
+                stem = os.path.splitext(res["path"].replace("\\", "/"))[0]
+                cid = f"{args.source_dataset}/{stem}_s{cand['start_frame']:05d}_e{cand['end_frame']:05d}_st{cand['sample_stride']}"
+                rec = CuratedWindowRecord(
+                    clip_id=cid,
+                    source_dataset=args.source_dataset,
+                    path=res["path"],
+                    start_frame=cand["start_frame"],
+                    end_frame=cand["end_frame"],
+                    sample_stride=cand["sample_stride"],
+                    num_frames=args.num_frames,
+                    media_type="video",
+                    fps=float(res.get("fps", 24.0)),
+                    caption=res.get("caption", ""),
+                    cut_peak_ratio=float(full_m["cut_peak_ratio"]),
+                    hist_cut_max=float(full_m["hist_cut_max"]),
+                    dup_ratio=float(full_m["dup_ratio"]),
+                    sharpness=float(full_m["sharpness"]),
+                    blur_ratio=float(full_m["blur_ratio"]),
+                    overlay_ratio=float(full_m["overlay_ratio"]),
+                    letterbox_ratio=float(full_m["letterbox_ratio"]),
+                    blockiness=float(full_m["blockiness"]),
+                    flow_mean_480p=float(full_m["flow_mean_480p"]),
+                    flow_p95_480p=float(full_m["flow_p95_480p"]),
+                    flow_residual_p95=float(full_m["flow_residual_p95"]),
+                    flow_nonlinearity=float(full_m["flow_nonlinearity"]),
+                    flow_uncertainty=float(full_m["flow_uncertainty"]),
+                    occlusion_ratio=float(full_m["occlusion_ratio"]),
+                    linear_psnr=float(full_m["linear_psnr"]),
+                    vfi_info_gain=float(full_m["vfi_info_gain"]),
+                    aesthetic_score=float(full_m["aesthetic_score"]),
+                    temporal_consistency=float(full_m["temporal_consistency"]),
+                    vfi_quality_score=q_score,
+                    motion_bucket=bucket,
+                    flow_backend=args.flow_backend,
+                )
+                sf.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+                scored_cnt += 1
+
+            pf.write(res["path"] + "\n")
+            if (idx + 1) % 100 == 0:
+                sf.flush()
+                pf.flush()
+
+    rank_funnel_path = os.path.join(args.output_dir, f"funnel_rank{rank:02d}.json")
+    with open(rank_funnel_path, "w", encoding="utf-8") as rf:
+        json.dump({"scored_windows": scored_cnt, "stage1_reject_counts": dict(reject_agg)}, rf, indent=2)
+
+    if is_dist and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+
+    if rank == 0:
+        merged_path, merge_summary = merge_rank_score_files(args.output_dir, source_dataset=args.source_dataset)
+        total_reject = Counter()
+        for fn in os.listdir(args.output_dir):
+            if fn.startswith("funnel_rank") and fn.endswith(".json"):
+                with open(os.path.join(args.output_dir, fn), "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                    for k, v in d.get("stage1_reject_counts", {}).items():
+                        total_reject[k] += v
+        report = {
+            "elapsed_seconds": round(time.time() - t0, 2),
+            "flow_backend": args.flow_backend,
+            "stage0_stats": stage0_stats,
+            "stage1_window_reject_counts": dict(total_reject),
+            **merge_summary,
+        }
+        report_path = os.path.join(args.output_dir, "scoring_funnel_summary.json")
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+        print(f"[Done] Merged {merge_summary['total_scored_clean_windows']} windows -> `{merged_path}` | Report -> `{report_path}`")
+
+    if is_dist and torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

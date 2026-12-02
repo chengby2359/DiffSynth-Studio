@@ -134,8 +134,51 @@ bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 
 ---
 
-## 5. 单元测试与链路验证
+## 5. 科研级训练数据精选、多源高帧率接入与物理合成（`data_curation/`）
+
+针对原始 `OpenVidHD` 随机抽取 65 帧存在的跨镜头硬切、3:2 重复卡顿帧、匀速镜头平移低信息增益及 24fps 快门模糊问题，`examples/wanvideo/vfi/data_curation/` 提供完整的离线数据量化与精选流水线（推荐搭配离线 [`princeton-vl/SEA-RAFT`](https://github.com/princeton-vl/SEA-RAFT) `spring-S/M` `iters=4` 极速光流后端）：
+
+```bash
+# 1) 小样本快速测试 (Pilot Mode, 8× A100 约 2 分钟)：抽样 5,000 条视频打分并导出 2k 精选集 vs 同池 2k 随机对照集
+MODE=pilot \
+VIDEOS_DIR=/path/to/OpenVidHD/videos \
+METADATA_CSV=/path/to/OpenVidHD/OpenVidHD.csv \
+SEA_RAFT_REPO_DIR=/path/to/SEA-RAFT \
+SEA_RAFT_CKPT=/path/to/Tartan-C-T-TSKH-spring540x960-M.pth \
+bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
+
+# 2) 全量 OpenVidHD 单遍流式打分 (~1.5-3h，支持中断续跑) + 一键导出三档标准预设 (ablation_50k / main_100k / anneal_20k)
+MODE=full \
+VIDEOS_DIR=/path/to/OpenVidHD/videos \
+METADATA_CSV=/path/to/OpenVidHD/OpenVidHD.csv \
+SEA_RAFT_REPO_DIR=/path/to/SEA-RAFT \
+SEA_RAFT_CKPT=/path/to/Tartan-C-T-TSKH-spring540x960-M.pth \
+bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
+
+# 3) (可选) 接入开源高帧率库 (X-TRAIN / BVI-DVC / SportsSloMo / Inter4K) 与合成 2.5D 视差遮挡序列
+python examples/wanvideo/vfi/data_curation/ingest_external_datasets.py \
+  --data_root /data/X4K1000FPS/train --dataset_name x4k1000fps_train \
+  --output_jsonl ./outputs/vfi_curation/x4k_scores.jsonl \
+  --benchmark_manifest_dir ./outputs/vfi_manifests \
+  --flow_backend sea_raft --sea_raft_repo_dir /path/to/SEA-RAFT --sea_raft_ckpt_path /path/to/spring-M.pth
+
+MODE=synth SYNTH_CLIPS=5000 IMAGES_DIR=/path/to/clean_4k_photos \
+bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
+
+# 合并多源分数表重生成三档预设 (<15s，无需重跑视频解码，训练时通过 key=dir 多源映射直接读取)：
+# DATASET_BASE_PATH="openvidhd=/path/to/OpenVidHD/videos,x4k1000fps_train=/data/X4K1000FPS/train,synth_parallax=./outputs/vfi_curation/synth_parallax"
+
+# 4) 启动两阶段课程训练：Stage 1 (main_100k, lr=1e-5) -> Stage 2 (anneal_20k 高锐度高难退火, lr=2e-6)
+MODE=curriculum \
+VIDEOS_DIR=/path/to/OpenVidHD/videos \
+bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
+```
+
+---
+
+## 6. 单元测试与链路验证
 ```bash
 python examples/wanvideo/vfi/test_vfi_pipeline.py
 python examples/wanvideo/vfi/benchmark/test_vfi_benchmark.py
+python examples/wanvideo/vfi/data_curation/test_data_curation.py
 ```

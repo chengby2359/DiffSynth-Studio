@@ -39,8 +39,10 @@
 | `diffsynth/models/wan_video_dit.py` | `WanModel.forward` 支持当 `y is not None and require_vae_embedding` 时沿通道拼接条件 `y` |
 | `diffsynth/configs/model_configs.py` | 注册 36 通道与 32 通道无掩码 `Wan2.1-VFI-1.3B` 模型配置与 `model_hash` |
 | `diffsynth/pipelines/wan_video.py` | `WanVideoUnit_VFIShapeInitializer`、`WanVideoUnit_VFIEmbedder`（支持三种 `vfi_cond_mode` 与 36/32ch）及 `timing_stats` 分阶段 CUDA 同步计时 |
-| `examples/wanvideo/vfi/dataset.py` | `OpenVidHDVFIDataset`（480p 中心裁剪缩放、65f/17f 采样、8 卡 DataLoader CoW 内存优化） |
-| `examples/wanvideo/vfi/train_vfi.py` | `WanVFITrainingModule`、Rank-0 Prompt 预缓存、Full / LoRA 训练入口 |
+| `examples/wanvideo/vfi/dataset.py` | `OpenVidHDVFIDataset`（480p 中心裁剪缩放、窗口锁定 `[start_frame, end_frame]` 与多步长 `sample_stride`、多源 `video`/`frame_dir` 混合加载、防泄漏黑名单校验、8 卡 CoW 紧凑数组优化） |
+| `examples/wanvideo/vfi/train_vfi.py` | `WanVFITrainingModule`、Rank-0 Prompt 预缓存、`--exclude_videos_txt` 防泄漏、`--use_manifest_weights` 加权采样、Full / LoRA 训练入口 |
+| `examples/wanvideo/vfi/data_curation/` | **科研级 VFI 数据量化、精选、多源接入与物理合成套件**（六维指标 + 离线安全 `SEA-RAFT`/`PWC-Net` 算子、全量 OpenVidHD 单遍流式打分与 Pilot 小样本验证、三档嵌套预设 `50k/100k/20k` 导出、开源 HFR 多步长接入与 64-bit dHash 去重、2.5D 多层视差遮挡合成器及 `test_data_curation.py` 单元测试） |
+| `examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh` | 8× A100 一键数据 Pilot 试跑、全量 `SEA-RAFT` 扫描、三档预设构建及两阶段课程退火训练（`main_100k -> anneal_20k`）启动脚本 |
 | `examples/wanvideo/vfi/infer_vfi.py` | 单视频/文件夹多卡并行推理、长视频滑窗、`--first_clip_only`、PSNR/SSIM 评测与分阶段时延统计 |
 | `examples/wanvideo/vfi/scripts/` | 8× A100 Full/LoRA 训练启动脚本（`train_*_480p_8xa100.sh`）、推理与 GT 评测脚本（`infer_vfi_480p.sh`、`eval_gt_480p_8xa100.sh`） |
 | `examples/wanvideo/vfi/test_vfi_pipeline.py` | 自包含单元测试套件（对齐/掩码、`model_hash`、零初始化等价性、Full/LoRA 梯度更新、数据集、评测与时延汇总） |
@@ -59,6 +61,7 @@
 - **2026-11-26 ~ 2026-11-30 (`9a47f24` ~ `dfa2993`) — 评测与推理剖析体系完善**：支持文件夹递归扫描 8 卡并行推理、`vfi/`+`input_low/`+`gt/` 分目录带 `<ckpt_tag>` 归档、`--first_clip_only` 首片段快速评测，以及 E2E / Encoder / DiT / Decoder 分阶段 CUDA 同步时延统计。
 - **2026-12-01 — 公开数据集标准评测框架（`benchmark/`）落地**：完成对 `LDMVFI`、`SpeedVFI`、`ArbInterp`、`RDVFI`、`LDF-VFI` 等代表性论文与代码的系统对齐；修复 `diffsynth/models/lpips.py` 推理态 `Dropout` 未关闭隐患；搭建支持 `resize_crop_480p` 与 `native_pad` 双协议、100% 纯离线执行、插值帧/关键帧严格分离统计的序列级与帧对级公开基准框架，并接入同底座基线与 `RIFE` / `GIMM-VFI` / `BiM-VFI` / `EDEN` / `LDF-VFI` / `LDMVFI` 六大外部开源对比适配器。
 - **2026-12-01 — 免特征复制条件注入对比方案（`pre_interp` & `framewise` + 36/32 通道支持）落地**：打通 `Pipeline`、`train_vfi.py`、`infer_vfi.py`、`benchmark/run_benchmark_infer.py` 及 8× A100 脚本的三种条件注入对照体系：（1）17→65 像素空间预插帧（内置 `linear`/`nearest`/`zero`/`rife`）后经 3D VAE 编码直接拼接；（2）17 帧沿 Batch 并行分块单帧 VAE 编码（含 `tiled` 兼容与 `_enc_feat_map` 显存清理）直接拼接；（3）支持 `--no_vfi_mask` 切换 32 通道无掩码架构及 `vfi_model_config.json` 训推自动匹配。
+- **2026-12-02 — 科研级数据质量量化、OpenVidHD 多级精选与多源/合成数据 Pipeline（`data_curation/`）落地**：针对随机采样 65 帧存在的镜头切变、3:2 重复帧、匀速刚性平移低增益与 24fps 快门模糊四大瓶颈，构建完整数据工程体系：（1）建立含硬门控（硬切/重复帧/免 OCR 台标字幕黑边）与软排序（Sobel 锐度、模糊比、仿射相机流剥离前景残差 `flow_residual_p95`、拉格朗日轨迹非线性加速度 `flow_nonlinearity`、线性插值信息增益）的六维量化指标，集成离线安全 `SEA-RAFT`（`iters=4` 极速高精度 + 原生 Mixture-of-Laplace 遮挡不确定性热力图）；（2）实现 8× A100 单遍融合流式扫描 `score_openvidhd.py`（支持断点续跑、`>=48fps` 自动挖掘 `stride=2` 及 `--max_source_videos` 2 分钟 Pilot 测试）与三档预设构建器 `build_curated_manifest.py`（严格嵌套 `ablation_50k ⊂ main_100k` + 零 Easy 高锐度 `anneal_20k` + 分桶香农熵审计）；（3）提供开源高帧率库接入器 `ingest_external_datasets.py`（`X-TRAIN`/`BVI-DVC`/`SportsSloMo`/`Inter4K` 多步长扩展 + 64-bit dHash 防泄漏）与 2.5D 多层视差遮挡合成器 `synthesize_parallax_vfi.py`，并升级 `OpenVidHDVFIDataset` 支持窗口锁定与多源 `video`/`frame_dir` 混合训练。
 
 ---
 
@@ -78,6 +81,7 @@
 | 待回填 | `DAVIS-65f (4x)` / `480p` | Baseline v1 (LoRA) | LoRA r32 + `patch_embedding` | *待评测* | *待评测* | *待评测* | *待测速* | 对比与 Full 微调的收敛速度与画质上限差距 |
 | 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `pre_interp` (`linear` / `nearest` / `rife`) | Full ZeRO-2 (36ch / 32ch) | *待评测* | *待评测* | *待评测* | *待测速* | 对比 3D VAE 同子空间预插帧相对 `repeat` 在 PSNR/SSIM 收敛速度、大运动双影与 `encoder_s` 耗时的变化 |
 | 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `framewise` (17f Batch T=1) | Full ZeRO-2 (36ch / 32ch) | *待评测* | *待评测* | *待评测* | *待测速* | 对比无损逐帧关键帧锚点（零跨帧纠缠、零线性双影）在大运动保真与关键帧一致性上的收益 |
+| 待回填 | `davis_val_480p_65f_4x` + `SNU-FILM` + `X-Test` | 数据消融：`Pilot-2k` vs `Random-2k` / `ablation_50k` / `main_100k -> anneal_20k` | Full ZeRO-2 (固定步数对照 & 两阶段退火) | *待评测* | *待评测* | *待评测* | *待测速* | 验证 SEA-RAFT 六维窗口精选、高帧率零模糊源扩充与 2.5D 遮挡合成对收敛提速与 PSNR/Hard 指标的提升 |
 
 ---
 
