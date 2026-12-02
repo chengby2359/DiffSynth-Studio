@@ -6,16 +6,19 @@
 
 ## 1. 当前活跃方案快照（Active Baseline v1 — 待持续迭代优化）
 
-### 1.1 模型与条件注入设计（Baseline v1）
-- **基模与通道扩展**：基于 `Wan2.1-T2V-1.3B` 将 DiT 输入卷积 `patch_embedding` 从 `16` 通道扩展为 `36` 通道（`Conv3d(36, dim, kernel_size=(1, 2, 2), stride=(1, 2, 2))`），新增 `[:, 16:36]` 权重零初始化以在训练初始步保持原模型行为，输出仍为 `16` 通道 Flow Matching 速度场；注册配置为 `Wan2.1-VFI-1.3B`（`in_dim=36`，`model_hash = "ea08c104f85e252bd022a7701d9d84d5"`）。
-- **输入通道顺序（当前默认 `vfi_channel_order="latent_first"`）**：
-  - 20 通道条件 `y`：`torch.cat([z_cond(16), mask(4)], dim=1)`
-  - 36 通道 DiT 输入 `x`：`torch.cat([latents_noisy(16), z_cond(16), mask(4)], dim=1)`
-  - *注：代码保留了 `mask_first` 兼容分支，同一 Checkpoint 训练与推理的 `vfi_channel_order` 需一致。*
+### 1.1 模型与条件注入设计（Baseline v1 与多模式消融架构）
+- **基模与通道扩展（支持 36 通道默认含掩码 & 32 通道无掩码切换）**：
+  - **36 通道默认模式（`vfi_use_mask=True`）**：基于 `Wan2.1-T2V-1.3B` 将 DiT 输入卷积 `patch_embedding` 从 `16` 通道扩展为 `36` 通道（`[latents_noisy(16), z_cond(16), mask(4)]`），注册 `model_hash = "ea08c104f85e252bd022a7701d9d84d5"`。
+  - **32 通道无掩码模式（`--no_vfi_mask` / `vfi_use_mask=False`）**：仅拼接 `[latents_noisy(16), z_cond(16)]`（去掉 4 通道相位掩码），注册 `model_hash = "f827244a60bce15ae10736f8a9a555b2"`。
+  - 两种通道模式下新增通道权重均采用零初始化以保证第 0 步与基础 T2V 完全等价，输出仍为 `16` 通道 Flow Matching 速度场。
+- **三种条件注入模式（`--vfi_cond_mode`）**：
+  1. **`repeat`（Baseline v1 默认）**：17 帧低帧率视频经 3D VAE 编码为 `T_low=5`；`align_low_fps_latents` 保留第 `0` 个时间步不动，将第 `1..4` 个时间步沿时间维 `repeat_interleave(4)` 复制 4 份对齐至 `T=17`。
+  2. **`pre_interp`（方法 1：像素空间预插帧 + 3D VAE 编码，免复制）**：17 帧先在像素/张量空间预插帧至 65 帧，再经 Wan 3D VAE 一次性编码为 `(B, 16, 17, h, w)` 直接拼接（与 GT 潜在表征完全同构，编码结束后自动 `clear_cache()`）；支持四种预插帧算子 `--vfi_pre_interp_mode`：`linear`（默认，GPU 向量化线性混合）、`nearest`（最近邻保持，零双影对照）、`zero`（关键帧原值保留、中间帧填零）、`rife`（冻结轻量光流 `Practical-RIFE` 批量预插帧）。
+  3. **`framewise`（方法 2：17 帧并行逐帧 VAE 编码，免复制）**：通过 `encode_vfi_keyframes_framewise` 对 17 帧关键帧独立做单帧（`T=1`）VAE 编码（非 tiled 模式下沿 Batch 维分块并行计算，tiled 模式下支持逐帧分块编码，并在退出时显式 `clear_cache()` 释放 `_enc_feat_map` 显存），直接产出 `(B, 16, 17, h, w)` 纯净关键帧锚点并拼接。
+- **训推配置防错同步（`vfi_model_config.json`）**：`train_vfi.py` 在训练启动时将 `in_dim / vfi_cond_mode / vfi_pre_interp_mode / vfi_use_mask / vfi_channel_order` 写入 `<output_path>/vfi_model_config.json`；`infer_vfi.py` 与 `benchmark/run_benchmark_infer.py` 默认以 `auto` 自动解析同级配置与 Checkpoint 通道数，防止跨方案评测错配。
 - **时序与空间设定**：
   - **帧率倍率与窗口**：当前采用 `vfi_stride=4`（单片段 65 帧高帧率 GT $\leftrightarrow$ `[::4]` 抽帧 17 帧低帧率输入，满足 Wan 3D VAE 的 `4n + 1` 即 `16k + 1` 帧对齐）。
-  - **低帧率潜在表示对齐（`align_low_fps_latents`）**：17 帧低帧率视频经 VAE 编码为 `T_low=5`；第 `0` 个潜在时间步保留不动，第 `1..4` 个时间步沿时间维 `repeat_interleave(4)` 连续复制 4 份，扩展至 `T=17` 与目标潜在空间对齐。
-  - **关键帧相位掩码（`build_vfi_phase_mask`）**：形状 `(B, 4, T, h, w)`，`t=0` 为 `[1, 1, 1, 1]`，`t>=1` 为 `[0, 0, 0, 1]`。
+  - **关键帧相位掩码（`build_vfi_phase_mask`，36ch 模式启用）**：形状 `(B, 4, T, h, w)`，`t=0` 为 `[1, 1, 1, 1]`，`t>=1` 为 `[0, 0, 0, 1]`。
   - **默认分辨率**：`480p`（`height=480, width=832`，VAE 潜在空间 `60×104`，65 帧对应 DiT token 序列长度 `26,520`，默认关闭 VAE tiling `tiled=False`）。
 
 ### 1.2 训练、推理与评测基建
@@ -32,10 +35,10 @@
 
 | 模块路径 | 当前职责 |
 | :--- | :--- |
-| `diffsynth/models/wan_video_vfi.py` | 低帧率 Latent 对齐、4ch 相位掩码构造、DiT `16->36` 通道扩展、LoRA+`patch_embedding` 权重加载、固定 Prompt 缓存读写 |
+| `diffsynth/models/wan_video_vfi.py` | 三种条件构造（`repeat` / `pre_interp` [`linear`/`nearest`/`zero`/`rife`] / 并行分块 `framewise`）、4ch 相位掩码、DiT `16->36/32` 通道扩展、`vfi_model_config.json` 自动解析、固定 Prompt 缓存读写 |
 | `diffsynth/models/wan_video_dit.py` | `WanModel.forward` 支持当 `y is not None and require_vae_embedding` 时沿通道拼接条件 `y` |
-| `diffsynth/configs/model_configs.py` | 注册 36 通道 `Wan2.1-VFI-1.3B` 模型配置与 `model_hash` |
-| `diffsynth/pipelines/wan_video.py` | `WanVideoUnit_VFIShapeInitializer`、`WanVideoUnit_VFIEmbedder` 及 `timing_stats` 分阶段 CUDA 同步计时 |
+| `diffsynth/configs/model_configs.py` | 注册 36 通道与 32 通道无掩码 `Wan2.1-VFI-1.3B` 模型配置与 `model_hash` |
+| `diffsynth/pipelines/wan_video.py` | `WanVideoUnit_VFIShapeInitializer`、`WanVideoUnit_VFIEmbedder`（支持三种 `vfi_cond_mode` 与 36/32ch）及 `timing_stats` 分阶段 CUDA 同步计时 |
 | `examples/wanvideo/vfi/dataset.py` | `OpenVidHDVFIDataset`（480p 中心裁剪缩放、65f/17f 采样、8 卡 DataLoader CoW 内存优化） |
 | `examples/wanvideo/vfi/train_vfi.py` | `WanVFITrainingModule`、Rank-0 Prompt 预缓存、Full / LoRA 训练入口 |
 | `examples/wanvideo/vfi/infer_vfi.py` | 单视频/文件夹多卡并行推理、长视频滑窗、`--first_clip_only`、PSNR/SSIM 评测与分阶段时延统计 |
@@ -55,6 +58,7 @@
 - **2026-11-26 (`886fa42`) — 默认通道顺序调整为 `latent_first`**：将 `y` 拼接顺序默认由 `mask_first` 调整为 `latent_first`（即 `[z_cond(16), mask(4)]`，总输入 `[latents(16), z_cond(16), mask(4)]`）。
 - **2026-11-26 ~ 2026-11-30 (`9a47f24` ~ `dfa2993`) — 评测与推理剖析体系完善**：支持文件夹递归扫描 8 卡并行推理、`vfi/`+`input_low/`+`gt/` 分目录带 `<ckpt_tag>` 归档、`--first_clip_only` 首片段快速评测，以及 E2E / Encoder / DiT / Decoder 分阶段 CUDA 同步时延统计。
 - **2026-12-01 — 公开数据集标准评测框架（`benchmark/`）落地**：完成对 `LDMVFI`、`SpeedVFI`、`ArbInterp`、`RDVFI`、`LDF-VFI` 等代表性论文与代码的系统对齐；修复 `diffsynth/models/lpips.py` 推理态 `Dropout` 未关闭隐患；搭建支持 `resize_crop_480p` 与 `native_pad` 双协议、100% 纯离线执行、插值帧/关键帧严格分离统计的序列级与帧对级公开基准框架，并接入同底座基线与 `RIFE` / `GIMM-VFI` / `BiM-VFI` / `EDEN` / `LDF-VFI` / `LDMVFI` 六大外部开源对比适配器。
+- **2026-12-01 — 免特征复制条件注入对比方案（`pre_interp` & `framewise` + 36/32 通道支持）落地**：打通 `Pipeline`、`train_vfi.py`、`infer_vfi.py`、`benchmark/run_benchmark_infer.py` 及 8× A100 脚本的三种条件注入对照体系：（1）17→65 像素空间预插帧（内置 `linear`/`nearest`/`zero`/`rife`）后经 3D VAE 编码直接拼接；（2）17 帧沿 Batch 并行分块单帧 VAE 编码（含 `tiled` 兼容与 `_enc_feat_map` 显存清理）直接拼接；（3）支持 `--no_vfi_mask` 切换 32 通道无掩码架构及 `vfi_model_config.json` 训推自动匹配。
 
 ---
 
@@ -72,6 +76,8 @@
 | 2026-12-01 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `wan_vfi_112620_step28000` (Baseline v1) | Full ZeRO-2 / `step-28000` | `23.15` / `0.6694` | `0.1379` / `0.1770` | `30.55` / `138.60` (`16f: 163.24`) | `67.695s` (`1041.5ms/f`, NFE=50) / `6.97 GiB` | LPIPS (`0.1379`) 正式反超 `gimm_vfi` (`0.1413`)，`WinRate=93.8% (15W/1L)` |
 | 2026-12-01 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `wan_vfi_112620_step30000` (Baseline v1) | Full ZeRO-2 / `step-30000` | `23.29` / `0.6774` | `0.1339` / `0.1720` | `30.17` / `118.52` (`16f: 161.44`) | `67.642s` (`1040.7ms/f`, NFE=50) / `6.97 GiB` | 仍未收敛饱和；感知与视频真实度全面领先 `gimm_vfi`（FVD 降 59%、FloLPIPS 降 16%），`JumpRatio=1.000`；主要短板为 PSNR/SSIM 落后 `gimm_vfi`（2.18 dB）且 50 步 DiT 占时约 92%（67.6s vs 8.2s） |
 | 待回填 | `DAVIS-65f (4x)` / `480p` | Baseline v1 (LoRA) | LoRA r32 + `patch_embedding` | *待评测* | *待评测* | *待评测* | *待测速* | 对比与 Full 微调的收敛速度与画质上限差距 |
+| 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `pre_interp` (`linear` / `nearest` / `rife`) | Full ZeRO-2 (36ch / 32ch) | *待评测* | *待评测* | *待评测* | *待测速* | 对比 3D VAE 同子空间预插帧相对 `repeat` 在 PSNR/SSIM 收敛速度、大运动双影与 `encoder_s` 耗时的变化 |
+| 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `framewise` (17f Batch T=1) | Full ZeRO-2 (36ch / 32ch) | *待评测* | *待评测* | *待评测* | *待测速* | 对比无损逐帧关键帧锚点（零跨帧纠缠、零线性双影）在大运动保真与关键帧一致性上的收益 |
 
 ---
 

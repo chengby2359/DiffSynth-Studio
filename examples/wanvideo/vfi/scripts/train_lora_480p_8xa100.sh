@@ -13,6 +13,24 @@ DATASET_BASE_PATH="${DATASET_BASE_PATH:-./data/OpenVidHD/videos}"
 DATASET_METADATA_PATH="${DATASET_METADATA_PATH:-./data/OpenVidHD/OpenVidHD.csv}"
 OUTPUT_PATH="${OUTPUT_PATH:-./models/train/Wan2.1-VFI-1.3B_480p_lora}"
 
+VFI_COND_MODE="${VFI_COND_MODE:-repeat}"             # "repeat" (default), "pre_interp", or "framewise"
+VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-linear}" # "linear" (default), "nearest", "zero", or "rife"
+VFI_USE_MASK="${VFI_USE_MASK:-1}"                    # 1/true -> 36ch with 4ch mask; 0/false -> 32ch (--no_vfi_mask)
+VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-latent_first}"
+VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR:-}"
+VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH:-}"
+
+VFI_EXTRA_ARGS=()
+if [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
+  VFI_EXTRA_ARGS+=(--no_vfi_mask)
+fi
+if [[ -n "${VFI_RIFE_REPO_DIR}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_rife_repo_dir "${VFI_RIFE_REPO_DIR}")
+fi
+if [[ -n "${VFI_RIFE_CKPT_PATH}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_rife_ckpt_path "${VFI_RIFE_CKPT_PATH}")
+fi
+
 accelerate launch --num_processes 8 --mixed_precision bf16 \
   examples/wanvideo/vfi/train_vfi.py \
   --dataset_base_path "${DATASET_BASE_PATH}" \
@@ -21,6 +39,9 @@ accelerate launch --num_processes 8 --mixed_precision bf16 \
   --width 832 \
   --num_frames 65 \
   --vfi_stride 4 \
+  --vfi_cond_mode "${VFI_COND_MODE}" \
+  --vfi_pre_interp_mode "${VFI_PRE_INTERP_MODE}" \
+  --vfi_channel_order "${VFI_CHANNEL_ORDER}" \
   --dataset_repeat 1 \
   --dataset_num_workers 4 \
   --model_id_with_origin_paths "Wan-AI/Wan2.1-T2V-1.3B:diffusion_pytorch_model*.safetensors,Wan-AI/Wan2.1-T2V-1.3B:models_t5_umt5-xxl-enc-bf16.pth,Wan-AI/Wan2.1-T2V-1.3B:Wan2.1_VAE.pth" \
@@ -36,4 +57,6 @@ accelerate launch --num_processes 8 --mixed_precision bf16 \
   --use_gradient_checkpointing \
   --enable_csv_log \
   --enable_tensorboard_log \
-  --output_path "${OUTPUT_PATH}"
+  --output_path "${OUTPUT_PATH}" \
+  "${VFI_EXTRA_ARGS[@]}" \
+  "$@"

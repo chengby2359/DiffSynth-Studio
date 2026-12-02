@@ -36,11 +36,15 @@ from diffsynth.models.model_loader import ModelPool
 from diffsynth.models.wan_video_text_encoder import HuggingfaceTokenizer
 from diffsynth.models.wan_video_vfi import (
     DEFAULT_VFI_FIXED_PROMPT,
+    VFI_COND_MODES,
+    VFI_PRE_INTERP_MODES,
+    VFI_RIFEPreInterpolator,
     encode_wan_prompt_context,
     expand_wan_dit_for_vfi,
     extract_patch_embedding_state_dict,
     load_cached_prompt_context,
     save_cached_prompt_context,
+    save_vfi_model_config,
 )
 from diffsynth.pipelines.wan_video import (
     ModelConfig,
@@ -200,7 +204,7 @@ def prepare_fixed_prompt_cache_distributed(
 
 class WanVFITrainingModule(DiffusionTrainingModule):
     """
-    Training module for Wan2.1-T2V-1.3B Video Frame Interpolation (36-channel input, 16-channel output).
+    Training module for Wan2.1-T2V-1.3B Video Frame Interpolation (36-channel or 32-channel input, 16-channel output).
     """
 
     def __init__(
@@ -229,6 +233,13 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         min_timestep_boundary=0.0,
         vfi_stride=4,
         vfi_channel_order="latent_first",
+        vfi_cond_mode="repeat",
+        vfi_pre_interp_mode="linear",
+        vfi_use_mask=True,
+        vfi_rife_repo_dir=None,
+        vfi_rife_ckpt_path=None,
+        vfi_rife_scale=1.0,
+        vfi_rife_interpolator=None,
         tiled=False,
         tile_size=(30, 52),
         tile_stride=(15, 26),
@@ -268,9 +279,23 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             tokenizer_config=tokenizer_config,
         )
 
-        # 1. Expand Wan2.1-T2V-1.3B DiT patch_embedding from 16 -> 36 channels (zero-init on channels 16:36)
+        # 1. Expand Wan2.1-T2V-1.3B DiT patch_embedding from 16 -> 36 (with mask) or 32 (maskless) channels
+        self.vfi_use_mask = bool(vfi_use_mask)
+        self.vfi_in_dim = 36 if self.vfi_use_mask else 32
         if self.pipe.dit is not None:
-            expand_wan_dit_for_vfi(self.pipe.dit, in_dim=36)
+            expand_wan_dit_for_vfi(self.pipe.dit, in_dim=self.vfi_in_dim)
+
+        # Optional frozen RIFE pre-interpolator (kept as plain Python object off nn.Module tree)
+        if vfi_rife_interpolator is not None:
+            self.pipe.vfi_rife_interpolator = vfi_rife_interpolator
+        elif vfi_cond_mode == "pre_interp" and vfi_pre_interp_mode == "rife" and not task.endswith(":train"):
+            self.pipe.vfi_rife_interpolator = VFI_RIFEPreInterpolator(
+                repo_dir=vfi_rife_repo_dir,
+                ckpt_path=vfi_rife_ckpt_path,
+                scale=vfi_rife_scale,
+            )
+        else:
+            self.pipe.vfi_rife_interpolator = None
 
         # 2. Fixed prompt embedding cache setup
         self.use_fixed_prompt = use_fixed_prompt
@@ -301,7 +326,7 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         # 3. Split units if running two-stage `sft:data_process` / `sft:train`
         self.pipe = self.split_pipeline_units(task, self.pipe, trainable_models, lora_base_model)
 
-        # 4. Resume full checkpoint (after 36-ch expansion so shapes match)
+        # 4. Resume full checkpoint (after 36/32-ch expansion so shapes match)
         self.resume_from_checkpoint(resume_from_checkpoint, remove_prefix_in_ckpt)
 
         # 5. Switch to training mode (Full or LoRA + unfrozen patch_embedding)
@@ -317,12 +342,12 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             task=task,
         )
         if lora_base_model == "dit" and not task.endswith(":data_process") and self.pipe.dit is not None:
-            # Critical for zero-initialized 16->36 channel expansion: patch_embedding MUST be trainable
+            # Critical for zero-initialized 16->36/32 channel expansion: patch_embedding MUST be trainable
             self.pipe.dit.patch_embedding.requires_grad_(True)
             for p in self.pipe.dit.patch_embedding.parameters():
                 p.data = p.data.to(self.pipe.torch_dtype)
             print(
-                "[WanVFITrainingModule] Unfroze `dit.patch_embedding` alongside LoRA adapters so all 36 input channels receive gradients."
+                f"[WanVFITrainingModule] Unfroze `dit.patch_embedding` alongside LoRA adapters so all {self.vfi_in_dim} input channels receive gradients."
             )
             if lora_checkpoint is not None:
                 self._load_lora_and_patch_checkpoint(lora_checkpoint)
@@ -334,6 +359,8 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         self.task = task
         self.vfi_stride = vfi_stride
         self.vfi_channel_order = vfi_channel_order
+        self.vfi_cond_mode = vfi_cond_mode
+        self.vfi_pre_interp_mode = vfi_pre_interp_mode
         self.tiled = tiled
         self.tile_size = tile_size
         self.tile_stride = tile_stride
@@ -399,6 +426,9 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             "vfi_video": vfi_video,
             "vfi_stride": self.vfi_stride,
             "vfi_channel_order": self.vfi_channel_order,
+            "vfi_cond_mode": self.vfi_cond_mode,
+            "vfi_pre_interp_mode": self.vfi_pre_interp_mode,
+            "vfi_use_mask": self.vfi_use_mask,
             "height": gt_video[0].size[1],
             "width": gt_video[0].size[0],
             "num_frames": len(gt_video),
@@ -509,6 +539,12 @@ def wan_vfi_parser():
     # VFI & OpenVidHD arguments
     parser.add_argument("--vfi_stride", type=int, default=4, help="Temporal subsampling stride for low-FPS keyframes (default: 4 -> 65f GT / 17f input).")
     parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first", help="Channel order inside 20-ch `y`: `latent_first` (default, [z_cond(16), mask(4)]) or `mask_first` ([mask(4), z_cond(16)]).")
+    parser.add_argument("--vfi_cond_mode", choices=list(VFI_COND_MODES), default="repeat", help="Condition encoding mode: `repeat` (Baseline v1: 3D VAE -> repeat_interleave), `pre_interp` (17->65 pixel pre-interpolation -> 3D VAE), or `framewise` (batched per-keyframe T=1 VAE encoding).")
+    parser.add_argument("--vfi_pre_interp_mode", choices=list(VFI_PRE_INTERP_MODES), default="linear", help="Pre-interpolation operator when `--vfi_cond_mode pre_interp`: `linear` (default), `nearest`, `zero`, or `rife`.")
+    parser.add_argument("--no_vfi_mask", dest="vfi_use_mask", action="store_false", default=True, help="Omit the 4-channel phase mask so DiT uses 32 input channels (`latents(16) + z_cond(16)`) instead of 36.")
+    parser.add_argument("--vfi_rife_repo_dir", type=str, default=None, help="Local path to `Practical-RIFE` repo when `--vfi_pre_interp_mode rife` (falls back to `VFI_RIFE_REPO_DIR` env var).")
+    parser.add_argument("--vfi_rife_ckpt_path", type=str, default=None, help="Local path to RIFE `train_log` checkpoint directory (falls back to `VFI_RIFE_CKPT_PATH` env var or `<repo_dir>/train_log`).")
+    parser.add_argument("--vfi_rife_scale", type=float, default=1.0, help="RIFE optical-flow pyramid scale when `--vfi_pre_interp_mode rife` (default: 1.0).")
     parser.add_argument("--video_key", type=str, default="video", help="Column/field name for video file path in metadata.")
     parser.add_argument("--prompt_key", type=str, default=None, help="Column/field name for text prompt/caption when `--use_dataset_caption` is enabled.")
 
@@ -549,6 +585,21 @@ if __name__ == "__main__":
     cached_prompt_context, filtered_model_paths, filtered_origin_paths = prepare_fixed_prompt_cache_distributed(
         accelerator, args
     )
+    if accelerator.is_main_process:
+        cfg_file = save_vfi_model_config(
+            args.output_path,
+            vfi_cond_mode=args.vfi_cond_mode,
+            vfi_pre_interp_mode=args.vfi_pre_interp_mode,
+            vfi_use_mask=args.vfi_use_mask,
+            vfi_channel_order=args.vfi_channel_order,
+            vfi_stride=args.vfi_stride,
+        )
+        in_dim_info = 36 if args.vfi_use_mask else 32
+        pre_info = f" ({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
+        print(
+            f"[VFI Config] Saved `{cfg_file}` | cond_mode={args.vfi_cond_mode}{pre_info} | "
+            f"in_dim={in_dim_info} (use_mask={args.vfi_use_mask}) | channel_order={args.vfi_channel_order}"
+        )
 
     dataset = OpenVidHDVFIDataset(
         base_path=args.dataset_base_path,
@@ -595,6 +646,12 @@ if __name__ == "__main__":
         min_timestep_boundary=args.min_timestep_boundary,
         vfi_stride=args.vfi_stride,
         vfi_channel_order=args.vfi_channel_order,
+        vfi_cond_mode=args.vfi_cond_mode,
+        vfi_pre_interp_mode=args.vfi_pre_interp_mode,
+        vfi_use_mask=args.vfi_use_mask,
+        vfi_rife_repo_dir=args.vfi_rife_repo_dir,
+        vfi_rife_ckpt_path=args.vfi_rife_ckpt_path,
+        vfi_rife_scale=args.vfi_rife_scale,
         tiled=args.tiled,
         tile_size=(args.tile_size_h, args.tile_size_w),
         tile_stride=(args.tile_stride_h, args.tile_stride_w),

@@ -39,6 +39,12 @@ NUM_STEPS="${NUM_STEPS:-50}"
 CFG_SCALE="${CFG_SCALE:-1.0}"
 HEIGHT="${HEIGHT:-480}"
 WIDTH="${WIDTH:-832}"
+VFI_COND_MODE="${VFI_COND_MODE:-auto}"
+VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-auto}"
+VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-auto}"
+VFI_USE_MASK="${VFI_USE_MASK:-auto}"
+VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR:-}"
+VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH:-}"
 
 MANIFEST_STEM="$(basename "${MANIFEST_JSON}" .json)"
 
@@ -94,6 +100,13 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
     [[ -n "${LORA_CKPT:-}" ]] && CKPT_ARGS+=(--lora_checkpoint "${LORA_CKPT}")
     [[ -n "${BASE_DIT_PATH:-}" ]] && CKPT_ARGS+=(--base_dit_path "${BASE_DIT_PATH}")
     [[ -n "${PROMPT_CACHE:-}" ]] && CKPT_ARGS+=(--cached_prompt_emb_path "${PROMPT_CACHE}")
+    if [[ "${VFI_USE_MASK}" == "1" || "${VFI_USE_MASK,,}" == "true" ]]; then
+      CKPT_ARGS+=(--vfi_use_mask)
+    elif [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
+      CKPT_ARGS+=(--no_vfi_mask)
+    fi
+    [[ -n "${VFI_RIFE_REPO_DIR}" ]] && CKPT_ARGS+=(--vfi_rife_repo_dir "${VFI_RIFE_REPO_DIR}")
+    [[ -n "${VFI_RIFE_CKPT_PATH}" ]] && CKPT_ARGS+=(--vfi_rife_ckpt_path "${VFI_RIFE_CKPT_PATH}")
 
     torchrun --standalone --nproc_per_node="${NUM_GPUS}" \
       examples/wanvideo/vfi/benchmark/run_benchmark_infer.py \
@@ -105,6 +118,9 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
       --vae_path "${VAE_PATH}" \
       --spatial_protocol "${PROTO}" \
       --height "${HEIGHT}" --width "${WIDTH}" \
+      --vfi_cond_mode "${VFI_COND_MODE}" \
+      --vfi_pre_interp_mode "${VFI_PRE_INTERP_MODE}" \
+      --vfi_channel_order "${VFI_CHANNEL_ORDER}" \
       --num_inference_steps "${NUM_STEPS}" \
       --cfg_scale "${CFG_SCALE}" \
       "${TILED_ARGS[@]}" \

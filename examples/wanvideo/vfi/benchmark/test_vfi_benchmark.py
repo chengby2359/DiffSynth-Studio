@@ -570,6 +570,41 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertEqual(len(ext_eff_fresh["per_clip"]), 1)
             self.assertNotAlmostEqual(ext_eff_fresh["per_clip"][0]["e2e_s"], 3.21, places=4)
 
+    def test_09_wan_vfi_benchmark_cond_mode_and_32ch_auto_resolution(self):
+        from safetensors.torch import save_file
+        from diffsynth.models.wan_video_vfi import save_vfi_model_config
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import (
+            apply_resolved_wan_vfi_config,
+        )
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save_vfi_model_config(
+                tmp,
+                vfi_cond_mode="pre_interp",
+                vfi_pre_interp_mode="rife",
+                vfi_use_mask=False,
+                vfi_channel_order="latent_first",
+                vfi_stride=4,
+            )
+            fake_dit = os.path.join(tmp, "step-2000.safetensors")
+            save_file({"patch_embedding.weight": torch.zeros((96, 32, 1, 2, 2))}, fake_dit)
+
+            args = SimpleNamespace(
+                dit_checkpoint=fake_dit,
+                lora_checkpoint=None,
+                vfi_cond_mode="auto",
+                vfi_pre_interp_mode="auto",
+                vfi_use_mask=None,
+                vfi_channel_order="auto",
+            )
+            resolved = apply_resolved_wan_vfi_config(args)
+            self.assertEqual(args.vfi_in_dim, 32)
+            self.assertFalse(args.vfi_use_mask)
+            self.assertEqual(args.vfi_cond_mode, "pre_interp")
+            self.assertEqual(args.vfi_pre_interp_mode, "rife")
+            self.assertTrue(resolved["is_direct_vfi_ckpt"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

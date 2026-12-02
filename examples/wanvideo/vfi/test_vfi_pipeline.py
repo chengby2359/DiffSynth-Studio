@@ -35,15 +35,28 @@ from diffsynth.diffusion import FlowMatchSFTLoss
 from diffsynth.models.wan_video_dit import WanModel
 from diffsynth.models.wan_video_vfi import (
     DEFAULT_VFI_FIXED_PROMPT,
+    VFI_RIFEPreInterpolator,
+    align_framewise_latents_to_target,
     align_low_fps_latents,
+    assemble_vfi_condition_y,
     build_vfi_condition_y,
     build_vfi_phase_mask,
+    encode_vfi_keyframes_framewise,
     expand_wan_dit_for_vfi,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
+    pre_interpolate_vfi_pixel,
+    resolve_vfi_cond_config,
     save_cached_prompt_context,
+    save_vfi_model_config,
 )
-from diffsynth.pipelines.wan_video import WanVideoPipeline, model_fn_wan_video
+from diffsynth.models.wan_video_vae import VideoVAE_, WanVideoVAE
+from diffsynth.pipelines.wan_video import (
+    WanVideoPipeline,
+    WanVideoUnit_VFIEmbedder,
+    WanVideoUnit_VFIShapeInitializer,
+    model_fn_wan_video,
+)
 
 sys.path.insert(0, os.path.dirname(__file__))
 from dataset import OpenVidHDVFIDataset
@@ -99,29 +112,30 @@ def test_latent_alignment_and_phase_mask_480p():
 
 
 def test_registered_model_hash():
-    print("[Test 2] Verifying 36-channel Wan2.1-VFI-1.3B model_hash in MODEL_CONFIGS...")
-    with torch.device("meta"):
-        dit_36 = WanModel(
-            has_image_input=False,
-            patch_size=[1, 2, 2],
-            in_dim=36,
-            dim=1536,
-            ffn_dim=8960,
-            freq_dim=256,
-            text_dim=4096,
-            out_dim=16,
-            num_heads=12,
-            num_layers=30,
-            eps=1e-6,
-            require_clip_embedding=False,
-            require_vae_embedding=True,
-        )
-    computed_hash = hash_state_dict_keys(dit_36.state_dict(), with_shape=True)
-    matched = [cfg for cfg in MODEL_CONFIGS if cfg["model_hash"] == computed_hash]
-    assert len(matched) == 1, f"Expected 1 config matching hash {computed_hash}, found {len(matched)}"
-    assert matched[0]["extra_kwargs"]["in_dim"] == 36
-    assert matched[0]["extra_kwargs"]["out_dim"] == 16
-    print(f"  -> Passed! Verified model_hash = {computed_hash}")
+    print("[Test 2] Verifying 36-channel & 32-channel Wan2.1-VFI-1.3B model_hash in MODEL_CONFIGS...")
+    for target_in_dim in (36, 32):
+        with torch.device("meta"):
+            dit_vfi = WanModel(
+                has_image_input=False,
+                patch_size=[1, 2, 2],
+                in_dim=target_in_dim,
+                dim=1536,
+                ffn_dim=8960,
+                freq_dim=256,
+                text_dim=4096,
+                out_dim=16,
+                num_heads=12,
+                num_layers=30,
+                eps=1e-6,
+                require_clip_embedding=False,
+                require_vae_embedding=True,
+            )
+        computed_hash = hash_state_dict_keys(dit_vfi.state_dict(), with_shape=True)
+        matched = [cfg for cfg in MODEL_CONFIGS if cfg["model_hash"] == computed_hash]
+        assert len(matched) == 1, f"Expected 1 config matching {target_in_dim}ch hash {computed_hash}, found {len(matched)}"
+        assert matched[0]["extra_kwargs"]["in_dim"] == target_in_dim
+        assert matched[0]["extra_kwargs"]["out_dim"] == 16
+        print(f"  -> Verified {target_in_dim}-ch model_hash = {computed_hash}")
 
 
 def _make_mini_wan_dit(in_dim=16):
@@ -418,10 +432,224 @@ def test_folder_discovery_sharding_and_comparison_export():
     print("  -> Passed!")
 
 
+def _make_mini_wan_vae() -> WanVideoVAE:
+    vae = WanVideoVAE.__new__(WanVideoVAE)
+    torch.nn.Module.__init__(vae)
+    z_dim = 16
+    vae.mean = torch.zeros(z_dim)
+    vae.std = torch.ones(z_dim)
+    vae.scale = [vae.mean, 1.0 / vae.std]
+    vae.model = VideoVAE_(
+        dim=16,
+        z_dim=z_dim,
+        dim_mult=[1, 2, 2, 2],
+        num_res_blocks=1,
+        attn_scales=[],
+        temperal_downsample=[False, True, True],
+        dropout=0.0,
+    ).eval().requires_grad_(False)
+    vae.upsampling_factor = 8
+    vae.z_dim = z_dim
+    return vae
+
+
+def test_pre_interp_framewise_32ch_and_config_autoresolve():
+    print("[Test 6] Verifying pre_interp (linear/nearest/zero/rife), batched/tiled framewise VAE, 32-ch mode, and config auto-resolve...")
+    torch.manual_seed(11)
+
+    # 1) Pre-interpolation modes on non-32-divisible spatial shape (36x50) to exercise RIFE pad/unpad
+    vfi_px = torch.randn(2, 3, 17, 36, 50, dtype=torch.float32).clamp_(-1.0, 1.0)
+
+    out_lin = pre_interpolate_vfi_pixel(vfi_px, vfi_stride=4, mode="linear")
+    assert out_lin.shape == (2, 3, 65, 36, 50)
+    assert torch.equal(out_lin[:, :, ::4], vfi_px), "Linear pre-interp must keep keyframes bit-exact!"
+    expected_mid2 = 0.5 * vfi_px[:, :, 0] + 0.5 * vfi_px[:, :, 1]
+    assert torch.allclose(out_lin[:, :, 2], expected_mid2, atol=1e-6)
+
+    out_near = pre_interpolate_vfi_pixel(vfi_px, vfi_stride=4, mode="nearest")
+    assert out_near.shape == (2, 3, 65, 36, 50)
+    assert torch.equal(out_near[:, :, ::4], vfi_px)
+    assert torch.equal(out_near[:, :, 1], vfi_px[:, :, 0])
+    assert torch.equal(out_near[:, :, 2], vfi_px[:, :, 1])
+    assert torch.equal(out_near[:, :, 3], vfi_px[:, :, 1])
+
+    out_zero = pre_interpolate_vfi_pixel(vfi_px, vfi_stride=4, mode="zero")
+    assert out_zero.shape == (2, 3, 65, 36, 50)
+    assert torch.equal(out_zero[:, :, ::4], vfi_px)
+    assert float(out_zero[:, :, 1].abs().max().item()) == 0.0
+    assert float(out_zero[:, :, 2].abs().max().item()) == 0.0
+    assert float(out_zero[:, :, 3].abs().max().item()) == 0.0
+
+    rife_calls = []
+    rife_seen_shapes = []
+
+    def _mock_rife_pair_fn(b0: torch.Tensor, b1: torch.Tensor, t_val: float) -> torch.Tensor:
+        # Must always receive 32-divisible H, W in [0, 1]
+        assert b0.shape[-2] % 32 == 0 and b0.shape[-1] % 32 == 0, f"Expected 32-divisible shape, got {b0.shape[-2:]}"
+        assert float(b0.min().item()) >= 0.0 and float(b0.max().item()) <= 1.0
+        rife_seen_shapes.append(tuple(b0.shape[-2:]))
+        rife_calls.append(t_val)
+        return (1.0 - t_val) * b0 + t_val * b1
+
+    rife_interp = VFI_RIFEPreInterpolator(pair_batch_size=10, pair_interp_fn=_mock_rife_pair_fn)
+    out_rife = pre_interpolate_vfi_pixel(vfi_px, vfi_stride=4, mode="rife", rife_interpolator=rife_interp)
+    assert (64, 64) in rife_seen_shapes, f"Expected 36x50 to pad to 64x64, got {rife_seen_shapes}"
+    assert out_rife.shape == (2, 3, 65, 36, 50)
+    assert torch.equal(out_rife[:, :, ::4], vfi_px), "RIFE pre-interp must keep keyframes bit-exact!"
+    assert torch.allclose(out_rife, out_lin, atol=1e-5)
+    assert len(rife_calls) > 0
+
+    # 2) Framewise VAE encoding equivalence (batched + tiled) & `_enc_feat_map` cache cleanup
+    mini_vae = _make_mini_wan_vae()
+    px_small = torch.randn(1, 3, 17, 32, 32, dtype=torch.float32).clamp_(-1.0, 1.0)
+    with torch.no_grad():
+        z_ref = mini_vae.encode_framewise(px_small, device="cpu")
+        # Note: upstream `encode_framewise` leaves `_enc_feat_map` populated!
+        assert any(feat is not None for feat in mini_vae.model._enc_feat_map)
+
+        z_batched = encode_vfi_keyframes_framewise(
+            mini_vae, px_small, device="cpu", tiled=False, batch_chunk_size=5
+        )
+        assert z_batched.shape == (1, 16, 17, 4, 4)
+        assert (z_ref - z_batched).abs().max().item() < 1e-5, "Batched framewise diverged from reference!"
+        assert all(feat is None for feat in mini_vae.model._enc_feat_map), "`_enc_feat_map` must be cleared!"
+
+        z_tiled = encode_vfi_keyframes_framewise(
+            mini_vae, px_small, device="cpu", tiled=True, tile_size=(4, 4), tile_stride=(2, 2)
+        )
+        assert z_tiled.shape == (1, 16, 17, 4, 4)
+        assert (z_ref - z_tiled).abs().max().item() < 1e-5, "Single-tile framewise diverged from reference!"
+        assert all(feat is None for feat in mini_vae.model._enc_feat_map)
+
+    # 3) Pipeline unit end-to-end check across `repeat`, `pre_interp`, `framewise` & 36ch/32ch
+    pipe = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe.vae = mini_vae
+    pipe.vfi_rife_interpolator = rife_interp
+    shape_unit = WanVideoUnit_VFIShapeInitializer()
+    emb_unit = WanVideoUnit_VFIEmbedder()
+    dummy_kf = [Image.fromarray(np.full((32, 32, 3), i * 10, dtype=np.uint8)) for i in range(17)]
+
+    for cond_mode, pre_mode, use_mask, expected_y_ch in (
+        ("repeat", "linear", True, 20),
+        ("pre_interp", "linear", True, 20),
+        ("pre_interp", "nearest", False, 16),
+        ("pre_interp", "zero", True, 20),
+        ("pre_interp", "rife", False, 16),
+        ("framewise", "linear", True, 20),
+        ("framewise", "linear", False, 16),
+    ):
+        s_out = shape_unit.process(pipe, dummy_kf, 4, cond_mode, None, 32, 32, 65)
+        assert s_out["num_frames"] == 65 and s_out["vfi_target_num_frames"] == 65
+        e_out = emb_unit.process(
+            pipe,
+            s_out["vfi_video"],
+            4,
+            "latent_first",
+            cond_mode,
+            pre_mode,
+            use_mask,
+            None,
+            s_out["num_frames"],
+            32,
+            32,
+            False,
+            (4, 4),
+            (2, 2),
+        )
+        assert e_out["y"].shape == (1, expected_y_ch, 17, 4, 4), (
+            f"Unexpected `y` shape for {cond_mode}/{pre_mode}/mask={use_mask}: {e_out['y'].shape}"
+        )
+
+    # Non-4x (`8x`: 9 keyframes -> 65 frames -> T_gt=17) compatibility for `framewise`
+    z_9 = torch.randn(1, 16, 9, 4, 4)
+    assert align_framewise_latents_to_target(z_9, 9) is z_9
+    assert align_framewise_latents_to_target(z_9, 17).shape == (1, 16, 17, 4, 4)
+    assert assemble_vfi_condition_y(torch.randn(1, 16, 17, 4, 4), use_mask=False).shape == (1, 16, 17, 4, 4)
+
+    # 4) 32-channel maskless DiT zero-init equivalence, Full step, and LoRA + 32ch `patch_embedding` reload
+    dit_16 = _make_mini_wan_dit(in_dim=16).eval()
+    dit_32 = copy.deepcopy(dit_16)
+    expand_wan_dit_for_vfi(dit_32, in_dim=32)
+    dit_32.eval()
+    latents = torch.randn(1, 16, 17, 8, 8)
+    y_16 = torch.randn(1, 16, 17, 8, 8)
+    context = torch.randn(1, 8, 64)
+    timestep = torch.tensor([500.0])
+    with torch.no_grad():
+        out_base = model_fn_wan_video(dit=dit_16, latents=latents, timestep=timestep, context=context, y=None)
+        out_32 = model_fn_wan_video(dit=dit_32, latents=latents, timestep=timestep, context=context, y=y_16)
+    assert (out_base - out_32).abs().max().item() < 1e-6
+
+    from diffsynth.diffusion import DiffusionTrainingModule
+    from safetensors.torch import save_file
+
+    tm32 = DiffusionTrainingModule()
+    pipe32 = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe32.scheduler.set_timesteps(1000, training=True)
+    pipe32.dit = copy.deepcopy(dit_32)
+    tm32.pipe = pipe32
+    tm32.switch_pipe_to_training_mode(
+        pipe32, trainable_models=None, lora_base_model="dit", lora_target_modules="q,k,v,o", lora_rank=4
+    )
+    pipe32.dit.patch_embedding.requires_grad_(True)
+    opt32 = torch.optim.AdamW(tm32.trainable_modules(), lr=1e-3)
+    loss32 = FlowMatchSFTLoss(
+        pipe32,
+        input_latents=torch.randn(1, 16, 17, 8, 8),
+        y=y_16,
+        context=context,
+        use_gradient_checkpointing=True,
+        use_gradient_checkpointing_offload=False,
+    )
+    loss32.backward()
+    assert pipe32.dit.patch_embedding.weight.grad[:, 16:32].abs().sum().item() > 0.0
+    opt32.step()
+    sd32 = tm32.export_trainable_state_dict(tm32.state_dict(), remove_prefix="pipe.dit.")
+
+    pipe32_reload = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe32_reload.dit = copy.deepcopy(dit_16)
+    load_vfi_lora_and_patch_embedding(pipe32_reload, checkpoint=sd32, alpha=1.0, in_dim=None, verbose=0)
+    assert pipe32_reload.dit.in_dim == 32
+    pipe32.dit.eval()
+    pipe32_reload.dit.eval()
+    with torch.no_grad():
+        p_orig = model_fn_wan_video(dit=pipe32.dit, latents=latents, timestep=timestep, context=context, y=y_16)
+        p_rel = model_fn_wan_video(dit=pipe32_reload.dit, latents=latents, timestep=timestep, context=context, y=y_16)
+    assert (p_orig - p_rel).abs().max().item() < 1e-5
+
+    # 5) Checkpoint metadata persistence & auto-resolution + conflict guard
+    with tempfile.TemporaryDirectory() as tmpdir:
+        save_vfi_model_config(
+            tmpdir,
+            vfi_cond_mode="framewise",
+            vfi_pre_interp_mode="linear",
+            vfi_use_mask=False,
+            vfi_channel_order="latent_first",
+            vfi_stride=4,
+        )
+        ckpt_32_path = os.path.join(tmpdir, "step-1000.safetensors")
+        save_file({k: v.contiguous() for k, v in sd32.items()}, ckpt_32_path)
+
+        auto_cfg = resolve_vfi_cond_config(lora_checkpoint=ckpt_32_path)
+        assert auto_cfg["in_dim"] == 32
+        assert auto_cfg["vfi_use_mask"] is False
+        assert auto_cfg["vfi_cond_mode"] == "framewise"
+
+        # Explicit conflict (`vfi_use_mask=True` vs 32ch checkpoint) must raise ValueError
+        raised = False
+        try:
+            resolve_vfi_cond_config(lora_checkpoint=ckpt_32_path, vfi_use_mask=True)
+        except ValueError:
+            raised = True
+        assert raised, "Expected ValueError on 32ch checkpoint with explicit `vfi_use_mask=True`!"
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
     test_zero_init_equivalence_and_training_modes()
     test_fixed_prompt_cache_and_480p_dataset()
     test_folder_discovery_sharding_and_comparison_export()
-    print("\nAll VFI 480p, multi-GPU sharding & fixed-prompt cache unit tests passed successfully!")
+    test_pre_interp_framewise_32ch_and_config_autoresolve()
+    print("\nAll VFI 480p, condition injection modes (repeat/pre_interp/framewise, 36ch/32ch) & multi-GPU tests passed!")

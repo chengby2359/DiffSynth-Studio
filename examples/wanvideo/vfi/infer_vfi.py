@@ -28,9 +28,14 @@ from diffsynth.diffusion.base_pipeline import PipelineUnit
 from diffsynth.models.wan_video_vfi import (
     DEFAULT_VFI_FIXED_PROMPT,
     DEFAULT_VFI_NEGATIVE_PROMPT,
+    VFI_COND_MODES,
+    VFI_PRE_INTERP_MODES,
+    VFI_RIFEPreInterpolator,
+    VFI_SUPPORTED_IN_DIMS,
     expand_wan_dit_for_vfi,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
+    resolve_vfi_cond_config,
 )
 from diffsynth.pipelines.wan_video import (
     ModelConfig,
@@ -396,6 +401,23 @@ def _resolve_cached_prompt_context(args, rank: int = 0) -> Optional[torch.Tensor
     return None
 
 
+def apply_resolved_vfi_config(args) -> dict:
+    resolved = resolve_vfi_cond_config(
+        dit_checkpoint=getattr(args, "dit_checkpoint", None),
+        lora_checkpoint=getattr(args, "lora_checkpoint", None),
+        vfi_cond_mode=getattr(args, "vfi_cond_mode", "auto"),
+        vfi_pre_interp_mode=getattr(args, "vfi_pre_interp_mode", "auto"),
+        vfi_use_mask=getattr(args, "vfi_use_mask", None),
+        vfi_channel_order=getattr(args, "vfi_channel_order", "auto"),
+    )
+    args.vfi_in_dim = resolved["in_dim"]
+    args.vfi_use_mask = resolved["vfi_use_mask"]
+    args.vfi_cond_mode = resolved["vfi_cond_mode"]
+    args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
+    args.vfi_channel_order = resolved["vfi_channel_order"]
+    return resolved
+
+
 def _prepare_model_configs_for_inference(args, cached_context: Optional[torch.Tensor]):
     vram_kwargs = {}
     if args.low_vram:
@@ -410,14 +432,17 @@ def _prepare_model_configs_for_inference(args, cached_context: Optional[torch.Te
             "computation_device": args.device,
         }
 
-    direct_36ch_ckpt = False
+    direct_vfi_ckpt = False
     if args.dit_checkpoint is not None:
         keys_dict = load_keys_dict(args.dit_checkpoint)
-        if "patch_embedding.weight" in keys_dict and list(keys_dict["patch_embedding.weight"])[1] == 36:
-            direct_36ch_ckpt = True
+        if (
+            "patch_embedding.weight" in keys_dict
+            and int(list(keys_dict["patch_embedding.weight"])[1]) in VFI_SUPPORTED_IN_DIMS
+        ):
+            direct_vfi_ckpt = True
 
     model_configs = []
-    if direct_36ch_ckpt:
+    if direct_vfi_ckpt:
         model_configs.append(ModelConfig(path=args.dit_checkpoint, **vram_kwargs))
     elif args.base_dit_path is not None:
         model_configs.append(ModelConfig(path=args.base_dit_path, **vram_kwargs))
@@ -460,7 +485,7 @@ def _prepare_model_configs_for_inference(args, cached_context: Optional[torch.Te
     else:
         tokenizer_config = ModelConfig(model_id=args.base_model_id, origin_file_pattern="google/umt5-xxl/")
 
-    return model_configs, tokenizer_config, direct_36ch_ckpt
+    return model_configs, tokenizer_config, direct_vfi_ckpt
 
 
 def predownload_on_main_rank_if_distributed(args, is_distributed: bool, rank: int):
@@ -492,8 +517,10 @@ def predownload_on_main_rank_if_distributed(args, is_distributed: bool, rank: in
 
 
 def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
+    if not hasattr(args, "vfi_in_dim"):
+        apply_resolved_vfi_config(args)
     cached_context = _resolve_cached_prompt_context(args, rank=rank)
-    model_configs, tokenizer_config, direct_36ch_ckpt = _prepare_model_configs_for_inference(args, cached_context)
+    model_configs, tokenizer_config, direct_vfi_ckpt = _prepare_model_configs_for_inference(args, cached_context)
 
     pipe = WanVideoPipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
@@ -511,9 +538,9 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
             for u in pipe.units
         ]
 
-    expand_wan_dit_for_vfi(pipe.dit, in_dim=36)
+    expand_wan_dit_for_vfi(pipe.dit, in_dim=args.vfi_in_dim)
 
-    if args.dit_checkpoint is not None and not direct_36ch_ckpt:
+    if args.dit_checkpoint is not None and not direct_vfi_ckpt:
         state_dict = load_state_dict(args.dit_checkpoint, torch_dtype=torch.bfloat16, device="cpu")
         cleaned = {
             (k[len("pipe.dit."):] if k.startswith("pipe.dit.") else k): v
@@ -521,16 +548,25 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
         }
         pipe.dit.load_state_dict(cleaned, strict=True)
         if rank == 0:
-            print(f"[VFI] Loaded full 36-channel DiT checkpoint from `{args.dit_checkpoint}`.")
+            print(f"[VFI] Loaded full {args.vfi_in_dim}-channel DiT checkpoint from `{args.dit_checkpoint}`.")
 
     if args.lora_checkpoint is not None:
         load_vfi_lora_and_patch_embedding(
             pipe,
             checkpoint=args.lora_checkpoint,
             alpha=args.lora_alpha,
-            in_dim=36,
+            in_dim=args.vfi_in_dim,
             verbose=(1 if rank == 0 else 0),
         )
+
+    if args.vfi_cond_mode == "pre_interp" and args.vfi_pre_interp_mode == "rife":
+        pipe.vfi_rife_interpolator = VFI_RIFEPreInterpolator(
+            repo_dir=getattr(args, "vfi_rife_repo_dir", None),
+            ckpt_path=getattr(args, "vfi_rife_ckpt_path", None),
+            scale=getattr(args, "vfi_rife_scale", 1.0),
+        )
+    else:
+        pipe.vfi_rife_interpolator = None
 
     return pipe
 
@@ -550,6 +586,10 @@ def run_vfi_inference_preprocessed(
     w_proc, h_proc = proc_frames[0].size
     chunk_size = args.chunk_low_frames
     pbar = tqdm if show_progress else (lambda x: x)
+    vfi_cond_mode = getattr(args, "vfi_cond_mode", "repeat")
+    vfi_pre_interp_mode = getattr(args, "vfi_pre_interp_mode", "linear")
+    vfi_use_mask = getattr(args, "vfi_use_mask", True)
+    rife_interp = getattr(pipe, "vfi_rife_interpolator", None)
 
     if chunk_size is None or chunk_size <= 0 or len(proc_frames) <= chunk_size:
         out_frames = pipe(
@@ -558,6 +598,10 @@ def run_vfi_inference_preprocessed(
             vfi_video=proc_frames,
             vfi_stride=args.vfi_stride,
             vfi_channel_order=args.vfi_channel_order,
+            vfi_cond_mode=vfi_cond_mode,
+            vfi_pre_interp_mode=vfi_pre_interp_mode,
+            vfi_use_mask=vfi_use_mask,
+            vfi_rife_interpolator=rife_interp,
             height=h_proc,
             width=w_proc,
             cfg_scale=args.cfg_scale,
@@ -587,6 +631,10 @@ def run_vfi_inference_preprocessed(
             vfi_video=sub_low,
             vfi_stride=args.vfi_stride,
             vfi_channel_order=args.vfi_channel_order,
+            vfi_cond_mode=vfi_cond_mode,
+            vfi_pre_interp_mode=vfi_pre_interp_mode,
+            vfi_use_mask=vfi_use_mask,
+            vfi_rife_interpolator=rife_interp,
             height=h_proc,
             width=w_proc,
             cfg_scale=args.cfg_scale,
@@ -1015,7 +1063,41 @@ def parse_args():
 
     # Generation & 480p VFI options
     parser.add_argument("--vfi_stride", type=int, default=4, help="Frame interpolation factor (default: 4).")
-    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first")
+    parser.add_argument(
+        "--vfi_channel_order",
+        choices=["auto", "mask_first", "latent_first"],
+        default="auto",
+        help="Channel order inside 20-ch `y` (`auto` reads sibling `vfi_model_config.json`, falling back to `latent_first`).",
+    )
+    parser.add_argument(
+        "--vfi_cond_mode",
+        choices=["auto", *VFI_COND_MODES],
+        default="auto",
+        help="Condition injection mode: `auto` (default, auto-detected from checkpoint metadata), `repeat`, `pre_interp`, or `framewise`.",
+    )
+    parser.add_argument(
+        "--vfi_pre_interp_mode",
+        choices=["auto", *VFI_PRE_INTERP_MODES],
+        default="auto",
+        help="Pre-interpolation operator when `--vfi_cond_mode pre_interp`: `auto` (default), `linear`, `nearest`, `zero`, or `rife`.",
+    )
+    mask_group = parser.add_mutually_exclusive_group()
+    mask_group.add_argument(
+        "--vfi_use_mask",
+        dest="vfi_use_mask",
+        action="store_true",
+        default=None,
+        help="Explicitly require 4-ch phase mask (36-ch DiT; default `None` auto-detects 36 vs 32 from checkpoint).",
+    )
+    mask_group.add_argument(
+        "--no_vfi_mask",
+        dest="vfi_use_mask",
+        action="store_false",
+        help="Explicitly disable 4-ch phase mask (32-ch DiT: `latents(16) + z_cond(16)`).",
+    )
+    parser.add_argument("--vfi_rife_repo_dir", type=str, default=None, help="Local `Practical-RIFE` repo path when using `pre_interp + rife`.")
+    parser.add_argument("--vfi_rife_ckpt_path", type=str, default=None, help="Local RIFE `train_log` checkpoint path when using `pre_interp + rife`.")
+    parser.add_argument("--vfi_rife_scale", type=float, default=1.0, help="RIFE optical-flow pyramid scale (default: 1.0).")
     parser.add_argument("--chunk_low_frames", type=int, default=17, help="Max low-FPS frames per inference window (default: 17 -> 65 output frames; set 0 to disable chunking).")
     parser.add_argument("--spatial_mode", choices=["resize_crop", "pad"], default="resize_crop", help="`resize_crop` (default): center-crop & resize input to 480p (--height 480 --width 832); `pad`: reflect-pad native resolution to multiple of 16.")
     parser.add_argument("--height", type=int, default=480, help="Target 480p height when --spatial_mode=resize_crop (default: 480).")
@@ -1044,6 +1126,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    resolved_vfi_cfg = apply_resolved_vfi_config(args)
     is_distributed, rank, world_size, local_rank = init_distributed_context(args)
 
     target_path = args.input_video if args.input_video is not None else args.gt_video
@@ -1060,8 +1143,10 @@ def main():
         mode_str = "GT Subsampling & Evaluation" if is_gt_mode else "Low-FPS Interpolation"
         max_f_info = resolve_max_input_frames(args, is_gt_mode=is_gt_mode)
         limit_str = f"first {max_f_info} frames" if max_f_info is not None else "full video"
+        pre_str = f" ({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
         print(
-            f"[VFI] Mode: {mode_str} | Ckpt tag: {ckpt_tag} | Frame limit: {limit_str} | "
+            f"[VFI] Mode: {mode_str} | Ckpt tag: {ckpt_tag} | Cond: {args.vfi_cond_mode}{pre_str} "
+            f"(in_dim={args.vfi_in_dim}, mask={args.vfi_use_mask}) | Frame limit: {limit_str} | "
             f"Total videos: {len(all_tasks)} | World size: {world_size} GPUs | Output dir: `{out_dir}`"
         )
 
@@ -1132,12 +1217,25 @@ def main():
 
     if rank == 0:
         latency_summary = summarize_latency_records(all_latencies) if args.first_clip_only else None
+        vfi_cfg_record = {
+            "in_dim": args.vfi_in_dim,
+            "vfi_cond_mode": args.vfi_cond_mode,
+            "vfi_pre_interp_mode": args.vfi_pre_interp_mode if args.vfi_cond_mode == "pre_interp" else None,
+            "vfi_use_mask": args.vfi_use_mask,
+            "vfi_channel_order": args.vfi_channel_order,
+            "metadata_source": resolved_vfi_cfg.get("metadata_source"),
+        }
         if latency_summary is not None:
             latency_path = os.path.join(out_dir, f"latency_summary_{ckpt_tag}.json")
             os.makedirs(os.path.dirname(os.path.abspath(latency_path)), exist_ok=True)
             with open(latency_path, "w", encoding="utf-8") as f:
                 json.dump(
-                    {"ckpt_tag": ckpt_tag, "summary": latency_summary, "per_video": all_latencies},
+                    {
+                        "ckpt_tag": ckpt_tag,
+                        "vfi_config": vfi_cfg_record,
+                        "summary": latency_summary,
+                        "per_video": all_latencies,
+                    },
                     f,
                     indent=2,
                     ensure_ascii=False,
@@ -1149,6 +1247,7 @@ def main():
         if args.gt_video is not None:
             summary = summarize_dataset_metrics(all_metrics, all_failures)
             summary["ckpt_tag"] = ckpt_tag
+            summary["vfi_config"] = vfi_cfg_record
             if latency_summary is not None:
                 summary["latency_summary"] = latency_summary
             summary_path = (

@@ -21,9 +21,14 @@ from diffsynth.core.loader.file import load_keys_dict
 from diffsynth.models.wan_video_vfi import (
     DEFAULT_VFI_FIXED_PROMPT,
     DEFAULT_VFI_NEGATIVE_PROMPT,
+    VFI_COND_MODES,
+    VFI_PRE_INTERP_MODES,
+    VFI_RIFEPreInterpolator,
+    VFI_SUPPORTED_IN_DIMS,
     expand_wan_dit_for_vfi,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
+    resolve_vfi_cond_config,
 )
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
@@ -152,25 +157,47 @@ def _resolve_vfi_prompt_cache(args, rank: int = 0) -> Optional[torch.Tensor]:
     return None
 
 
+def apply_resolved_wan_vfi_config(args) -> dict:
+    resolved = resolve_vfi_cond_config(
+        dit_checkpoint=getattr(args, "dit_checkpoint", None),
+        lora_checkpoint=getattr(args, "lora_checkpoint", None),
+        vfi_cond_mode=getattr(args, "vfi_cond_mode", "auto"),
+        vfi_pre_interp_mode=getattr(args, "vfi_pre_interp_mode", "auto"),
+        vfi_use_mask=getattr(args, "vfi_use_mask", None),
+        vfi_channel_order=getattr(args, "vfi_channel_order", "auto"),
+    )
+    args.vfi_in_dim = resolved["in_dim"]
+    args.vfi_use_mask = resolved["vfi_use_mask"]
+    args.vfi_cond_mode = resolved["vfi_cond_mode"]
+    args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
+    args.vfi_channel_order = resolved["vfi_channel_order"]
+    return resolved
+
+
 def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
+    if not hasattr(args, "vfi_in_dim"):
+        apply_resolved_wan_vfi_config(args)
     vram_kwargs = _build_vram_kwargs(args)
     cached_ctx = _resolve_vfi_prompt_cache(args, rank=rank)
     offline = is_offline_mode(args.offline)
 
-    direct_36ch = False
+    direct_vfi_ckpt = False
     if args.dit_checkpoint is not None:
         keys_dict = load_keys_dict(args.dit_checkpoint)
-        if "patch_embedding.weight" in keys_dict and list(keys_dict["patch_embedding.weight"])[1] == 36:
-            direct_36ch = True
+        if (
+            "patch_embedding.weight" in keys_dict
+            and int(list(keys_dict["patch_embedding.weight"])[1]) in VFI_SUPPORTED_IN_DIMS
+        ):
+            direct_vfi_ckpt = True
 
     cfgs = []
-    if direct_36ch:
+    if direct_vfi_ckpt:
         cfgs.append(ModelConfig(path=args.dit_checkpoint, **vram_kwargs))
     elif args.base_dit_path is not None:
         cfgs.append(ModelConfig(path=args.base_dit_path, **vram_kwargs))
     else:
         if offline:
-            raise ValueError("Offline `wan_vfi` requires `--dit_checkpoint` (36ch) or `--base_dit_path`.")
+            raise ValueError("Offline `wan_vfi` requires `--dit_checkpoint` (36ch/32ch) or `--base_dit_path`.")
         cfgs.append(
             ModelConfig(model_id=args.base_model_id, origin_file_pattern="diffusion_pytorch_model*.safetensors", **vram_kwargs)
         )
@@ -217,8 +244,8 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
             else u
             for u in pipe.units
         ]
-    expand_wan_dit_for_vfi(pipe.dit, in_dim=36)
-    if args.dit_checkpoint is not None and not direct_36ch:
+    expand_wan_dit_for_vfi(pipe.dit, in_dim=args.vfi_in_dim)
+    if args.dit_checkpoint is not None and not direct_vfi_ckpt:
         from diffsynth.core import load_state_dict
 
         state_dict = load_state_dict(args.dit_checkpoint, torch_dtype=torch.bfloat16, device="cpu")
@@ -233,9 +260,18 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
             pipe,
             checkpoint=args.lora_checkpoint,
             alpha=args.lora_alpha,
-            in_dim=36,
+            in_dim=args.vfi_in_dim,
             verbose=(1 if rank == 0 else 0),
         )
+
+    if args.vfi_cond_mode == "pre_interp" and args.vfi_pre_interp_mode == "rife":
+        pipe.vfi_rife_interpolator = VFI_RIFEPreInterpolator(
+            repo_dir=getattr(args, "vfi_rife_repo_dir", None),
+            ckpt_path=getattr(args, "vfi_rife_ckpt_path", None),
+            scale=getattr(args, "vfi_rife_scale", 1.0),
+        )
+    else:
+        pipe.vfi_rife_interpolator = None
     return pipe
 
 
@@ -328,6 +364,10 @@ def _run_wan_vfi_on_padded(
     pbar = tqdm if show_progress else (lambda x: x)
     chunk_size = args.chunk_low_frames
     cfg_mult = 2 if args.cfg_scale != 1.0 else 1
+    vfi_cond_mode = getattr(args, "vfi_cond_mode", "repeat")
+    vfi_pre_interp_mode = getattr(args, "vfi_pre_interp_mode", "linear")
+    vfi_use_mask = getattr(args, "vfi_use_mask", True)
+    rife_interp = getattr(pipe, "vfi_rife_interpolator", None)
 
     if chunk_size is None or chunk_size <= 0 or len(padded_keyframes) <= chunk_size:
         stage_stats: dict = {}
@@ -337,6 +377,10 @@ def _run_wan_vfi_on_padded(
             vfi_video=padded_keyframes,
             vfi_stride=interp_factor,
             vfi_channel_order=args.vfi_channel_order,
+            vfi_cond_mode=vfi_cond_mode,
+            vfi_pre_interp_mode=vfi_pre_interp_mode,
+            vfi_use_mask=vfi_use_mask,
+            vfi_rife_interpolator=rife_interp,
             height=h_proc,
             width=w_proc,
             cfg_scale=args.cfg_scale,
@@ -368,6 +412,10 @@ def _run_wan_vfi_on_padded(
             vfi_video=sub_low,
             vfi_stride=interp_factor,
             vfi_channel_order=args.vfi_channel_order,
+            vfi_cond_mode=vfi_cond_mode,
+            vfi_pre_interp_mode=vfi_pre_interp_mode,
+            vfi_use_mask=vfi_use_mask,
+            vfi_rife_interpolator=rife_interp,
             height=h_proc,
             width=w_proc,
             cfg_scale=args.cfg_scale,
@@ -573,7 +621,7 @@ def parse_args():
     parser.add_argument("--spatial_protocol", choices=SPATIAL_PROTOCOLS, default="resize_crop_480p")
     parser.add_argument("--height", type=int, default=480, help="Height for `resize_crop_480p` (e.g. 480 or 448).")
     parser.add_argument("--width", type=int, default=832, help="Width for `resize_crop_480p` (default: 832).")
-    parser.add_argument("--offline", action="store_true", help="Enforce 100% pure-offline mode (zero network access).")
+    parser.add_argument("--offline", action="store_true", help="Enforce 100%% pure-offline mode (zero network access).")
 
     # Checkpoints & local model paths
     parser.add_argument("--base_model_id", type=str, default="Wan-AI/Wan2.1-T2V-1.3B")
@@ -589,7 +637,15 @@ def parse_args():
     parser.add_argument("--cached_prompt_emb_path", type=str, default=None)
 
     # Sampling & chunking options
-    parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first")
+    parser.add_argument("--vfi_channel_order", choices=["auto", "mask_first", "latent_first"], default="auto")
+    parser.add_argument("--vfi_cond_mode", choices=["auto", *VFI_COND_MODES], default="auto")
+    parser.add_argument("--vfi_pre_interp_mode", choices=["auto", *VFI_PRE_INTERP_MODES], default="auto")
+    mask_group = parser.add_mutually_exclusive_group()
+    mask_group.add_argument("--vfi_use_mask", dest="vfi_use_mask", action="store_true", default=None)
+    mask_group.add_argument("--no_vfi_mask", dest="vfi_use_mask", action="store_false")
+    parser.add_argument("--vfi_rife_repo_dir", type=str, default=None)
+    parser.add_argument("--vfi_rife_ckpt_path", type=str, default=None)
+    parser.add_argument("--vfi_rife_scale", type=float, default=1.0)
     parser.add_argument("--chunk_low_frames", type=int, default=17)
     parser.add_argument("--prompt", type=str, default=DEFAULT_VFI_FIXED_PROMPT)
     parser.add_argument("--inp_prompt", type=str, default="", help="Prompt for `wan_fun_inp` (RDVFI uses blank prompt '').")
@@ -628,6 +684,8 @@ def main():
     if args.offline:
         enable_offline_environment()
 
+    resolved_vfi_cfg = apply_resolved_wan_vfi_config(args) if args.method == "wan_vfi" else None
+
     is_dist, rank, world_size, _ = init_distributed(args)
     manifest = BenchmarkManifest.load(args.manifest)
     all_clips = manifest.clips[: args.max_clips] if args.max_clips is not None else manifest.clips
@@ -639,9 +697,13 @@ def main():
         os.makedirs(abs_out, exist_ok=True)
         if args.save_preview_videos != 0:
             os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
+        vfi_desc = ""
+        if args.method == "wan_vfi":
+            pre_desc = f"({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
+            vfi_desc = f" | VFI Cond: `{args.vfi_cond_mode}{pre_desc}` ({args.vfi_in_dim}ch)"
         print(
             f"[BenchInfer] Manifest: `{manifest.name}` ({len(all_clips)} clips, {manifest.interp_factor}x) | "
-            f"Protocol: `{args.spatial_protocol}` | Method: `{method_tag}` | GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"
+            f"Protocol: `{args.spatial_protocol}` | Method: `{method_tag}`{vfi_desc} | GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"
         )
     if is_dist:
         dist.barrier()
@@ -773,6 +835,16 @@ def main():
             "offline": is_offline_mode(args.offline),
             "dit_checkpoint": args.dit_checkpoint,
             "lora_checkpoint": args.lora_checkpoint,
+            "vfi_in_dim": getattr(args, "vfi_in_dim", None) if args.method == "wan_vfi" else None,
+            "vfi_cond_mode": getattr(args, "vfi_cond_mode", None) if args.method == "wan_vfi" else None,
+            "vfi_pre_interp_mode": (
+                args.vfi_pre_interp_mode
+                if (args.method == "wan_vfi" and getattr(args, "vfi_cond_mode", None) == "pre_interp")
+                else None
+            ),
+            "vfi_use_mask": getattr(args, "vfi_use_mask", None) if args.method == "wan_vfi" else None,
+            "vfi_channel_order": getattr(args, "vfi_channel_order", None) if args.method == "wan_vfi" else None,
+            "vfi_config_source": resolved_vfi_cfg.get("metadata_source") if resolved_vfi_cfg else None,
             "cfg_scale": args.cfg_scale,
             "num_inference_steps": args.num_inference_steps,
             "sigma_shift": args.sigma_shift,

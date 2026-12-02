@@ -39,6 +39,12 @@ PROMPT_CACHE="${PROMPT_CACHE:-}"              # Optional explicit path to fixed_
 HEIGHT="${HEIGHT:-480}"
 WIDTH="${WIDTH:-832}"
 VFI_STRIDE="${VFI_STRIDE:-4}"
+VFI_COND_MODE="${VFI_COND_MODE:-auto}"               # "auto" (default), "repeat", "pre_interp", or "framewise"
+VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-auto}"   # "auto" (default), "linear", "nearest", "zero", or "rife"
+VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-auto}"       # "auto" (default), "latent_first", or "mask_first"
+VFI_USE_MASK="${VFI_USE_MASK:-auto}"                 # "auto" (default), 1/true (--vfi_use_mask), or 0/false (--no_vfi_mask)
+VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR:-}"
+VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH:-}"
 NUM_STEPS="${NUM_STEPS:-50}"
 CFG_SCALE="${CFG_SCALE:-1.0}"
 SEED="${SEED:-0}"
@@ -69,6 +75,17 @@ fi
 if [[ -n "${PROMPT_CACHE}" ]]; then
   EXTRA_ARGS+=(--cached_prompt_emb_path "${PROMPT_CACHE}")
 fi
+if [[ "${VFI_USE_MASK}" == "1" || "${VFI_USE_MASK,,}" == "true" ]]; then
+  EXTRA_ARGS+=(--vfi_use_mask)
+elif [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
+  EXTRA_ARGS+=(--no_vfi_mask)
+fi
+if [[ -n "${VFI_RIFE_REPO_DIR}" ]]; then
+  EXTRA_ARGS+=(--vfi_rife_repo_dir "${VFI_RIFE_REPO_DIR}")
+fi
+if [[ -n "${VFI_RIFE_CKPT_PATH}" ]]; then
+  EXTRA_ARGS+=(--vfi_rife_ckpt_path "${VFI_RIFE_CKPT_PATH}")
+fi
 
 # Automatically use multi-GPU `torchrun` when INPUT_PATH is a directory and NUM_GPUS > 1;
 # use single-process `python` when INPUT_PATH is a single video file.
@@ -85,6 +102,9 @@ fi
   --height "${HEIGHT}" \
   --width "${WIDTH}" \
   --vfi_stride "${VFI_STRIDE}" \
+  --vfi_cond_mode "${VFI_COND_MODE}" \
+  --vfi_pre_interp_mode "${VFI_PRE_INTERP_MODE}" \
+  --vfi_channel_order "${VFI_CHANNEL_ORDER}" \
   --num_inference_steps "${NUM_STEPS}" \
   --cfg_scale "${CFG_SCALE}" \
   --seed "${SEED}" \

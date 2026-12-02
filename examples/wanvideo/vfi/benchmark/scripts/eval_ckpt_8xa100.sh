@@ -77,7 +77,12 @@ NUM_STEPS="${NUM_STEPS:-50}"
 CFG_SCALE="${CFG_SCALE:-1.0}"
 SIGMA_SHIFT="${SIGMA_SHIFT:-5.0}"
 SEED="${SEED:-0}"
-VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-latent_first}"
+VFI_COND_MODE="${VFI_COND_MODE:-auto}"
+VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-auto}"
+VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-auto}"
+VFI_USE_MASK="${VFI_USE_MASK:-auto}"
+VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR:-}"
+VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH:-}"
 SKIP_EXISTING="${SKIP_EXISTING:-0}"
 PROFILE_FLOPS="${PROFILE_FLOPS:-0}"
 REPLACE_KEYFRAMES="${REPLACE_KEYFRAMES:-0}"
@@ -115,6 +120,17 @@ fi
 if [[ "${REPLACE_KEYFRAMES}" == "1" || "${REPLACE_KEYFRAMES,,}" == "true" ]]; then
   OPT_INFER_ARGS+=(--replace_keyframes)
 fi
+if [[ "${VFI_USE_MASK}" == "1" || "${VFI_USE_MASK,,}" == "true" ]]; then
+  OPT_INFER_ARGS+=(--vfi_use_mask)
+elif [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
+  OPT_INFER_ARGS+=(--no_vfi_mask)
+fi
+if [[ -n "${VFI_RIFE_REPO_DIR}" ]]; then
+  OPT_INFER_ARGS+=(--vfi_rife_repo_dir "${VFI_RIFE_REPO_DIR}")
+fi
+if [[ -n "${VFI_RIFE_CKPT_PATH}" ]]; then
+  OPT_INFER_ARGS+=(--vfi_rife_ckpt_path "${VFI_RIFE_CKPT_PATH}")
+fi
 
 OPT_EVAL_ARGS=()
 if [[ -n "${METRICS}" ]]; then
@@ -145,6 +161,8 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
     --vae_path "${VAE_PATH}" \
     --spatial_protocol "${PROTO}" \
     --height "${HEIGHT}" --width "${WIDTH}" \
+    --vfi_cond_mode "${VFI_COND_MODE}" \
+    --vfi_pre_interp_mode "${VFI_PRE_INTERP_MODE}" \
     --vfi_channel_order "${VFI_CHANNEL_ORDER}" \
     --num_inference_steps "${NUM_STEPS}" \
     --cfg_scale "${CFG_SCALE}" \

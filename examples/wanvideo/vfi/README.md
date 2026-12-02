@@ -2,7 +2,11 @@
 
 本目录基于 **Wan2.1-T2V-1.3B** 实现视频片段尺度的统一时空插帧（Video Frame Interpolation）：
 - **训推分辨率（480p）**：默认 `height=480, width=832`（Wan2.1 原生 480p 分辨率，16 整除，潜在空间尺寸 `60×104`，65 帧对应 DiT 序列长度仅 `26,520` tokens）。
-- **输入通道（36 通道）**：默认 `--vfi_channel_order latent_first`，按通道拼接为 `16` 通道带噪目标潜在表示 `latents` + `16` 通道时序对齐后的低帧率视频潜在表示 `z_cond`（17 帧经 VAE 编码为 $T=5$ 后，第 0 时间步不动、后 4 个时间步连续复制 4 份对齐至 $T=17$）+ `4` 通道关键帧相位掩码 `mask`（$t=0$ 为 `[1,1,1,1]`，$t \ge 1$ 为 `[0,0,0,1]`）。
+- **三种条件注入模式（`--vfi_cond_mode`）与 36/32 通道支持**：
+  - `repeat`（默认基线）：17 帧经 3D VAE 编码为 `T=5` 后，第 0 时间步不动、后 4 个时间步 `repeat_interleave(4)` 复制对齐至 `T=17`。
+  - `pre_interp`（方法 1：预插帧 + 3D VAE 编码，免复制）：17 帧先在像素/张量空间预插帧至 65 帧（`--vfi_pre_interp_mode {linear,nearest,zero,rife}`，默认 `linear`），再经 3D VAE 直接编码为 `T=17` 拼接。
+  - `framewise`（方法 2：并行逐帧 VAE 编码，免复制）：对 17 帧关键帧沿 Batch 分块独立做 `T=1` VAE 编码（支持 `tiled` 高分模式并自动释放缓存），直接产出 `T=17` 拼接。
+  - **通道配置**：默认 **36 通道**（`16` 通道带噪 `latents` + `16` 通道 `z_cond` + `4` 通道相位掩码 `mask`）；支持 `--no_vfi_mask`（或脚本环境变量 `VFI_USE_MASK=0`）切换为 **32 通道无掩码模式**（`16 + 16`）。训练时自动写入 `<output_path>/vfi_model_config.json`，`infer` 与 `benchmark` 默认以 `auto` 自动识别匹配。
 - **输出通道（16 通道）**：Flow Matching 速度场预测，解码还原 65 帧连续视频。
 - **固定文本特征预缓存**：训练默认启用固定插帧 Prompt 特征缓存，8 卡启动时仅由 Rank 0 计算一次 `(1, 512, 4096)` 的 `UMT5-XXL` 文本特征并落盘至 `<output_path>/fixed_prompt_context.pt`，随后全部 8 张 A100 直接加载 4MB 缓存特征而**完全无需加载约 9.5GB 的 UMT5 模型**；推理时亦自动检测并复用同目录下的 `fixed_prompt_context.pt`。
 
@@ -24,9 +28,28 @@
 
 ### 方式 A：`dit` 全量微调（推荐，DeepSpeed ZeRO-2，8× A100 单卡显存约 12–15 GB）
 ```bash
+# 1) 基线模式 (repeat: 17f 3D VAE -> repeat_interleave 对齐, 36ch)
 DATASET_BASE_PATH=/path/to/OpenVidHD/videos \
 DATASET_METADATA_PATH=/path/to/OpenVidHD/OpenVidHD.csv \
-OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_full \
+OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_full_repeat \
+bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
+
+# 2) 方法 1：像素预插帧 (17->65) + 3D VAE 直接拼接（VFI_PRE_INTERP_MODE 可选 linear / nearest / zero / rife）
+VFI_COND_MODE=pre_interp \
+VFI_PRE_INTERP_MODE=linear \
+DATASET_BASE_PATH=/path/to/OpenVidHD/videos \
+DATASET_METADATA_PATH=/path/to/OpenVidHD/OpenVidHD.csv \
+OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_full_preinterp_linear \
+bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
+
+# （可选 RIFE 光流预插帧：附加 VFI_PRE_INTERP_MODE=rife VFI_RIFE_REPO_DIR=/path/to/Practical-RIFE）
+# （可选无掩码 32 通道模式：附加 VFI_USE_MASK=0）
+
+# 3) 方法 2：17 帧并行逐帧 VAE 编码直接拼接 (framewise)
+VFI_COND_MODE=framewise \
+DATASET_BASE_PATH=/path/to/OpenVidHD/videos \
+DATASET_METADATA_PATH=/path/to/OpenVidHD/OpenVidHD.csv \
+OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_full_framewise \
 bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
 ```
 
