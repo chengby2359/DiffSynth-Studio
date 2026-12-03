@@ -93,6 +93,7 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
         max_retries: int = 10,
         decord_num_threads: int = 1,
         exclude_list_path: Optional[str] = None,
+        spatial_divisor: int = 16,
     ):
         super().__init__()
         if num_frames < vfi_stride + 1 or (num_frames - 1) % (4 * vfi_stride) != 0:
@@ -126,8 +127,8 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
             width=width,
             max_pixels=max_pixels,
             min_pixels=min_pixels,
-            height_division_factor=16,
-            width_division_factor=16,
+            height_division_factor=spatial_divisor,
+            width_division_factor=spatial_divisor,
         )
         self.cached_data_operator = LoadTorchPickle()
         self.video_paths: list[str] = []

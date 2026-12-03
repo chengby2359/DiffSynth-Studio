@@ -25,10 +25,12 @@ from diffsynth.models.wan_video_vfi import (
     VFI_PRE_INTERP_MODES,
     VFI_RIFEPreInterpolator,
     VFI_SUPPORTED_IN_DIMS,
+    discover_local_wan_asset,
     expand_wan_dit_for_vfi,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
     resolve_vfi_cond_config,
+    validate_vfi_vae_compatibility,
 )
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
@@ -59,7 +61,7 @@ from examples.wanvideo.vfi.infer_vfi import (
     save_video_silent,
 )
 
-NATIVE_METHODS = ("wan_vfi", "wan_vae_oracle", "wan_fun_inp", "linear", "nearest")
+NATIVE_METHODS = ("wan_vfi", "wan_vae_oracle", "wan2.2_vae_oracle", "wan_fun_inp", "linear", "nearest")
 
 
 def init_distributed(args) -> tuple[bool, int, int, int]:
@@ -165,12 +167,19 @@ def apply_resolved_wan_vfi_config(args) -> dict:
         vfi_pre_interp_mode=getattr(args, "vfi_pre_interp_mode", "auto"),
         vfi_use_mask=getattr(args, "vfi_use_mask", None),
         vfi_channel_order=getattr(args, "vfi_channel_order", "auto"),
+        base_dit_path=getattr(args, "base_dit_path", None),
+        base_model_id=getattr(args, "base_model_id", None),
+        vae_path=getattr(args, "vae_path", None),
     )
+    args.vfi_base_in_dim = resolved["base_in_dim"]
     args.vfi_in_dim = resolved["in_dim"]
     args.vfi_use_mask = resolved["vfi_use_mask"]
     args.vfi_cond_mode = resolved["vfi_cond_mode"]
     args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
     args.vfi_channel_order = resolved["vfi_channel_order"]
+    args.vfi_spatial_divisor = resolved["spatial_divisor"]
+    args.vfi_default_base_model_id = resolved["default_base_model_id"]
+    args.vfi_default_vae_filename = resolved["default_vae_filename"]
     return resolved
 
 
@@ -180,6 +189,14 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
     vram_kwargs = _build_vram_kwargs(args)
     cached_ctx = _resolve_vfi_prompt_cache(args, rank=rank)
     offline = is_offline_mode(args.offline)
+    base_in_dim = int(getattr(args, "vfi_base_in_dim", 16))
+    default_base_model_id = getattr(args, "vfi_default_base_model_id", "Wan-AI/Wan2.1-T2V-1.3B")
+    default_vae_filename = getattr(args, "vfi_default_vae_filename", "Wan2.1_VAE.pth")
+    effective_base_model_id = (
+        default_base_model_id
+        if (args.base_model_id == "Wan-AI/Wan2.1-T2V-1.3B" and base_in_dim == 48)
+        else args.base_model_id
+    )
 
     direct_vfi_ckpt = False
     if args.dit_checkpoint is not None:
@@ -193,42 +210,68 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
     cfgs = []
     if direct_vfi_ckpt:
         cfgs.append(ModelConfig(path=args.dit_checkpoint, **vram_kwargs))
-    elif args.base_dit_path is not None:
-        cfgs.append(ModelConfig(path=args.base_dit_path, **vram_kwargs))
     else:
-        if offline:
-            raise ValueError("Offline `wan_vfi` requires `--dit_checkpoint` (36ch/32ch) or `--base_dit_path`.")
-        cfgs.append(
-            ModelConfig(model_id=args.base_model_id, origin_file_pattern="diffusion_pytorch_model*.safetensors", **vram_kwargs)
-        )
+        effective_base_dit = args.base_dit_path or discover_local_wan_asset("base_dit", base_in_dim=base_in_dim)
+        if effective_base_dit is not None:
+            cfgs.append(ModelConfig(path=effective_base_dit, **vram_kwargs))
+        else:
+            if offline:
+                raise ValueError(
+                    f"Offline `wan_vfi` requires `--dit_checkpoint` ({VFI_SUPPORTED_IN_DIMS}ch) or `--base_dit_path`."
+                )
+            cfgs.append(
+                ModelConfig(
+                    model_id=effective_base_model_id,
+                    origin_file_pattern="diffusion_pytorch_model*.safetensors",
+                    **vram_kwargs,
+                )
+            )
 
     if cached_ctx is None:
-        if args.t5_path is not None:
-            cfgs.append(ModelConfig(path=args.t5_path, **vram_kwargs))
+        effective_t5 = args.t5_path or discover_local_wan_asset("t5", base_in_dim=base_in_dim)
+        if effective_t5 is not None:
+            cfgs.append(ModelConfig(path=effective_t5, **vram_kwargs))
         else:
             if offline:
                 raise ValueError(
                     "Offline `wan_vfi` without `fixed_prompt_context.pt` (or with `--cfg_scale != 1.0`) requires `--t5_path`."
                 )
             cfgs.append(
-                ModelConfig(model_id=args.base_model_id, origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth", **vram_kwargs)
+                ModelConfig(
+                    model_id=effective_base_model_id,
+                    origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth",
+                    **vram_kwargs,
+                )
             )
 
-    if args.vae_path is not None:
-        cfgs.append(ModelConfig(path=args.vae_path, **vram_kwargs))
+    effective_vae = args.vae_path or discover_local_wan_asset("vae", base_in_dim=base_in_dim)
+    if effective_vae is not None:
+        if rank == 0 and args.vae_path is None:
+            print(f"[BenchInfer] Auto-selected local VAE for {args.vfi_in_dim}ch VFI (z_dim={base_in_dim}): `{effective_vae}`")
+        cfgs.append(ModelConfig(path=effective_vae, **vram_kwargs))
     else:
         if offline:
-            raise ValueError("Offline `wan_vfi` requires `--vae_path` pointing to local `Wan2.1_VAE.pth`/`.safetensors`.")
-        cfgs.append(ModelConfig(model_id=args.base_model_id, origin_file_pattern="Wan2.1_VAE.pth", **vram_kwargs))
+            raise ValueError(
+                f"Offline `wan_vfi` ({args.vfi_in_dim}ch, z_dim={base_in_dim}) requires `--vae_path` pointing to local `{default_vae_filename}` / `.safetensors`."
+            )
+        cfgs.append(
+            ModelConfig(
+                model_id=effective_base_model_id,
+                origin_file_pattern=default_vae_filename,
+                **vram_kwargs,
+            )
+        )
 
     if cached_ctx is not None:
         tok_cfg = None
-    elif args.tokenizer_path is not None:
-        tok_cfg = ModelConfig(path=args.tokenizer_path)
     else:
-        if offline:
-            raise ValueError("Offline `wan_vfi` without prompt cache requires `--tokenizer_path`.")
-        tok_cfg = ModelConfig(model_id=args.base_model_id, origin_file_pattern="google/umt5-xxl/")
+        effective_tok = args.tokenizer_path or discover_local_wan_asset("tokenizer", base_in_dim=base_in_dim)
+        if effective_tok is not None:
+            tok_cfg = ModelConfig(path=effective_tok)
+        else:
+            if offline:
+                raise ValueError("Offline `wan_vfi` without prompt cache requires `--tokenizer_path`.")
+            tok_cfg = ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
 
     pipe = WanVideoPipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
@@ -237,6 +280,8 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
         tokenizer_config=tok_cfg,
         vram_limit=args.vram_limit,
     )
+    validate_vfi_vae_compatibility(pipe.vae, expected_base_in_dim=base_in_dim, vfi_in_dim=args.vfi_in_dim)
+
     if cached_ctx is not None:
         pipe.units = [
             WanVideoUnit_CachedPromptEmbedder(cached_ctx)
@@ -244,7 +289,7 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
             else u
             for u in pipe.units
         ]
-    expand_wan_dit_for_vfi(pipe.dit, in_dim=args.vfi_in_dim)
+    expand_wan_dit_for_vfi(pipe.dit, in_dim=args.vfi_in_dim, base_in_dim=base_in_dim)
     if args.dit_checkpoint is not None and not direct_vfi_ckpt:
         from diffsynth.core import load_state_dict
 
@@ -275,23 +320,38 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
     return pipe
 
 
-def build_wan_vae_oracle_pipeline(args) -> WanVideoPipeline:
+def build_wan_vae_oracle_pipeline(args, rank: int = 0) -> WanVideoPipeline:
     vram_kwargs = _build_vram_kwargs(args)
     offline = is_offline_mode(args.offline)
-    if args.vae_path is not None:
-        vae_cfg = ModelConfig(path=args.vae_path, **vram_kwargs)
+    is_wan22 = args.method == "wan2.2_vae_oracle"
+    oracle_base_in_dim = 48 if is_wan22 else 16
+    default_vae_filename = "Wan2.2_VAE.pth" if is_wan22 else "Wan2.1_VAE.pth"
+    default_model_id = "Wan-AI/Wan2.2-TI2V-5B" if is_wan22 else args.base_model_id
+
+    effective_vae = args.vae_path or discover_local_wan_asset("vae", base_in_dim=oracle_base_in_dim)
+    if effective_vae is not None:
+        if rank == 0 and args.vae_path is None:
+            print(f"[BenchInfer] Auto-selected local VAE for `{args.method}`: `{effective_vae}`")
+        vae_cfg = ModelConfig(path=effective_vae, **vram_kwargs)
     else:
         if offline:
-            raise ValueError("Offline `wan_vae_oracle` requires `--vae_path`.")
-        vae_cfg = ModelConfig(model_id=args.base_model_id, origin_file_pattern="Wan2.1_VAE.pth", **vram_kwargs)
+            raise ValueError(
+                f"Offline `{args.method}` requires `--vae_path` pointing to local `{default_vae_filename}` / `.safetensors`."
+            )
+        vae_cfg = ModelConfig(model_id=default_model_id, origin_file_pattern=default_vae_filename, **vram_kwargs)
 
-    return WanVideoPipeline.from_pretrained(
+    pipe = WanVideoPipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
         device=args.device,
         model_configs=[vae_cfg],
         tokenizer_config=None,
         vram_limit=args.vram_limit,
     )
+    if is_wan22 and pipe.vae is not None and int(getattr(pipe.vae, "z_dim", 16)) != 48:
+        raise ValueError(
+            f"`wan2.2_vae_oracle` requires Wan2.2 VAE (`WanVideoVAE38`, z_dim=48), but loaded z_dim={pipe.vae.z_dim}."
+        )
+    return pipe
 
 
 def build_wan_fun_inp_pipeline(args) -> WanVideoPipeline:
@@ -570,13 +630,15 @@ def execute_single_clip_method(
         )
         return preds, 0, {}
 
-    if args.method == "wan_vae_oracle":
-        padded_gt, pads = pad_frames_for_divisor(eval_gt_frames, divisor=16)
+    spatial_divisor = int(getattr(pipe, "height_division_factor", 16)) if pipe is not None else 16
+
+    if args.method in ("wan_vae_oracle", "wan2.2_vae_oracle"):
+        padded_gt, pads = pad_frames_for_divisor(eval_gt_frames, divisor=spatial_divisor)
         pred_pad, nfe, stage = _run_wan_vae_oracle_on_padded(pipe, padded_gt, args)
         return unpad_frames(pred_pad, pads), nfe, stage
 
     keyframes = extract_input_keyframes(eval_gt_frames, task.keyframe_positions)
-    padded_kf, pads = pad_frames_for_divisor(keyframes, divisor=16)
+    padded_kf, pads = pad_frames_for_divisor(keyframes, divisor=spatial_divisor)
 
     if args.method == "wan_vfi":
         pred_pad, nfe, stage = _run_wan_vfi_on_padded(
@@ -700,7 +762,10 @@ def main():
         vfi_desc = ""
         if args.method == "wan_vfi":
             pre_desc = f"({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
-            vfi_desc = f" | VFI Cond: `{args.vfi_cond_mode}{pre_desc}` ({args.vfi_in_dim}ch)"
+            vfi_desc = (
+                f" | VFI Cond: `{args.vfi_cond_mode}{pre_desc}` "
+                f"({args.vfi_in_dim}ch, base={args.vfi_base_in_dim}ch, divisor={args.vfi_spatial_divisor})"
+            )
         print(
             f"[BenchInfer] Manifest: `{manifest.name}` ({len(all_clips)} clips, {manifest.interp_factor}x) | "
             f"Protocol: `{args.spatial_protocol}` | Method: `{method_tag}`{vfi_desc} | GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"
@@ -716,8 +781,8 @@ def main():
     if needs_infer:
         if args.method == "wan_vfi":
             pipe = build_wan_vfi_pipeline(args, rank=rank)
-        elif args.method == "wan_vae_oracle":
-            pipe = build_wan_vae_oracle_pipeline(args)
+        elif args.method in ("wan_vae_oracle", "wan2.2_vae_oracle"):
+            pipe = build_wan_vae_oracle_pipeline(args, rank=rank)
         elif args.method == "wan_fun_inp":
             pipe = build_wan_fun_inp_pipeline(args)
 
@@ -835,7 +900,13 @@ def main():
             "offline": is_offline_mode(args.offline),
             "dit_checkpoint": args.dit_checkpoint,
             "lora_checkpoint": args.lora_checkpoint,
+            "vfi_base_in_dim": getattr(args, "vfi_base_in_dim", None) if args.method == "wan_vfi" else None,
             "vfi_in_dim": getattr(args, "vfi_in_dim", None) if args.method == "wan_vfi" else None,
+            "vae_z_dim": (
+                int(getattr(pipe.vae, "z_dim", 16))
+                if (pipe is not None and getattr(pipe, "vae", None) is not None)
+                else (48 if args.method == "wan2.2_vae_oracle" else (16 if args.method == "wan_vae_oracle" else getattr(args, "vfi_base_in_dim", None)))
+            ),
             "vfi_cond_mode": getattr(args, "vfi_cond_mode", None) if args.method == "wan_vfi" else None,
             "vfi_pre_interp_mode": (
                 args.vfi_pre_interp_mode

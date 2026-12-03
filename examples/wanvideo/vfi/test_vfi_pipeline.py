@@ -41,14 +41,17 @@ from diffsynth.models.wan_video_vfi import (
     assemble_vfi_condition_y,
     build_vfi_condition_y,
     build_vfi_phase_mask,
+    compute_vfi_in_dim,
     encode_vfi_keyframes_framewise,
     expand_wan_dit_for_vfi,
+    infer_vfi_channel_spec,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
     pre_interpolate_vfi_pixel,
     resolve_vfi_cond_config,
     save_cached_prompt_context,
     save_vfi_model_config,
+    validate_vfi_vae_compatibility,
 )
 from diffsynth.models.wan_video_vae import VideoVAE_, WanVideoVAE
 from diffsynth.pipelines.wan_video import (
@@ -68,6 +71,7 @@ from infer_vfi import (
     evaluate_vfi_predictions,
     extract_ckpt_step_tag,
     format_latency_brief,
+    pad_frames_to_divisor,
     pad_frames_to_multiple_of_16,
     resolve_max_input_frames,
     summarize_dataset_metrics,
@@ -112,7 +116,7 @@ def test_latent_alignment_and_phase_mask_480p():
 
 
 def test_registered_model_hash():
-    print("[Test 2] Verifying 36-channel & 32-channel Wan2.1-VFI-1.3B model_hash in MODEL_CONFIGS...")
+    print("[Test 2] Verifying Wan2.1-VFI-1.3B (36/32ch) & Wan2.2-TI2V-5B (100/96ch) model_hash in MODEL_CONFIGS...")
     for target_in_dim in (36, 32):
         with torch.device("meta"):
             dit_vfi = WanModel(
@@ -132,17 +136,45 @@ def test_registered_model_hash():
             )
         computed_hash = hash_state_dict_keys(dit_vfi.state_dict(), with_shape=True)
         matched = [cfg for cfg in MODEL_CONFIGS if cfg["model_hash"] == computed_hash]
-        assert len(matched) == 1, f"Expected 1 config matching {target_in_dim}ch hash {computed_hash}, found {len(matched)}"
+        assert len(matched) == 1, f"Expected 1 config matching Wan2.1 {target_in_dim}ch hash {computed_hash}, found {len(matched)}"
         assert matched[0]["extra_kwargs"]["in_dim"] == target_in_dim
         assert matched[0]["extra_kwargs"]["out_dim"] == 16
-        print(f"  -> Verified {target_in_dim}-ch model_hash = {computed_hash}")
+        print(f"  -> Verified Wan2.1 {target_in_dim}-ch model_hash = {computed_hash}")
+
+    for target_in_dim in (100, 96):
+        with torch.device("meta"):
+            dit_vfi_5b = WanModel(
+                has_image_input=False,
+                patch_size=[1, 2, 2],
+                in_dim=target_in_dim,
+                dim=3072,
+                ffn_dim=14336,
+                freq_dim=256,
+                text_dim=4096,
+                out_dim=48,
+                num_heads=24,
+                num_layers=30,
+                eps=1e-6,
+                seperated_timestep=True,
+                require_clip_embedding=False,
+                require_vae_embedding=True,
+                fuse_vae_embedding_in_latents=False,
+            )
+        computed_hash = hash_state_dict_keys(dit_vfi_5b.state_dict(), with_shape=True)
+        matched = [cfg for cfg in MODEL_CONFIGS if cfg["model_hash"] == computed_hash]
+        assert len(matched) == 1, f"Expected 1 config matching Wan2.2-5B {target_in_dim}ch hash {computed_hash}, found {len(matched)}"
+        assert matched[0]["extra_kwargs"]["in_dim"] == target_in_dim
+        assert matched[0]["extra_kwargs"]["out_dim"] == 48
+        assert matched[0]["extra_kwargs"]["require_vae_embedding"] is True
+        assert matched[0]["extra_kwargs"]["fuse_vae_embedding_in_latents"] is False
+        print(f"  -> Verified Wan2.2-TI2V-5B {target_in_dim}-ch model_hash = {computed_hash}")
 
 
-def _make_mini_wan_dit(in_dim=16):
+def _make_mini_wan_dit(in_dim=16, out_dim=16, seperated_timestep=False, fuse_vae_embedding_in_latents=False, require_vae_embedding=True):
     # WanModel 3D RoPE (`precompute_freqs_cis_3d`) splits `head_dim` into
     # (head_dim - 2 * (head_dim // 3), head_dim // 3, head_dim // 3),
     # so `head_dim // 3` must be even (e.g., head_dim=24 -> 8+8+8, matching
-    # real Wan2.1-1.3B where head_dim=128 -> 44+42+42).
+    # real Wan2.1-1.3B & Wan2.2-5B where head_dim=128 -> 44+42+42).
     return WanModel(
         has_image_input=False,
         patch_size=(1, 2, 2),
@@ -151,10 +183,14 @@ def _make_mini_wan_dit(in_dim=16):
         ffn_dim=192,
         freq_dim=32,
         text_dim=64,
-        out_dim=16,
+        out_dim=out_dim,
         num_heads=4,
         num_layers=2,
         eps=1e-6,
+        seperated_timestep=seperated_timestep,
+        require_clip_embedding=False,
+        require_vae_embedding=require_vae_embedding,
+        fuse_vae_embedding_in_latents=fuse_vae_embedding_in_latents,
     )
 
 
@@ -645,6 +681,177 @@ def test_pre_interp_framewise_32ch_and_config_autoresolve():
     print("  -> Passed!")
 
 
+def test_wan22_ti2v_5b_100ch_and_96ch_vfi():
+    print("[Test 7] Verifying Wan2.2-TI2V-5B 100ch/96ch VFI (48ch latents, repeat+latent_first, auto-resolve, VAE guard, divisor=32)...")
+    torch.manual_seed(7)
+
+    # 1) Channel spec helpers
+    assert infer_vfi_channel_spec(100) == (48, True)
+    assert infer_vfi_channel_spec(96) == (48, False)
+    assert compute_vfi_in_dim(48, use_mask=True) == 100
+    assert compute_vfi_in_dim(48, use_mask=False) == 96
+
+    # 2) 480p Wan2.2 VAE38 latent shape: 480 // 16 = 30, 832 // 16 = 52
+    h_5b, w_5b = 480 // 16, 832 // 16
+    z_low_48 = torch.randn(1, 48, 5, h_5b, w_5b)
+    y_52 = build_vfi_condition_y(z_low_48, vfi_stride=4, channel_order="latent_first", use_mask=True)
+    assert y_52.shape == (1, 52, 17, 30, 52), f"Unexpected 5B condition shape: {y_52.shape}"
+    assert torch.equal(y_52[:, :48, 0], z_low_48[:, :, 0])
+    assert torch.equal(y_52[:, 48:, 0], torch.ones(1, 4, 30, 52))
+    expected_rest_mask = torch.tensor([0.0, 0.0, 0.0, 1.0]).view(1, 4, 1, 1, 1).expand(1, 4, 16, 30, 52)
+    assert torch.equal(y_52[:, 48:, 1:], expected_rest_mask)
+
+    y_48 = build_vfi_condition_y(z_low_48, vfi_stride=4, channel_order="latent_first", use_mask=False)
+    assert y_48.shape == (1, 48, 17, 30, 52)
+
+    # 3) DiT 48 -> 100 & 48 -> 96 zero-init step-0 equivalence + Full & LoRA gradient flow
+    dit_48 = _make_mini_wan_dit(
+        in_dim=48,
+        out_dim=48,
+        seperated_timestep=True,
+        require_vae_embedding=False,
+        fuse_vae_embedding_in_latents=True,
+    ).eval()
+    dit_100 = copy.deepcopy(dit_48)
+    expand_wan_dit_for_vfi(dit_100, in_dim=100)
+    dit_100.eval()
+    assert dit_100.in_dim == 100
+    assert dit_100.require_vae_embedding is True
+    assert dit_100.require_clip_embedding is False
+    assert dit_100.fuse_vae_embedding_in_latents is False
+
+    dit_96 = copy.deepcopy(dit_48)
+    expand_wan_dit_for_vfi(dit_96, in_dim=96)
+    dit_96.eval()
+    assert dit_96.in_dim == 96
+
+    latents_48 = torch.randn(1, 48, 17, 8, 8)
+    z_low_small = torch.randn(1, 48, 5, 8, 8)
+    y_52_small = build_vfi_condition_y(z_low_small, vfi_stride=4, channel_order="latent_first", use_mask=True)
+    y_48_small = build_vfi_condition_y(z_low_small, vfi_stride=4, channel_order="latent_first", use_mask=False)
+    context = torch.randn(1, 8, 64)
+    timestep = torch.tensor([500.0])
+
+    with torch.no_grad():
+        out_48 = model_fn_wan_video(dit=dit_48, latents=latents_48, timestep=timestep, context=context, y=None)
+        out_100 = model_fn_wan_video(dit=dit_100, latents=latents_48, timestep=timestep, context=context, y=y_52_small)
+        out_96 = model_fn_wan_video(dit=dit_96, latents=latents_48, timestep=timestep, context=context, y=y_48_small)
+    assert out_100.shape == (1, 48, 17, 8, 8)
+    assert out_96.shape == (1, 48, 17, 8, 8)
+    assert (out_48 - out_100).abs().max().item() < 1e-6
+    assert (out_48 - out_96).abs().max().item() < 1e-6
+
+    # Full training gradient check for 100-channel DiT
+    pipe_5b = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_5b.scheduler.set_timesteps(1000, training=True)
+    pipe_5b.dit = copy.deepcopy(dit_100).train()
+    pipe_5b.dit.requires_grad_(True)
+    loss_5b = FlowMatchSFTLoss(
+        pipe_5b,
+        input_latents=torch.randn(1, 48, 17, 8, 8),
+        y=y_52_small,
+        context=context,
+        use_gradient_checkpointing=True,
+        use_gradient_checkpointing_offload=False,
+    )
+    assert torch.isfinite(loss_5b).item()
+    loss_5b.backward()
+    assert pipe_5b.dit.patch_embedding.weight.grad[:, 48:96].abs().sum().item() > 0.0
+    assert pipe_5b.dit.patch_embedding.weight.grad[:, 96:100].abs().sum().item() > 0.0
+
+    # LoRA + 100ch patch_embedding save & reload check
+    from diffsynth.diffusion import DiffusionTrainingModule
+    from safetensors.torch import save_file
+
+    tm100 = DiffusionTrainingModule()
+    pipe_lora = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_lora.scheduler.set_timesteps(1000, training=True)
+    pipe_lora.dit = copy.deepcopy(dit_100)
+    tm100.pipe = pipe_lora
+    tm100.switch_pipe_to_training_mode(
+        pipe_lora, trainable_models=None, lora_base_model="dit", lora_target_modules="q,k,v,o", lora_rank=4
+    )
+    pipe_lora.dit.patch_embedding.requires_grad_(True)
+    opt100 = torch.optim.AdamW(tm100.trainable_modules(), lr=1e-3)
+    loss_lora = FlowMatchSFTLoss(
+        pipe_lora,
+        input_latents=torch.randn(1, 48, 17, 8, 8),
+        y=y_52_small,
+        context=context,
+        use_gradient_checkpointing=True,
+        use_gradient_checkpointing_offload=False,
+    )
+    loss_lora.backward()
+    opt100.step()
+    sd100_lora = tm100.export_trainable_state_dict(tm100.state_dict(), remove_prefix="pipe.dit.")
+
+    pipe_reload = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_reload.dit = copy.deepcopy(dit_48)
+    load_vfi_lora_and_patch_embedding(pipe_reload, checkpoint=sd100_lora, alpha=1.0, in_dim=None, verbose=0)
+    assert pipe_reload.dit.in_dim == 100
+    pipe_lora.dit.eval()
+    pipe_reload.dit.eval()
+    with torch.no_grad():
+        p_orig = model_fn_wan_video(dit=pipe_lora.dit, latents=latents_48, timestep=timestep, context=context, y=y_52_small)
+        p_rel = model_fn_wan_video(dit=pipe_reload.dit, latents=latents_48, timestep=timestep, context=context, y=y_52_small)
+    assert (p_orig - p_rel).abs().max().item() < 1e-5
+
+    # 4) Auto-resolution of 100ch / 96ch full DiT checkpoints without needing `vfi_model_config.json`
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ckpt_100 = os.path.join(tmpdir, "step-5000.safetensors")
+        save_file({k: v.contiguous() for k, v in dit_100.state_dict().items()}, ckpt_100)
+        cfg_100 = resolve_vfi_cond_config(dit_checkpoint=ckpt_100)
+        assert cfg_100["base_in_dim"] == 48
+        assert cfg_100["in_dim"] == 100
+        assert cfg_100["vfi_use_mask"] is True
+        assert cfg_100["vfi_cond_mode"] == "repeat"
+        assert cfg_100["vfi_channel_order"] == "latent_first"
+        assert cfg_100["is_direct_vfi_ckpt"] is True
+        assert cfg_100["spatial_divisor"] == 32
+        assert cfg_100["default_base_model_id"] == "Wan-AI/Wan2.2-TI2V-5B"
+        assert cfg_100["default_vae_filename"] == "Wan2.2_VAE.pth"
+
+        # Explicit conflict (`vfi_use_mask=False` vs 100ch checkpoint) must raise ValueError
+        raised_conflict = False
+        try:
+            resolve_vfi_cond_config(dit_checkpoint=ckpt_100, vfi_use_mask=False)
+        except ValueError:
+            raised_conflict = True
+        assert raised_conflict, "Expected ValueError when `--no_vfi_mask` conflicts with 100ch checkpoint!"
+
+        ckpt_96 = os.path.join(tmpdir, "step-5000-maskless.safetensors")
+        save_file({k: v.contiguous() for k, v in dit_96.state_dict().items()}, ckpt_96)
+        cfg_96 = resolve_vfi_cond_config(dit_checkpoint=ckpt_96)
+        assert cfg_96["base_in_dim"] == 48
+        assert cfg_96["in_dim"] == 96
+        assert cfg_96["vfi_use_mask"] is False
+        assert cfg_96["spatial_divisor"] == 32
+
+    # 5) VAE z_dim compatibility guardrail
+    class _StubVAE:
+        def __init__(self, z_dim):
+            self.z_dim = z_dim
+
+    validate_vfi_vae_compatibility(_StubVAE(48), expected_base_in_dim=48, vfi_in_dim=100)
+    validate_vfi_vae_compatibility(_StubVAE(16), expected_base_in_dim=16, vfi_in_dim=36)
+    raised_vae = False
+    try:
+        validate_vfi_vae_compatibility(_StubVAE(16), expected_base_in_dim=48, vfi_in_dim=100)
+    except ValueError:
+        raised_vae = True
+    assert raised_vae, "Expected ValueError when Wan2.1 VAE (z_dim=16) is paired with 100ch Wan2.2-5B DiT!"
+
+    # 6) Divisor-32 reversible padding (e.g. 720x1280 -> 736x1280 -> 720x1280)
+    rng = np.random.default_rng(77)
+    hd_frame = Image.fromarray(rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8))
+    padded_32, pads_32 = pad_frames_to_divisor([hd_frame], divisor=32)
+    assert padded_32[0].size == (1280, 736)
+    unpadded_32 = unpad_frames(padded_32, pads_32)
+    assert unpadded_32[0].size == (1280, 720)
+    assert np.array_equal(np.asarray(hd_frame), np.asarray(unpadded_32[0]))
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -652,4 +859,5 @@ if __name__ == "__main__":
     test_fixed_prompt_cache_and_480p_dataset()
     test_folder_discovery_sharding_and_comparison_export()
     test_pre_interp_framewise_32ch_and_config_autoresolve()
-    print("\nAll VFI 480p, condition injection modes (repeat/pre_interp/framewise, 36ch/32ch) & multi-GPU tests passed!")
+    test_wan22_ti2v_5b_100ch_and_96ch_vfi()
+    print("\nAll VFI 480p (Wan2.1 36/32ch & Wan2.2-TI2V-5B 100/96ch), condition modes & multi-GPU tests passed!")

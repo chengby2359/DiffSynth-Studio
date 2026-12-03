@@ -107,6 +107,19 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
         )
         self.assertEqual(cropped_480p[0].size, (832, 480))
 
+        # Divisor-32 reversible padding (Wan2.2-TI2V-5B / WanVideoVAE38): 720x1280 -> 736x1280 -> 720x1280
+        raw_720p = [Image.fromarray(rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8)) for _ in range(2)]
+        padded_32, pads_32 = pad_frames_for_divisor(raw_720p, divisor=32)
+        self.assertEqual(padded_32[0].size, (1280, 736))
+        restored_720p = unpad_frames(padded_32, pads_32)
+        self.assertEqual(restored_720p[0].size, (1280, 720))
+        self.assertTrue(np.array_equal(np.asarray(raw_720p[0]), np.asarray(restored_720p[0])))
+
+        # Verify `wan2.2_vae_oracle` is registered as a first-class native method
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import NATIVE_METHODS
+
+        self.assertIn("wan2.2_vae_oracle", NATIVE_METHODS)
+
     def test_03_tier1_dataset_manifest_builders(self):
         with tempfile.TemporaryDirectory() as tmp:
             # 1) Synthetic DAVIS-2017 layout

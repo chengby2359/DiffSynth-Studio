@@ -7,10 +7,12 @@
 ## 1. 当前活跃方案快照（Active Baseline v1 — 待持续迭代优化）
 
 ### 1.1 模型与条件注入设计（Baseline v1 与多模式消融架构）
-- **基模与通道扩展（支持 36 通道默认含掩码 & 32 通道无掩码切换）**：
-  - **36 通道默认模式（`vfi_use_mask=True`）**：基于 `Wan2.1-T2V-1.3B` 将 DiT 输入卷积 `patch_embedding` 从 `16` 通道扩展为 `36` 通道（`[latents_noisy(16), z_cond(16), mask(4)]`），注册 `model_hash = "ea08c104f85e252bd022a7701d9d84d5"`。
-  - **32 通道无掩码模式（`--no_vfi_mask` / `vfi_use_mask=False`）**：仅拼接 `[latents_noisy(16), z_cond(16)]`（去掉 4 通道相位掩码），注册 `model_hash = "f827244a60bce15ae10736f8a9a555b2"`。
-  - 两种通道模式下新增通道权重均采用零初始化以保证第 0 步与基础 T2V 完全等价，输出仍为 `16` 通道 Flow Matching 速度场。
+- **基模与通道扩展（支持 `Wan2.1-T2V-1.3B` 36/32ch 与 `Wan2.2-TI2V-5B` 100/96ch）**：
+  - **`Wan2.1-T2V-1.3B` 36 通道默认模式（`vfi_use_mask=True`）**：将 DiT 输入卷积 `patch_embedding` 从 `16` 通道扩展为 `36` 通道（`[latents_noisy(16), z_cond(16), mask(4)]`），注册 `model_hash = "ea08c104f85e252bd022a7701d9d84d5"`，配套 `Wan2.1_VAE`（`z_dim=16`, `upsampling_factor=8`, 空间整除粒度 `16`）。
+  - **`Wan2.1-T2V-1.3B` 32 通道无掩码模式（`--no_vfi_mask` / `vfi_use_mask=False`）**：仅拼接 `[latents_noisy(16), z_cond(16)]`，注册 `model_hash = "f827244a60bce15ae10736f8a9a555b2"`。
+  - **`Wan2.2-TI2V-5B` 100 通道含掩码模式（`vfi_use_mask=True`）**：将 5B DiT 输入卷积 `patch_embedding` 从 `48` 通道扩展为 `100` 通道（`[latents_noisy(48), z_cond(48), mask(4)]`，`require_vae_embedding=True`, `fuse_vae_embedding_in_latents=False`），输出 `48` 通道，注册 `model_hash = "e1152dffccb2a7a3872ef0d01f3fc8d5"`；配套 `Wan2.2_VAE`（`WanVideoVAE38`, $4\times 16\times 16$ 压缩，`z_dim=48`, `upsampling_factor=16`, 空间整除粒度 `32`，480p 65 帧潜在空间 `30×52`、DiT token 序列长度仅 `6,630`）。
+  - **`Wan2.2-TI2V-5B` 96 通道无掩码模式（`--no_vfi_mask` / `vfi_use_mask=False`）**：仅拼接 `[latents_noisy(48), z_cond(48)]`，注册 `model_hash = "0a1f4a8aab4574e0ec37f3383dac4157"`。
+  - 上述所有通道模式下新增通道权重均采用零初始化以保证第 0 步与基础模型完全等价；`resolve_vfi_cond_config` 自动按 Checkpoint `patch_embedding` 通道数匹配 `Wan2.1_VAE` / `Wan2.2_VAE`、空间整除粒度（`16` vs `32`）并强校验 `pipe.vae.z_dim`。
 - **三种条件注入模式（`--vfi_cond_mode`）**：
   1. **`repeat`（Baseline v1 默认）**：17 帧低帧率视频经 3D VAE 编码为 `T_low=5`；`align_low_fps_latents` 保留第 `0` 个时间步不动，将第 `1..4` 个时间步沿时间维 `repeat_interleave(4)` 复制 4 份对齐至 `T=17`。
   2. **`pre_interp`（方法 1：像素空间预插帧 + 3D VAE 编码，免复制）**：17 帧先在像素/张量空间预插帧至 65 帧，再经 Wan 3D VAE 一次性编码为 `(B, 16, 17, h, w)` 直接拼接（与 GT 潜在表征完全同构，编码结束后自动 `clear_cache()`）；支持四种预插帧算子 `--vfi_pre_interp_mode`：`linear`（默认，GPU 向量化线性混合）、`nearest`（最近邻保持，零双影对照）、`zero`（关键帧原值保留、中间帧填零）、`rife`（冻结轻量光流 `Practical-RIFE` 批量预插帧）。
@@ -35,9 +37,9 @@
 
 | 模块路径 | 当前职责 |
 | :--- | :--- |
-| `diffsynth/models/wan_video_vfi.py` | 三种条件构造（`repeat` / `pre_interp` [`linear`/`nearest`/`zero`/`rife`] / 并行分块 `framewise`）、4ch 相位掩码、DiT `16->36/32` 通道扩展、`vfi_model_config.json` 自动解析、固定 Prompt 缓存读写 |
+| `diffsynth/models/wan_video_vfi.py` | 三种条件构造（`repeat` / `pre_interp` [`linear`/`nearest`/`zero`/`rife`] / 并行分块 `framewise`）、4ch 相位掩码、DiT `16->36/32` & `48->100/96` 通道扩展、`vfi_model_config.json` 与本地离线模型自动解析、VAE 通道一致性校验、固定 Prompt 缓存读写 |
 | `diffsynth/models/wan_video_dit.py` | `WanModel.forward` 支持当 `y is not None and require_vae_embedding` 时沿通道拼接条件 `y` |
-| `diffsynth/configs/model_configs.py` | 注册 36 通道与 32 通道无掩码 `Wan2.1-VFI-1.3B` 模型配置与 `model_hash` |
+| `diffsynth/configs/model_configs.py` | 注册 `Wan2.1-VFI-1.3B`（36/32ch）与 `Wan2.2-VFI-TI2V-5B`（100/96ch）模型配置与 `model_hash` |
 | `diffsynth/pipelines/wan_video.py` | `WanVideoUnit_VFIShapeInitializer`、`WanVideoUnit_VFIEmbedder`（支持三种 `vfi_cond_mode` 与 36/32ch）及 `timing_stats` 分阶段 CUDA 同步计时 |
 | `examples/wanvideo/vfi/dataset.py` | `OpenVidHDVFIDataset`（480p 中心裁剪缩放、窗口锁定 `[start_frame, end_frame]` 与多步长 `sample_stride`、多源 `video`/`frame_dir` 混合加载、防泄漏黑名单校验、8 卡 CoW 紧凑数组优化） |
 | `examples/wanvideo/vfi/train_vfi.py` | `WanVFITrainingModule`、Rank-0 Prompt 预缓存、`--exclude_videos_txt` 防泄漏、`--use_manifest_weights` 加权采样、Full / LoRA 训练入口 |
@@ -63,6 +65,7 @@
 - **2026-12-01 — 免特征复制条件注入对比方案（`pre_interp` & `framewise` + 36/32 通道支持）落地**：打通 `Pipeline`、`train_vfi.py`、`infer_vfi.py`、`benchmark/run_benchmark_infer.py` 及 8× A100 脚本的三种条件注入对照体系：（1）17→65 像素空间预插帧（内置 `linear`/`nearest`/`zero`/`rife`）后经 3D VAE 编码直接拼接；（2）17 帧沿 Batch 并行分块单帧 VAE 编码（含 `tiled` 兼容与 `_enc_feat_map` 显存清理）直接拼接；（3）支持 `--no_vfi_mask` 切换 32 通道无掩码架构及 `vfi_model_config.json` 训推自动匹配。
 - **2026-12-02 — 科研级数据质量量化、OpenVidHD 多级精选与多源/合成数据 Pipeline（`data_curation/`）落地**：针对随机采样 65 帧存在的镜头切变、3:2 重复帧、匀速刚性平移低增益与 24fps 快门模糊四大瓶颈，构建完整数据工程体系：（1）建立含硬门控（硬切/重复帧/免 OCR 台标字幕黑边）与软排序（Sobel 锐度、模糊比、仿射相机流剥离前景残差 `flow_residual_p95`、拉格朗日轨迹非线性加速度 `flow_nonlinearity`、线性插值信息增益）的六维量化指标，集成离线安全 `SEA-RAFT`（`iters=4` 极速高精度 + 原生 Mixture-of-Laplace 遮挡不确定性热力图）；（2）实现 8× A100 单遍融合流式扫描 `score_openvidhd.py`（支持断点续跑、`>=48fps` 自动挖掘 `stride=2` 及 `--max_source_videos` 2 分钟 Pilot 测试）与三档预设构建器 `build_curated_manifest.py`（严格嵌套 `ablation_50k ⊂ main_100k` + 零 Easy 高锐度 `anneal_20k` + 分桶香农熵审计）；（3）提供开源高帧率库接入器 `ingest_external_datasets.py`（`X-TRAIN`/`BVI-DVC`/`SportsSloMo`/`Inter4K` 多步长扩展 + 64-bit dHash 防泄漏）与 2.5D 多层视差遮挡合成器 `synthesize_parallax_vfi.py`，并升级 `OpenVidHDVFIDataset` 支持窗口锁定与多源 `video`/`frame_dir` 混合训练。
 - **2026-12-03 — RIFE v4.25/v4.26 适配加固 & 对比预览视频增强落地**：修复 `rife_adapter.py` 与 `VFI_RIFEPreInterpolator` 在 Practical-RIFE v4.25/v4.26 上的 128 整除 padding、外部任意目录 `train_log` 动态绑定、PyTorch 2.6+ `torch.load` 及非 `cuda:0` 设备隔离；为 `ExternalVFIAdapter`（`base_adapter.py`）补齐 `--save_preview_videos` / `--preview_fps`，并新增独立离线预览工具 `examples/wanvideo/vfi/benchmark/render_previews.py`（支持从已有 `predictions/` 补建单方法三联屏或多方法横排/网格带标签同屏对比视频）。
+- **2026-12-03 — `Wan2.2-TI2V-5B`（100ch/96ch）VFI 与 `wan2.2_vae_oracle` 上界锚点支持落地**：在 `model_configs.py` 注册 100ch（`e1152dffccb2a7a3872ef0d01f3fc8d5`）与 96ch（`0a1f4a8aab4574e0ec37f3383dac4157`）`Wan2.2-TI2V-5B` 模型哈希；泛化 `wan_video_vfi.py`、`infer_vfi.py`、`train_vfi.py`、`dataset.py`、`run_benchmark_infer.py` 及 `eval_ckpt_8xa100.sh`，实现 16/48 潜通道自动识别、`Wan2.2_VAE`（`WanVideoVAE38`）离线自动匹配与错配拦截、动态空间整除粒度（`32` vs `16`），并在评测脚本中支持评测 96/100ch Checkpoint 时自动补跑 `wan2.2_vae_oracle` 同步合入统一排行榜。
 
 ---
 
@@ -83,6 +86,8 @@
 | 2026-12-01 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `wan_vfi_112620_step30000` (Baseline v1) | Full ZeRO-2 / `step-30000` | `23.29` / `0.6774` | `0.1339` / `0.1720` | `30.17` / `118.52` (`16f: 161.44`) | `67.642s` (`1040.7ms/f`, NFE=50) / `6.97 GiB` | 仍未收敛饱和；`FVD(full)` 领先 `rife` 45.6%、领先 `gimm_vfi` 59.3%，`JumpRatio=1.000`；短板为 `PSNR/LPIPS/FloLPIPS/FID` 落后 `rife`、`PSNR(key)=27.41` 距 VAE 上限差 `2.24 dB`，且 50 步 DiT 占时约 92% |
 | 2026-12-03 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `wan_vfi_120120_step10000` (Baseline v1 LoRA) | LoRA r64 + `patch_embedding` / `step-10000` | `22.00` / `0.6201` | `0.1691` / `0.2072` | `38.17` / `203.64` (`16f: 265.22`) | `146.917s*` (`2260.3ms/f`, NFE=50) / `6.99 GiB` | 同步数全面落后 Full（`PSNR(key)=23.85` 低 `2.58 dB`），`WinRate=62.5% (10W/6L)`；`*E2E` 受同机争抢污染 |
 | 2026-12-03 | `davis_val_480p_65f_4x` (16 clips) / `resize_crop_480p` | `wan_vfi_120120_step16000` (Baseline v1 LoRA) | LoRA r64 + `patch_embedding` / `step-16000` | `22.21` / `0.6314` | `0.1663` / `0.2048` | `37.15` / `189.58` (`16f: 249.36`) | `102.384s*` (`1575.1ms/f`, NFE=50) / `6.99 GiB` | 相比 Full@16k 差距进一步扩大（PSNR `-0.80 dB`、LPIPS `+0.0236`、FVD `+59.0`、`PSNR(key)=24.34` 低 `2.63 dB`）；因 VFI 需重构 36ch→16ch 通路，低秩瓶颈+冻结 `head/modulation` 容量天花板过低，**结论：1.3B 底座正式路线弃用 LoRA，全面采用 Full ZeRO-2** |
+| 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `wan2.2_vae_oracle` (`Wan2.2_VAE`) | 免训练上界诊断 ($4\times 16\times 16$, 48ch) | *待评测* | *待评测* | *待评测* | *待测速* | 对比 `Wan2.2_VAE` 与 `Wan2.1_VAE`（`29.69 dB` / `5.281s`）的物理重建上限与编解码耗时 |
+| 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `Wan2.2-VFI-TI2V-5B` (`repeat`, `latent_first`, 100ch `[48+48+4]`) | Full 全量微调 | *待评测* | *待评测* | *待评测* | *待测速* | 验证 5B 更大主干 + `6,630` 短 token 序列（1/4 seq len）相对 `Wan2.1-VFI-1.3B` 在质量与速度上的双维收益 |
 | 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `pre_interp` (`linear` / `nearest` / `rife`) | Full ZeRO-2 (36ch / 32ch) | *待评测* | *待评测* | *待评测* | *待测速* | 对比 3D VAE 同子空间预插帧相对 `repeat` 在 PSNR/SSIM 收敛速度、大运动双影与 `encoder_s` 耗时的变化 |
 | 待回填 | `davis_val_480p_65f_4x` / `resize_crop_480p` | `framewise` (17f Batch T=1) | Full ZeRO-2 (36ch / 32ch) | *待评测* | *待评测* | *待评测* | *待测速* | 对比无损逐帧关键帧锚点（零跨帧纠缠、零线性双影）在大运动保真与关键帧一致性上的收益 |
 | 待回填 | `davis_val_480p_65f_4x` + `SNU-FILM` + `X-Test` | 数据消融：`Pilot-2k` vs `Random-2k` / `ablation_50k` / `main_100k -> anneal_20k` | Full ZeRO-2 (固定步数对照 & 两阶段退火) | *待评测* | *待评测* | *待评测* | *待测速* | 验证 SEA-RAFT 六维窗口精选、高帧率零模糊源扩充与 2.5D 遮挡合成对收敛提速与 PSNR/Hard 指标的提升 |

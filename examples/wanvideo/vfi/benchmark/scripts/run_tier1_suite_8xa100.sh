@@ -92,7 +92,7 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
     "${TILED_ARGS[@]}" \
     --skip_existing
 
-  # 2) Active Wan2.1-VFI Checkpoint (if provided)
+  # 2) Active Wan-VFI Checkpoint (36/32ch Wan2.1 or 100/96ch Wan2.2-TI2V-5B, if provided)
   PRED_DIRS=("${SUITE_DIR}/linear" "${SUITE_DIR}/wan_vae_oracle")
   if [[ -n "${DIT_CKPT:-}" || -n "${LORA_CKPT:-}" ]]; then
     CKPT_ARGS=()
@@ -100,6 +100,7 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
     [[ -n "${LORA_CKPT:-}" ]] && CKPT_ARGS+=(--lora_checkpoint "${LORA_CKPT}")
     [[ -n "${BASE_DIT_PATH:-}" ]] && CKPT_ARGS+=(--base_dit_path "${BASE_DIT_PATH}")
     [[ -n "${PROMPT_CACHE:-}" ]] && CKPT_ARGS+=(--cached_prompt_emb_path "${PROMPT_CACHE}")
+    [[ -n "${VFI_VAE_PATH:-}" ]] && CKPT_ARGS+=(--vae_path "${VFI_VAE_PATH}")
     if [[ "${VFI_USE_MASK}" == "1" || "${VFI_USE_MASK,,}" == "true" ]]; then
       CKPT_ARGS+=(--vfi_use_mask)
     elif [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
@@ -115,7 +116,6 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
       --output_dir "${SUITE_DIR}/${METHOD_TAG}" \
       --method wan_vfi \
       --method_tag "${METHOD_TAG}" \
-      --vae_path "${VAE_PATH}" \
       --spatial_protocol "${PROTO}" \
       --height "${HEIGHT}" --width "${WIDTH}" \
       --vfi_cond_mode "${VFI_COND_MODE}" \

@@ -126,9 +126,15 @@ VAE_PATH=/path/to/Wan2.1_VAE.safetensors \
 DIT_CKPT=./models/train/Wan2.1-VFI-1.3B_480p_full/step-2000.safetensors \
 bash examples/wanvideo/vfi/benchmark/scripts/run_tier1_suite_8xa100.sh
 
-# 4) 后续增量评测单个新 checkpoint（如不同 step 或新模型结构）并自动合并到同一个排行榜
+# 4) 后续增量评测单个新 checkpoint（如不同 step、Wan2.1 36/32ch 或 Wan2.2-TI2V-5B 100/96ch）并自动合并到同一个排行榜
 DIT_CKPT=models/train/Wan2.1-VFI-1.3B_480p_full_112620/step-1000.safetensors \
 METHOD_TAG=wan_vfi_112620_step1000 \
+bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
+
+# 5) 评测 Wan2.2-TI2V-5B (100ch repeat, latent_first) checkpoint：
+#    自动识别 100ch -> 匹配 Wan2.2_VAE、自动补跑一次 wan2.2_vae_oracle 上界锚点，并一并合入 leaderboard.{md,csv,tex}
+DIT_CKPT=/path/to/Wan2.2-VFI-TI2V-5B/step-XXXXX.safetensors \
+METHOD_TAG=wan2.2_vfi_5b_repeat_stepXXXXX \
 bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 ```
 

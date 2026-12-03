@@ -32,10 +32,12 @@ from diffsynth.models.wan_video_vfi import (
     VFI_PRE_INTERP_MODES,
     VFI_RIFEPreInterpolator,
     VFI_SUPPORTED_IN_DIMS,
+    discover_local_wan_asset,
     expand_wan_dit_for_vfi,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
     resolve_vfi_cond_config,
+    validate_vfi_vae_compatibility,
 )
 from diffsynth.pipelines.wan_video import (
     ModelConfig,
@@ -246,10 +248,13 @@ def read_video_frames(video_path: str, max_frames: Optional[int] = None) -> tupl
         reader.close()
 
 
-def pad_frames_to_multiple_of_16(frames: list[Image.Image]) -> tuple[list[Image.Image], tuple[int, int, int, int]]:
+def pad_frames_to_divisor(
+    frames: list[Image.Image],
+    divisor: int = 16,
+) -> tuple[list[Image.Image], tuple[int, int, int, int]]:
     w, h = frames[0].size
-    pad_h = (16 - (h % 16)) % 16
-    pad_w = (16 - (w % 16)) % 16
+    pad_h = (divisor - (h % divisor)) % divisor
+    pad_w = (divisor - (w % divisor)) % divisor
     if pad_h == 0 and pad_w == 0:
         return frames, (0, 0, 0, 0)
 
@@ -258,16 +263,24 @@ def pad_frames_to_multiple_of_16(frames: list[Image.Image]) -> tuple[list[Image.
     pad_left = pad_w // 2
     pad_right = pad_w - pad_left
 
+    eff_mode = "reflect"
+    if h <= max(pad_top, pad_bottom) or w <= max(pad_left, pad_right):
+        eff_mode = "edge"
+
     padded = []
     for img in frames:
         arr = np.asarray(img)
         arr_pad = np.pad(
             arr,
             ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
-            mode="reflect",
+            mode=eff_mode,
         )
         padded.append(Image.fromarray(arr_pad))
     return padded, (pad_top, pad_bottom, pad_left, pad_right)
+
+
+def pad_frames_to_multiple_of_16(frames: list[Image.Image]) -> tuple[list[Image.Image], tuple[int, int, int, int]]:
+    return pad_frames_to_divisor(frames, divisor=16)
 
 
 def unpad_frames(frames: list[Image.Image], pads: tuple[int, int, int, int]) -> list[Image.Image]:
@@ -288,16 +301,18 @@ def preprocess_spatial_frames(
     """
     Convert input frames to the inference spatial resolution:
       - `resize_crop` (default 480p: 480x832): center-crop & resize to `(args.height, args.width)`.
-      - `pad`: reflect-pad native resolution to multiples of 16, returning `pads` to crop back after decode.
+      - `pad`: reflect-pad native resolution to multiples of `spatial_divisor` (`16` for Wan2.1, `32` for Wan2.2-TI2V-5B),
+        returning `pads` to crop back after decode.
     """
+    spatial_divisor = int(getattr(args, "vfi_spatial_divisor", 16))
     if args.spatial_mode == "pad":
-        return pad_frames_to_multiple_of_16(frames)
+        return pad_frames_to_divisor(frames, divisor=spatial_divisor)
     cropper = ImageCropAndResize(
         height=args.height,
         width=args.width,
         max_pixels=args.height * args.width,
-        height_division_factor=16,
-        width_division_factor=16,
+        height_division_factor=spatial_divisor,
+        width_division_factor=spatial_divisor,
     )
     return [cropper(f) for f in frames], (0, 0, 0, 0)
 
@@ -409,12 +424,19 @@ def apply_resolved_vfi_config(args) -> dict:
         vfi_pre_interp_mode=getattr(args, "vfi_pre_interp_mode", "auto"),
         vfi_use_mask=getattr(args, "vfi_use_mask", None),
         vfi_channel_order=getattr(args, "vfi_channel_order", "auto"),
+        base_dit_path=getattr(args, "base_dit_path", None),
+        base_model_id=getattr(args, "base_model_id", None),
+        vae_path=getattr(args, "vae_path", None),
     )
+    args.vfi_base_in_dim = resolved["base_in_dim"]
     args.vfi_in_dim = resolved["in_dim"]
     args.vfi_use_mask = resolved["vfi_use_mask"]
     args.vfi_cond_mode = resolved["vfi_cond_mode"]
     args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
     args.vfi_channel_order = resolved["vfi_channel_order"]
+    args.vfi_spatial_divisor = resolved["spatial_divisor"]
+    args.vfi_default_base_model_id = resolved["default_base_model_id"]
+    args.vfi_default_vae_filename = resolved["default_vae_filename"]
     return resolved
 
 
@@ -432,6 +454,15 @@ def _prepare_model_configs_for_inference(args, cached_context: Optional[torch.Te
             "computation_device": args.device,
         }
 
+    base_in_dim = int(getattr(args, "vfi_base_in_dim", 16))
+    default_base_model_id = getattr(args, "vfi_default_base_model_id", "Wan-AI/Wan2.1-T2V-1.3B")
+    default_vae_filename = getattr(args, "vfi_default_vae_filename", "Wan2.1_VAE.pth")
+    effective_base_model_id = (
+        default_base_model_id
+        if (args.base_model_id == "Wan-AI/Wan2.1-T2V-1.3B" and base_in_dim == 48)
+        else args.base_model_id
+    )
+
     direct_vfi_ckpt = False
     if args.dit_checkpoint is not None:
         keys_dict = load_keys_dict(args.dit_checkpoint)
@@ -444,46 +475,52 @@ def _prepare_model_configs_for_inference(args, cached_context: Optional[torch.Te
     model_configs = []
     if direct_vfi_ckpt:
         model_configs.append(ModelConfig(path=args.dit_checkpoint, **vram_kwargs))
-    elif args.base_dit_path is not None:
-        model_configs.append(ModelConfig(path=args.base_dit_path, **vram_kwargs))
     else:
-        model_configs.append(
-            ModelConfig(
-                model_id=args.base_model_id,
-                origin_file_pattern="diffusion_pytorch_model*.safetensors",
-                **vram_kwargs,
-            )
-        )
-
-    if cached_context is None:
-        if args.t5_path is not None:
-            model_configs.append(ModelConfig(path=args.t5_path, **vram_kwargs))
+        effective_base_dit = args.base_dit_path or discover_local_wan_asset("base_dit", base_in_dim=base_in_dim)
+        if effective_base_dit is not None:
+            model_configs.append(ModelConfig(path=effective_base_dit, **vram_kwargs))
         else:
             model_configs.append(
                 ModelConfig(
-                    model_id=args.base_model_id,
+                    model_id=effective_base_model_id,
+                    origin_file_pattern="diffusion_pytorch_model*.safetensors",
+                    **vram_kwargs,
+                )
+            )
+
+    if cached_context is None:
+        effective_t5 = args.t5_path or discover_local_wan_asset("t5", base_in_dim=base_in_dim)
+        if effective_t5 is not None:
+            model_configs.append(ModelConfig(path=effective_t5, **vram_kwargs))
+        else:
+            model_configs.append(
+                ModelConfig(
+                    model_id=effective_base_model_id,
                     origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth",
                     **vram_kwargs,
                 )
             )
 
-    if args.vae_path is not None:
-        model_configs.append(ModelConfig(path=args.vae_path, **vram_kwargs))
+    effective_vae = args.vae_path or discover_local_wan_asset("vae", base_in_dim=base_in_dim)
+    if effective_vae is not None:
+        model_configs.append(ModelConfig(path=effective_vae, **vram_kwargs))
     else:
         model_configs.append(
             ModelConfig(
-                model_id=args.base_model_id,
-                origin_file_pattern="Wan2.1_VAE.pth",
+                model_id=effective_base_model_id,
+                origin_file_pattern=default_vae_filename,
                 **vram_kwargs,
             )
         )
 
     if cached_context is not None:
         tokenizer_config = None
-    elif args.tokenizer_path is not None:
-        tokenizer_config = ModelConfig(path=args.tokenizer_path)
     else:
-        tokenizer_config = ModelConfig(model_id=args.base_model_id, origin_file_pattern="google/umt5-xxl/")
+        effective_tok = args.tokenizer_path or discover_local_wan_asset("tokenizer", base_in_dim=base_in_dim)
+        if effective_tok is not None:
+            tokenizer_config = ModelConfig(path=effective_tok)
+        else:
+            tokenizer_config = ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
 
     return model_configs, tokenizer_config, direct_vfi_ckpt
 
@@ -506,6 +543,10 @@ def predownload_on_main_rank_if_distributed(args, is_distributed: bool, rank: in
                 "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
                 "Wan2.1_VAE.safetensors",
             ),
+            "Wan2.2_VAE.pth": (
+                "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+                "Wan2.2_VAE.safetensors",
+            ),
         }
         for c in cfgs:
             if c.origin_file_pattern in redirect_dict and c.model_id != redirect_dict[c.origin_file_pattern][0]:
@@ -519,6 +560,7 @@ def predownload_on_main_rank_if_distributed(args, is_distributed: bool, rank: in
 def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
     if not hasattr(args, "vfi_in_dim"):
         apply_resolved_vfi_config(args)
+    base_in_dim = int(getattr(args, "vfi_base_in_dim", 16))
     cached_context = _resolve_cached_prompt_context(args, rank=rank)
     model_configs, tokenizer_config, direct_vfi_ckpt = _prepare_model_configs_for_inference(args, cached_context)
 
@@ -529,6 +571,7 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
         tokenizer_config=tokenizer_config,
         vram_limit=args.vram_limit,
     )
+    validate_vfi_vae_compatibility(pipe.vae, expected_base_in_dim=base_in_dim, vfi_in_dim=args.vfi_in_dim)
 
     if cached_context is not None:
         pipe.units = [
@@ -538,7 +581,7 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
             for u in pipe.units
         ]
 
-    expand_wan_dit_for_vfi(pipe.dit, in_dim=args.vfi_in_dim)
+    expand_wan_dit_for_vfi(pipe.dit, in_dim=args.vfi_in_dim, base_in_dim=base_in_dim)
 
     if args.dit_checkpoint is not None and not direct_vfi_ckpt:
         state_dict = load_state_dict(args.dit_checkpoint, torch_dtype=torch.bfloat16, device="cpu")
@@ -914,14 +957,15 @@ def process_single_gt_video(
     raw_gt_frames = raw_gt_frames[:valid_gt_len]
     raw_low_frames = raw_gt_frames[::args.vfi_stride]
 
-    # Spatially convert GT to 480p (for PSNR/SSIM evaluation & `_gt.mp4` saving)
+    # Spatially convert GT to target resolution (for PSNR/SSIM evaluation & `_gt.mp4` saving)
+    spatial_divisor = int(getattr(args, "vfi_spatial_divisor", 16))
     if args.spatial_mode == "resize_crop":
         cropper = ImageCropAndResize(
             height=args.height,
             width=args.width,
             max_pixels=args.height * args.width,
-            height_division_factor=16,
-            width_division_factor=16,
+            height_division_factor=spatial_divisor,
+            width_division_factor=spatial_divisor,
         )
         gt_frames = [cropper(f) for f in raw_gt_frames]
     else:
@@ -941,7 +985,7 @@ def process_single_gt_video(
     else:
         low_fps_frames = gt_frames[::args.vfi_stride]
         proc_low_frames, pads = (
-            pad_frames_to_multiple_of_16(low_fps_frames)
+            pad_frames_to_divisor(low_fps_frames, divisor=spatial_divisor)
             if args.spatial_mode == "pad"
             else (low_fps_frames, (0, 0, 0, 0))
         )
@@ -1218,6 +1262,7 @@ def main():
     if rank == 0:
         latency_summary = summarize_latency_records(all_latencies) if args.first_clip_only else None
         vfi_cfg_record = {
+            "base_in_dim": getattr(args, "vfi_base_in_dim", 16),
             "in_dim": args.vfi_in_dim,
             "vfi_cond_mode": args.vfi_cond_mode,
             "vfi_pre_interp_mode": args.vfi_pre_interp_mode if args.vfi_cond_mode == "pre_interp" else None,

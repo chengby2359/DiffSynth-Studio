@@ -39,9 +39,11 @@ from diffsynth.models.wan_video_vfi import (
     VFI_COND_MODES,
     VFI_PRE_INTERP_MODES,
     VFI_RIFEPreInterpolator,
+    compute_vfi_in_dim,
     encode_wan_prompt_context,
     expand_wan_dit_for_vfi,
     extract_patch_embedding_state_dict,
+    infer_wan_dit_base_in_dim,
     load_cached_prompt_context,
     save_cached_prompt_context,
     save_vfi_model_config,
@@ -279,11 +281,18 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             tokenizer_config=tokenizer_config,
         )
 
-        # 1. Expand Wan2.1-T2V-1.3B DiT patch_embedding from 16 -> 36 (with mask) or 32 (maskless) channels
+        # 1. Expand Wan DiT patch_embedding from base_in_dim (16 for Wan2.1, 48 for Wan2.2-TI2V-5B)
+        #    to 36/32 (Wan2.1) or 100/96 (Wan2.2-TI2V-5B) channels
         self.vfi_use_mask = bool(vfi_use_mask)
-        self.vfi_in_dim = 36 if self.vfi_use_mask else 32
         if self.pipe.dit is not None:
-            expand_wan_dit_for_vfi(self.pipe.dit, in_dim=self.vfi_in_dim)
+            self.vfi_base_in_dim = infer_wan_dit_base_in_dim(self.pipe.dit)
+        elif self.pipe.vae is not None:
+            self.vfi_base_in_dim = int(getattr(self.pipe.vae, "z_dim", 16))
+        else:
+            self.vfi_base_in_dim = 16
+        self.vfi_in_dim = compute_vfi_in_dim(base_in_dim=self.vfi_base_in_dim, use_mask=self.vfi_use_mask)
+        if self.pipe.dit is not None:
+            expand_wan_dit_for_vfi(self.pipe.dit, in_dim=self.vfi_in_dim, base_in_dim=self.vfi_base_in_dim)
 
         # Optional frozen RIFE pre-interpolator (kept as plain Python object off nn.Module tree)
         if vfi_rife_interpolator is not None:
@@ -602,6 +611,10 @@ if __name__ == "__main__":
     cached_prompt_context, filtered_model_paths, filtered_origin_paths = prepare_fixed_prompt_cache_distributed(
         accelerator, args
     )
+    raw_model_spec = f"{args.model_paths or ''} {args.model_id_with_origin_paths or ''}".lower()
+    inferred_base_in_dim = 48 if ("ti2v-5b" in raw_model_spec or "wan2.2_vae" in raw_model_spec) else 16
+    inferred_spatial_divisor = 32 if inferred_base_in_dim == 48 else 16
+
     if accelerator.is_main_process:
         cfg_file = save_vfi_model_config(
             args.output_path,
@@ -610,12 +623,14 @@ if __name__ == "__main__":
             vfi_use_mask=args.vfi_use_mask,
             vfi_channel_order=args.vfi_channel_order,
             vfi_stride=args.vfi_stride,
+            base_in_dim=inferred_base_in_dim,
         )
-        in_dim_info = 36 if args.vfi_use_mask else 32
+        in_dim_info = compute_vfi_in_dim(base_in_dim=inferred_base_in_dim, use_mask=args.vfi_use_mask)
         pre_info = f" ({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
         print(
             f"[VFI Config] Saved `{cfg_file}` | cond_mode={args.vfi_cond_mode}{pre_info} | "
-            f"in_dim={in_dim_info} (use_mask={args.vfi_use_mask}) | channel_order={args.vfi_channel_order}"
+            f"base_in_dim={inferred_base_in_dim} -> in_dim={in_dim_info} (use_mask={args.vfi_use_mask}) | "
+            f"channel_order={args.vfi_channel_order}"
         )
 
     dataset = OpenVidHDVFIDataset(
@@ -638,6 +653,7 @@ if __name__ == "__main__":
         max_data_items=args.max_data_items,
         decord_num_threads=args.decord_num_threads,
         exclude_list_path=args.exclude_videos_txt,
+        spatial_divisor=inferred_spatial_divisor,
     )
     model = WanVFITrainingModule(
         model_paths=filtered_model_paths,

@@ -1,3 +1,4 @@
+import glob
 import importlib
 import json
 import math
@@ -34,8 +35,192 @@ DEFAULT_VFI_NEGATIVE_PROMPT = (
 VFI_COND_MODES = ("repeat", "pre_interp", "framewise")
 VFI_PRE_INTERP_MODES = ("linear", "nearest", "zero", "rife")
 VFI_CHANNEL_ORDERS = ("latent_first", "mask_first")
-VFI_SUPPORTED_IN_DIMS = (32, 36)
+VFI_SUPPORTED_BASE_IN_DIMS = (16, 48)
+VFI_SUPPORTED_IN_DIMS = (32, 36, 96, 100)
+VFI_CHANNEL_SPEC_BY_IN_DIM = {
+    32: (16, False),   # Wan2.1 (z_dim=16): [latents_noisy(16), z_cond(16)]
+    36: (16, True),    # Wan2.1 (z_dim=16): [latents_noisy(16), z_cond(16), mask(4)]
+    96: (48, False),   # Wan2.2-TI2V-5B (z_dim=48): [latents_noisy(48), z_cond(48)]
+    100: (48, True),   # Wan2.2-TI2V-5B (z_dim=48): [latents_noisy(48), z_cond(48), mask(4)]
+}
 VFI_MODEL_CONFIG_FILENAME = "vfi_model_config.json"
+
+
+def infer_vfi_channel_spec(in_dim: int) -> tuple[int, bool]:
+    """
+    Map a VFI DiT `in_dim` to `(base_in_dim, use_mask)`:
+      - `32`  -> `(16, False)` (Wan2.1 maskless)
+      - `36`  -> `(16, True)`  (Wan2.1 with 4-ch phase mask)
+      - `96`  -> `(48, False)` (Wan2.2-TI2V-5B maskless)
+      - `100` -> `(48, True)`  (Wan2.2-TI2V-5B with 4-ch phase mask)
+    """
+    ch = int(in_dim)
+    if ch not in VFI_CHANNEL_SPEC_BY_IN_DIM:
+        raise ValueError(
+            f"Unsupported VFI `in_dim={in_dim}`; expected one of {VFI_SUPPORTED_IN_DIMS}."
+        )
+    return VFI_CHANNEL_SPEC_BY_IN_DIM[ch]
+
+
+def compute_vfi_in_dim(base_in_dim: int = 16, use_mask: bool = True) -> int:
+    """
+    Compute VFI DiT input channel count from base VAE/DiT latent channel count:
+      `2 * base_in_dim + (4 if use_mask else 0)`.
+    """
+    base_ch = int(base_in_dim)
+    if base_ch not in VFI_SUPPORTED_BASE_IN_DIMS:
+        raise ValueError(
+            f"Unsupported `base_in_dim={base_in_dim}`; expected one of {VFI_SUPPORTED_BASE_IN_DIMS}."
+        )
+    return 2 * base_ch + (4 if use_mask else 0)
+
+
+def infer_wan_dit_base_in_dim(dit: WanModel) -> int:
+    """
+    Infer the base latent channel count (`16` for Wan2.1, `48` for Wan2.2-TI2V-5B)
+    of a `WanModel` instance, whether still unexpanded (`16`/`48`) or already expanded (`32`/`36`/`96`/`100`).
+    """
+    cur_in = int(getattr(dit, "in_dim", 0))
+    if cur_in in VFI_SUPPORTED_BASE_IN_DIMS:
+        return cur_in
+    if cur_in in VFI_CHANNEL_SPEC_BY_IN_DIM:
+        return VFI_CHANNEL_SPEC_BY_IN_DIM[cur_in][0]
+    head = getattr(dit, "head", None)
+    if head is not None:
+        head_proj = getattr(head, "head", None)
+        if head_proj is not None and hasattr(head_proj, "out_features"):
+            patch_prod = math.prod(getattr(dit, "patch_size", (1, 2, 2)))
+            out_dim = int(head_proj.out_features) // max(1, int(patch_prod))
+            if out_dim in VFI_SUPPORTED_BASE_IN_DIMS:
+                return out_dim
+    return 16
+
+
+def get_wan_vfi_backbone_defaults(base_in_dim: int) -> dict:
+    """
+    Return backbone-specific defaults for Wan2.1 (`base_in_dim=16`, `WanVideoVAE` 8x8)
+    vs Wan2.2-TI2V-5B (`base_in_dim=48`, `WanVideoVAE38` 16x16).
+    """
+    base_ch = int(base_in_dim)
+    if base_ch == 48:
+        return {
+            "base_in_dim": 48,
+            "default_base_model_id": "Wan-AI/Wan2.2-TI2V-5B",
+            "default_vae_filename": "Wan2.2_VAE.pth",
+            "vae_upsampling_factor": 16,
+            "spatial_divisor": 32,
+        }
+    if base_ch == 16:
+        return {
+            "base_in_dim": 16,
+            "default_base_model_id": "Wan-AI/Wan2.1-T2V-1.3B",
+            "default_vae_filename": "Wan2.1_VAE.pth",
+            "vae_upsampling_factor": 8,
+            "spatial_divisor": 16,
+        }
+    raise ValueError(
+        f"Unsupported `base_in_dim={base_in_dim}`; expected one of {VFI_SUPPORTED_BASE_IN_DIMS}."
+    )
+
+
+def discover_local_wan_asset(
+    kind: str,
+    base_in_dim: int = 16,
+    model_base_path: Optional[str] = None,
+) -> Optional[Union[str, list[str]]]:
+    """
+    Search standard local model directories (`model_base_path`, `DIFFSYNTH_MODEL_BASE_PATH`,
+    `/DATA/dgg/models`, `./models`) for an offline Wan asset (`vae`, `t5`, `tokenizer`, `base_dit`).
+    Returns a matching local path (or sorted list of shard paths for `base_dit`) or `None`.
+    """
+    roots: list[str] = []
+    for cand in (model_base_path, os.environ.get("DIFFSYNTH_MODEL_BASE_PATH"), "/DATA/dgg/models", "./models"):
+        if cand and cand not in roots and os.path.isdir(cand):
+            roots.append(cand)
+
+    if kind == "vae":
+        rel_candidates = (
+            (
+                os.path.join("Wan-AI", "Wan2.2-TI2V-5B", "Wan2.2_VAE.pth"),
+                os.path.join("Wan-AI", "Wan2.2-TI2V-5B", "Wan2.2_VAE.safetensors"),
+                os.path.join("DiffSynth-Studio", "Wan-Series-Converted-Safetensors", "Wan2.2_VAE.safetensors"),
+                os.path.join("DiffSynth-Studio", "Wan-Series-Converted-Safetensors", "Wan2.2_VAE.pth"),
+            )
+            if int(base_in_dim) == 48
+            else (
+                os.path.join("Wan-AI", "Wan2.1-T2V-1.3B", "Wan2.1_VAE.pth"),
+                os.path.join("Wan-AI", "Wan2.1-T2V-1.3B", "Wan2.1_VAE.safetensors"),
+                os.path.join("DiffSynth-Studio", "Wan-Series-Converted-Safetensors", "Wan2.1_VAE.safetensors"),
+                os.path.join("DiffSynth-Studio", "Wan-Series-Converted-Safetensors", "Wan2.1_VAE.pth"),
+            )
+        )
+        for root in roots:
+            for rel in rel_candidates:
+                p = os.path.join(root, rel)
+                if os.path.isfile(p):
+                    return p
+        return None
+
+    if kind == "t5":
+        rel_candidates = (
+            os.path.join("Wan-AI", "Wan2.2-TI2V-5B", "models_t5_umt5-xxl-enc-bf16.pth"),
+            os.path.join("Wan-AI", "Wan2.1-T2V-1.3B", "models_t5_umt5-xxl-enc-bf16.pth"),
+            os.path.join("DiffSynth-Studio", "Wan-Series-Converted-Safetensors", "models_t5_umt5-xxl-enc-bf16.safetensors"),
+            os.path.join("Wan-AI", "Wan2.2-TI2V-5B", "models_t5_umt5-xxl-enc-bf16.safetensors"),
+            os.path.join("Wan-AI", "Wan2.1-T2V-1.3B", "models_t5_umt5-xxl-enc-bf16.safetensors"),
+        )
+        for root in roots:
+            for rel in rel_candidates:
+                p = os.path.join(root, rel)
+                if os.path.isfile(p):
+                    return p
+        return None
+
+    if kind == "tokenizer":
+        rel_candidates = (
+            os.path.join("Wan-AI", "Wan2.1-T2V-1.3B", "google", "umt5-xxl"),
+            os.path.join("Wan-AI", "Wan2.2-TI2V-5B", "google", "umt5-xxl"),
+            os.path.join("google", "umt5-xxl"),
+        )
+        for root in roots:
+            for rel in rel_candidates:
+                p = os.path.join(root, rel)
+                if os.path.isdir(p):
+                    return p
+        return None
+
+    if kind == "base_dit":
+        subdir = os.path.join("Wan-AI", "Wan2.2-TI2V-5B") if int(base_in_dim) == 48 else os.path.join("Wan-AI", "Wan2.1-T2V-1.3B")
+        for root in roots:
+            matches = sorted(glob.glob(os.path.join(root, subdir, "diffusion_pytorch_model*.safetensors")))
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                return matches
+        return None
+
+    raise ValueError(f"Unsupported Wan asset kind `{kind}`.")
+
+
+def validate_vfi_vae_compatibility(vae, expected_base_in_dim: int, vfi_in_dim: int) -> None:
+    """
+    Ensure the loaded VAE's latent channel count (`z_dim=16` for Wan2.1 VAE vs `z_dim=48` for Wan2.2 VAE38)
+    matches the VFI DiT checkpoint's base latent channels.
+    """
+    if vae is None:
+        return
+    actual_z = int(getattr(vae, "z_dim", getattr(getattr(vae, "model", None), "z_dim", 16)))
+    if actual_z != int(expected_base_in_dim):
+        expected_vae = (
+            "Wan2.2_VAE.pth / Wan2.2_VAE.safetensors (z_dim=48)"
+            if int(expected_base_in_dim) == 48
+            else "Wan2.1_VAE.pth / Wan2.1_VAE.safetensors (z_dim=16)"
+        )
+        raise ValueError(
+            f"VAE latent channel mismatch: loaded VAE has z_dim={actual_z}, "
+            f"but the {vfi_in_dim}-channel VFI DiT expects z_dim={expected_base_in_dim}. "
+            f"Please provide `{expected_vae}` via `--vae_path` / `VAE_PATH`."
+        )
 
 
 def build_vfi_phase_mask(
@@ -439,9 +624,10 @@ def assemble_vfi_condition_y(
     use_mask: bool = True,
 ) -> torch.Tensor:
     """
-    Assemble condition tensor `y` from temporally aligned `z_cond` of shape `(B, 16, T, h, w)`:
-      - When `use_mask=True` (default, DiT `in_dim=36`): concatenates `z_cond(16)` and `mask(4)` -> `(B, 20, T, h, w)`.
-      - When `use_mask=False` (DiT `in_dim=32`): returns `z_cond(16)` directly -> `(B, 16, T, h, w)`.
+    Assemble condition tensor `y` from temporally aligned `z_cond` of shape `(B, C_z, T, h, w)`
+    (`C_z=16` for Wan2.1 VAE or `C_z=48` for Wan2.2 VAE38):
+      - When `use_mask=True` (default, DiT `in_dim=36` or `100`): concatenates `z_cond(C_z)` and `mask(4)` -> `(B, C_z + 4, T, h, w)`.
+      - When `use_mask=False` (DiT `in_dim=32` or `96`): returns `z_cond(C_z)` directly -> `(B, C_z, T, h, w)`.
     """
     if z_cond.ndim != 5:
         raise ValueError(f"Expected 5D condition latent (B, C, T, h, w), got shape {tuple(z_cond.shape)}.")
@@ -484,21 +670,41 @@ def build_vfi_condition_y(
     )
 
 
-def expand_wan_dit_for_vfi(dit: WanModel, in_dim: int = 36, base_in_dim: int = 16) -> WanModel:
+def expand_wan_dit_for_vfi(
+    dit: WanModel,
+    in_dim: Optional[int] = None,
+    base_in_dim: Optional[int] = None,
+    use_mask: bool = True,
+) -> WanModel:
     """
-    Expand Wan2.1-T2V DiT `patch_embedding` from `base_in_dim` (16) to `in_dim` (36 with mask, or 32 without mask):
-      - Preserves pretrained weights in `[:, :16]` and bias.
-      - Zero-initializes newly added channels `[:, 16:]` so step-0 forward is identical to base T2V.
+    Expand Wan DiT `patch_embedding` from `base_in_dim` (`16` for Wan2.1 or `48` for Wan2.2-TI2V-5B)
+    to `in_dim` (`36`/`32` for Wan2.1, or `100`/`96` for Wan2.2-TI2V-5B):
+      - Preserves pretrained weights in `[:, :base_in_dim]` and bias.
+      - Zero-initializes newly added channels `[:, base_in_dim:]` so step-0 forward is identical to base model.
       - Handles both raw `nn.Conv3d` and VRAM-managed `AutoWrappedModule(nn.Conv3d)`.
-      - Configures `require_vae_embedding = True` and `require_clip_embedding = False`.
+      - Configures `require_vae_embedding = True`, `require_clip_embedding = False`,
+        and `fuse_vae_embedding_in_latents = False`.
     """
     dit.require_vae_embedding = True
     dit.require_clip_embedding = False
+    dit.fuse_vae_embedding_in_latents = False
+
+    if base_in_dim is None:
+        if in_dim is not None and int(in_dim) in VFI_CHANNEL_SPEC_BY_IN_DIM:
+            base_in_dim = VFI_CHANNEL_SPEC_BY_IN_DIM[int(in_dim)][0]
+        else:
+            base_in_dim = infer_wan_dit_base_in_dim(dit)
+    base_in_dim = int(base_in_dim)
+
+    if in_dim is None:
+        in_dim = compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=use_mask)
+    in_dim = int(in_dim)
+
     if dit.in_dim == in_dim:
         return dit
     if dit.in_dim != base_in_dim:
         raise ValueError(
-            f"Cannot expand WanModel with in_dim={dit.in_dim}; expected {base_in_dim} (base T2V) or {in_dim} (already expanded)."
+            f"Cannot expand WanModel with in_dim={dit.in_dim}; expected {base_in_dim} (base model) or {in_dim} (already expanded)."
         )
 
     is_wrapped = isinstance(dit.patch_embedding, AutoWrappedModule)
@@ -558,7 +764,7 @@ def load_vfi_lora_and_patch_embedding(
 ):
     """
     Load a VFI LoRA checkpoint that jointly stores:
-      1) 36-channel or 32-channel `patch_embedding.{weight,bias}`
+      1) VFI-expanded `patch_embedding.{weight,bias}` (`36`/`32` ch for Wan2.1, `100`/`96` ch for Wan2.2-TI2V-5B)
       2) LoRA adapter weights (`lora_A` / `lora_B`) on `pipe.dit`.
     """
     state_dict = (
@@ -567,13 +773,14 @@ def load_vfi_lora_and_patch_embedding(
         else checkpoint
     )
     patch_sd = extract_patch_embedding_state_dict(state_dict)
+    base_in_dim = infer_wan_dit_base_in_dim(pipe.dit)
     if in_dim is None:
         if "weight" in patch_sd:
             in_dim = int(patch_sd["weight"].shape[1])
         else:
-            in_dim = 36
+            in_dim = compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=True)
 
-    expand_wan_dit_for_vfi(pipe.dit, in_dim=in_dim)
+    expand_wan_dit_for_vfi(pipe.dit, in_dim=in_dim, base_in_dim=base_in_dim)
     if len(patch_sd) > 0:
         target_conv = (
             pipe.dit.patch_embedding.module
@@ -589,7 +796,10 @@ def load_vfi_lora_and_patch_embedding(
             print(f"[VFI] Loaded {in_dim}-channel `patch_embedding` ({list(patch_sd.keys())}) from checkpoint.")
     else:
         if verbose >= 1:
-            print(f"[VFI] Warning: No `patch_embedding` keys found in LoRA checkpoint; channels 16:{in_dim} remain as initialized.")
+            print(
+                f"[VFI] Warning: No `patch_embedding` keys found in LoRA checkpoint; "
+                f"channels {base_in_dim}:{in_dim} remain as initialized."
+            )
 
     pipe.load_lora(pipe.dit, state_dict=state_dict, alpha=alpha, hotload=hotload, verbose=verbose)
 
@@ -601,6 +811,7 @@ def save_vfi_model_config(
     vfi_use_mask: bool = True,
     vfi_channel_order: str = "latent_first",
     vfi_stride: int = 4,
+    base_in_dim: int = 16,
 ) -> str:
     """
     Persist VFI condition injection metadata to `<output_dir>/vfi_model_config.json` on Rank 0
@@ -609,7 +820,8 @@ def save_vfi_model_config(
     os.makedirs(os.path.abspath(output_dir), exist_ok=True)
     save_path = os.path.join(output_dir, VFI_MODEL_CONFIG_FILENAME)
     payload = {
-        "in_dim": 36 if vfi_use_mask else 32,
+        "base_in_dim": int(base_in_dim),
+        "in_dim": compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=bool(vfi_use_mask)),
         "vfi_cond_mode": vfi_cond_mode,
         "vfi_pre_interp_mode": vfi_pre_interp_mode,
         "vfi_use_mask": bool(vfi_use_mask),
@@ -630,7 +842,8 @@ def detect_vfi_checkpoint_in_dim(
     """
     Inspect `patch_embedding.weight` shape from `dit_checkpoint` or `lora_checkpoint` header.
     Returns `(ckpt_in_dim, is_direct_vfi_dit_ckpt)` where `is_direct_vfi_dit_ckpt` is True when
-    `dit_checkpoint` directly matches a registered unprefixed 32-ch or 36-ch `WanModel` state_dict.
+    `dit_checkpoint` directly matches a registered unprefixed VFI `WanModel` state_dict
+    (`32`/`36` ch for Wan2.1, `96`/`100` ch for Wan2.2-TI2V-5B).
     """
     candidate_keys = (
         "patch_embedding.weight",
@@ -676,6 +889,33 @@ def _load_sibling_vfi_metadata(
     return {}, None
 
 
+def _infer_base_in_dim_from_hints(
+    base_dit_path: Optional[Union[str, list[str]]] = None,
+    base_model_id: Optional[str] = None,
+    vae_path: Optional[str] = None,
+) -> int:
+    if base_dit_path is not None:
+        paths = [base_dit_path] if isinstance(base_dit_path, str) else list(base_dit_path)
+        existing = [p for p in paths if p and os.path.isfile(p)]
+        if existing:
+            try:
+                kd = load_keys_dict(existing if len(existing) > 1 else existing[0])
+                if "patch_embedding.weight" in kd:
+                    ch = int(list(kd["patch_embedding.weight"])[1])
+                    if ch in VFI_SUPPORTED_BASE_IN_DIMS:
+                        return ch
+                    if ch in VFI_CHANNEL_SPEC_BY_IN_DIM:
+                        return VFI_CHANNEL_SPEC_BY_IN_DIM[ch][0]
+            except Exception:
+                pass
+    for hint in (base_model_id, vae_path):
+        if hint:
+            low = str(hint).lower()
+            if "ti2v-5b" in low or "wan2.2_vae" in low or "wan2.2-ti2v" in low:
+                return 48
+    return 16
+
+
 def resolve_vfi_cond_config(
     dit_checkpoint: Optional[str] = None,
     lora_checkpoint: Optional[str] = None,
@@ -683,27 +923,44 @@ def resolve_vfi_cond_config(
     vfi_pre_interp_mode: Optional[str] = "auto",
     vfi_use_mask: Optional[bool] = None,
     vfi_channel_order: Optional[str] = "auto",
+    base_dit_path: Optional[Union[str, list[str]]] = None,
+    base_model_id: Optional[str] = None,
+    vae_path: Optional[str] = None,
 ) -> dict:
     """
-    Resolve effective VFI condition configuration (`in_dim`, `vfi_use_mask`, `vfi_cond_mode`,
-    `vfi_pre_interp_mode`, `vfi_channel_order`, `is_direct_vfi_ckpt`) by combining:
+    Resolve effective VFI condition & backbone configuration (`base_in_dim`, `in_dim`, `vfi_use_mask`,
+    `vfi_cond_mode`, `vfi_pre_interp_mode`, `vfi_channel_order`, `is_direct_vfi_ckpt`,
+    `spatial_divisor`, `vae_upsampling_factor`, `default_base_model_id`, `default_vae_filename`) by combining:
       1) Explicit CLI overrides (when not `"auto"` / `None`),
-      2) Checkpoint `patch_embedding.weight` channel inspection (`36` vs `32`),
+      2) Checkpoint `patch_embedding.weight` channel inspection (`36`/`32` for Wan2.1, `100`/`96` for Wan2.2-TI2V-5B),
       3) Sibling `vfi_model_config.json` / `training_args.json` in the checkpoint directory,
-      4) Backward-compatible Baseline v1 defaults (`repeat`, `linear`, `use_mask=True`, `latent_first`).
+      4) Backbone hints (`base_dit_path` / `base_model_id` / `vae_path`) and Baseline v1 defaults.
     Raises `ValueError` if an explicit `vfi_use_mask` conflicts with the checkpoint's channel count.
     """
     ckpt_in_dim, is_direct_vfi_ckpt = detect_vfi_checkpoint_in_dim(dit_checkpoint, lora_checkpoint)
     sibling_meta, meta_source = _load_sibling_vfi_metadata(dit_checkpoint, lora_checkpoint)
 
+    ckpt_base_in_dim: Optional[int] = None
     ckpt_use_mask: Optional[bool] = None
-    if ckpt_in_dim == 36:
-        ckpt_use_mask = True
-    elif ckpt_in_dim == 32:
-        ckpt_use_mask = False
-    elif ckpt_in_dim is not None:
-        raise ValueError(
-            f"Unsupported `patch_embedding` input channels `{ckpt_in_dim}` in checkpoint; expected one of {VFI_SUPPORTED_IN_DIMS}."
+    if ckpt_in_dim is not None:
+        if ckpt_in_dim in VFI_CHANNEL_SPEC_BY_IN_DIM:
+            ckpt_base_in_dim, ckpt_use_mask = VFI_CHANNEL_SPEC_BY_IN_DIM[ckpt_in_dim]
+        else:
+            raise ValueError(
+                f"Unsupported `patch_embedding` input channels `{ckpt_in_dim}` in checkpoint; expected one of {VFI_SUPPORTED_IN_DIMS}."
+            )
+
+    if ckpt_base_in_dim is not None:
+        base_in_dim = ckpt_base_in_dim
+    elif sibling_meta.get("base_in_dim") in VFI_SUPPORTED_BASE_IN_DIMS:
+        base_in_dim = int(sibling_meta["base_in_dim"])
+    elif sibling_meta.get("in_dim") in VFI_CHANNEL_SPEC_BY_IN_DIM:
+        base_in_dim = VFI_CHANNEL_SPEC_BY_IN_DIM[int(sibling_meta["in_dim"])][0]
+    else:
+        base_in_dim = _infer_base_in_dim_from_hints(
+            base_dit_path=base_dit_path,
+            base_model_id=base_model_id,
+            vae_path=vae_path,
         )
 
     if vfi_use_mask is None:
@@ -711,8 +968,8 @@ def resolve_vfi_cond_config(
             resolved_use_mask = ckpt_use_mask
         elif "vfi_use_mask" in sibling_meta:
             resolved_use_mask = bool(sibling_meta["vfi_use_mask"])
-        elif sibling_meta.get("in_dim") == 32:
-            resolved_use_mask = False
+        elif sibling_meta.get("in_dim") in VFI_CHANNEL_SPEC_BY_IN_DIM:
+            resolved_use_mask = VFI_CHANNEL_SPEC_BY_IN_DIM[int(sibling_meta["in_dim"])][1]
         else:
             resolved_use_mask = True
     else:
@@ -723,7 +980,8 @@ def resolve_vfi_cond_config(
                 f"which conflicts with explicit `vfi_use_mask={resolved_use_mask}`."
             )
 
-    in_dim = 36 if resolved_use_mask else 32
+    in_dim = compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=resolved_use_mask)
+    backbone_defaults = get_wan_vfi_backbone_defaults(base_in_dim)
 
     if vfi_cond_mode in (None, "auto"):
         resolved_cond_mode = str(sibling_meta.get("vfi_cond_mode", "repeat"))
@@ -751,6 +1009,7 @@ def resolve_vfi_cond_config(
         )
 
     return {
+        "base_in_dim": base_in_dim,
         "in_dim": in_dim,
         "vfi_use_mask": resolved_use_mask,
         "vfi_cond_mode": resolved_cond_mode,
@@ -758,6 +1017,10 @@ def resolve_vfi_cond_config(
         "vfi_channel_order": resolved_order,
         "is_direct_vfi_ckpt": is_direct_vfi_ckpt,
         "metadata_source": meta_source,
+        "spatial_divisor": backbone_defaults["spatial_divisor"],
+        "vae_upsampling_factor": backbone_defaults["vae_upsampling_factor"],
+        "default_base_model_id": backbone_defaults["default_base_model_id"],
+        "default_vae_filename": backbone_defaults["default_vae_filename"],
     }
 
 
