@@ -1,27 +1,26 @@
 import argparse
 from collections import Counter
-import contextlib
-import datetime
 import json
-import math
 import os
 import random
-import signal
 import sys
 import time
 from typing import Optional
 import warnings
 
 import numpy as np
-from PIL import Image
 import torch
-from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from examples.wanvideo.vfi.data_curation._video_decode_worker import (
+    VIDEO_EXTS,
+    build_basename_map as _build_basename_map,
+    iter_decoded_videos_fault_tolerant,
+)
 from examples.wanvideo.vfi.data_curation.quality_metrics import (
     FLOW_BACKENDS,
     VFIMotionComplexityScorer,
@@ -40,8 +39,6 @@ from examples.wanvideo.vfi.data_curation.schema import (
     CurationGateConfig,
     assign_motion_bucket,
 )
-
-VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 
 
 def load_exclude_set(exclude_list_path: Optional[str]) -> set[str]:
@@ -216,240 +213,6 @@ def stage0_filter_openvidhd_metadata(
     return kept, dict(stats)
 
 
-def _ensure_rgb_uint8_array(arr: np.ndarray) -> np.ndarray:
-    if arr.ndim == 3:
-        return np.repeat(arr[..., None], 3, axis=-1)
-    if arr.shape[-1] == 4:
-        return arr[..., :3]
-    return arr
-
-
-def _fast_crop_and_resize_frame(frame: np.ndarray, target_h: int, target_w: int, has_cv2: bool) -> np.ndarray:
-    if frame.ndim == 2:
-        frame = np.repeat(frame[..., None], 3, axis=-1)
-    elif frame.shape[-1] == 4:
-        frame = frame[..., :3]
-    h0, w0 = int(frame.shape[0]), int(frame.shape[1])
-    if h0 == target_h and w0 == target_w:
-        return np.ascontiguousarray(frame, dtype=np.uint8)
-    scale = max(float(target_w) / float(w0), float(target_h) / float(h0))
-    crop_h = min(h0, max(1, int(round(float(target_h) / scale))))
-    crop_w = min(w0, max(1, int(round(float(target_w) / scale))))
-    y0 = (h0 - crop_h) // 2
-    x0 = (w0 - crop_w) // 2
-    cropped = frame[y0 : y0 + crop_h, x0 : x0 + crop_w]
-    if has_cv2:
-        import cv2
-
-        interp = cv2.INTER_AREA if (crop_h > target_h or crop_w > target_w) else cv2.INTER_LINEAR
-        return cv2.resize(cropped, (target_w, target_h), interpolation=interp)
-    return np.asarray(Image.fromarray(cropped).resize((target_w, target_h), Image.BILINEAR), dtype=np.uint8)
-
-
-@contextlib.contextmanager
-def _decode_timeout_guard(timeout_sec: int):
-    """
-    On Unix/Linux DataLoader worker main threads, enforce a per-video SIGALRM wall-clock timeout
-    so corrupted/stalled MP4 files raise `TimeoutError` instead of hanging the worker forever.
-    """
-    if timeout_sec <= 0 or not hasattr(signal, "SIGALRM"):
-        yield
-        return
-
-    def _on_timeout(signum, frame):
-        raise TimeoutError(f"Video decode timed out after {timeout_sec}s")
-
-    prev_handler = signal.getsignal(signal.SIGALRM)
-    signal.signal(signal.SIGALRM, _on_timeout)
-    signal.alarm(int(timeout_sec))
-    try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, prev_handler)
-
-
-def _collate_first(batch):
-    return batch[0]
-
-
-def _decode_worker_init_fn(worker_id: int):
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
-    try:
-        torch.set_num_threads(1)
-    except Exception:
-        pass
-
-
-class _SinglePassStage1WorkerDataset(Dataset):
-    """
-    CPU DataLoader worker executing fast single-pass video decoding & aspect-preserving proxy resize
-    to `(T, 240, 416, 3)` uint8 (exact 1/2 scale of `480x832`):
-      - With `decord`: uses FFmpeg `libswscale` native scaled decode `(width=sw, height=sh)` + zero-copy
-        center-crop slice (~10x faster and ~20x lower RAM than decoding full 1080p into Python PIL loops);
-      - Automatic fallback to `imageio` if `decord` is missing or errors on an unusual/damaged stream;
-      - Per-video `SIGALRM` timeout + empty-file check so corrupted/unreadable videos are safely skipped.
-    Stage 1 tensor metrics (shot segmentation, sharpness/blur/overlay, linear gain) are executed on the
-    main process GPU (`extract_stage1_candidates_on_device`) so CPU workers never stall the GPU.
-    """
-
-    def __init__(
-        self,
-        items: list[dict],
-        videos_dir: str,
-        basename_cache_path: Optional[str] = None,
-        num_frames: int = 65,
-        proxy_size: tuple[int, int] = (240, 416),
-        decord_num_threads: int = 1,
-        max_decode_frames: int = 600,
-        decode_timeout_sec: int = 30,
-    ):
-        self.items = items
-        self.videos_dir = videos_dir
-        self.basename_cache_path = basename_cache_path
-        self._basename_index: Optional[dict[str, str]] = None
-        self.num_frames = num_frames
-        self.proxy_h, self.proxy_w = proxy_size
-        self.decord_num_threads = max(1, int(decord_num_threads))
-        self.max_decode_frames = max(num_frames, int(max_decode_frames))
-        self.decode_timeout_sec = max(0, int(decode_timeout_sec))
-        try:
-            import decord  # noqa: F401
-            self._has_decord = True
-        except ImportError:
-            self._has_decord = False
-        try:
-            import cv2  # noqa: F401
-            self._has_cv2 = True
-        except ImportError:
-            self._has_cv2 = False
-
-    def __len__(self) -> int:
-        return len(self.items)
-
-    def _get_basename_index(self) -> dict[str, str]:
-        if self._basename_index is None:
-            if self.basename_cache_path and os.path.isfile(self.basename_cache_path):
-                with open(self.basename_cache_path, "r", encoding="utf-8") as f:
-                    self._basename_index = json.load(f)
-            else:
-                self._basename_index = _build_basename_map(self.videos_dir)
-        return self._basename_index
-
-    def _resolve_path(self, rel_path: str) -> str:
-        if os.path.isabs(rel_path) and os.path.isfile(rel_path):
-            return rel_path
-        direct = os.path.join(self.videos_dir, rel_path)
-        if os.path.isfile(direct):
-            return direct
-        idx = self._get_basename_index()
-        base = os.path.basename(rel_path)
-        if base in idx:
-            return idx[base]
-        raise FileNotFoundError(f"Video file not found: `{direct}`")
-
-    def _decode_with_decord(self, abs_path: str) -> tuple[np.ndarray, float]:
-        import decord
-
-        th, tw = self.proxy_h, self.proxy_w
-        vr_probe = decord.VideoReader(abs_path, num_threads=1)
-        total = min(len(vr_probe), self.max_decode_frames)
-        fps = float(vr_probe.get_avg_fps() or 24.0)
-        if total < self.num_frames:
-            del vr_probe
-            raise ValueError(f"Short video ({total} < {self.num_frames})")
-
-        first_frame = vr_probe[0]
-        h0, w0 = int(first_frame.shape[0]), int(first_frame.shape[1])
-        scale = max(float(tw) / float(w0), float(th) / float(h0))
-        sh = max(th, int(math.ceil(h0 * scale)))
-        sw = max(tw, int(math.ceil(w0 * scale)))
-        if sh % 2 != 0:
-            sh += 1
-        if sw % 2 != 0:
-            sw += 1
-
-        if h0 == th and w0 == tw:
-            raw = vr_probe.get_batch(list(range(total))).asnumpy()
-            del vr_probe
-        else:
-            del vr_probe
-            vr = decord.VideoReader(abs_path, width=sw, height=sh, num_threads=self.decord_num_threads)
-            total = min(len(vr), total)
-            raw = vr.get_batch(list(range(total))).asnumpy()
-            del vr
-
-        raw = _ensure_rgb_uint8_array(raw)
-        if raw.shape[1] >= th and raw.shape[2] >= tw:
-            y0 = (raw.shape[1] - th) // 2
-            x0 = (raw.shape[2] - tw) // 2
-            return np.ascontiguousarray(raw[:, y0 : y0 + th, x0 : x0 + tw, :], dtype=np.uint8), fps
-
-        out = np.empty((raw.shape[0], th, tw, 3), dtype=np.uint8)
-        for i in range(raw.shape[0]):
-            out[i] = _fast_crop_and_resize_frame(raw[i], th, tw, self._has_cv2)
-        return out, fps
-
-    def _decode_with_imageio(self, abs_path: str) -> tuple[np.ndarray, float]:
-        import imageio
-
-        th, tw = self.proxy_h, self.proxy_w
-        reader = imageio.get_reader(abs_path)
-        try:
-            meta = reader.get_meta_data()
-            fps = float(meta.get("fps", 24.0) or 24.0)
-            frames = []
-            for idx, frame in enumerate(reader):
-                if idx >= self.max_decode_frames:
-                    break
-                frames.append(_fast_crop_and_resize_frame(np.asarray(frame), th, tw, self._has_cv2))
-            if len(frames) < self.num_frames:
-                raise ValueError(f"Short video ({len(frames)} < {self.num_frames})")
-            return np.stack(frames, axis=0), fps
-        finally:
-            reader.close()
-
-    def _decode_proxy_video(self, abs_path: str) -> tuple[np.ndarray, float]:
-        if os.path.getsize(abs_path) < 1024:
-            raise ValueError(f"Empty or truncated video file (<1KB): `{abs_path}`")
-        if self._has_decord:
-            try:
-                return self._decode_with_decord(abs_path)
-            except ValueError:
-                raise
-            except Exception as decord_err:
-                try:
-                    return self._decode_with_imageio(abs_path)
-                except Exception as imgio_err:
-                    raise RuntimeError(f"decord failed ({decord_err}); imageio failed ({imgio_err})") from imgio_err
-        return self._decode_with_imageio(abs_path)
-
-    def __getitem__(self, index: int) -> dict:
-        item = self.items[index]
-        rel_path = item["path"]
-        try:
-            abs_path = self._resolve_path(rel_path)
-            with _decode_timeout_guard(self.decode_timeout_sec):
-                proxy_frames, detected_fps = self._decode_proxy_video(abs_path)
-        except Exception as e:
-            return {"path": rel_path, "ok": False, "error": str(e), "reject_counts": {"decode_error": 1}}
-
-        fps = float(item.get("fps") or 0.0)
-        if fps <= 0.0:
-            fps = detected_fps
-
-        return {
-            "path": rel_path,
-            "caption": item.get("caption", ""),
-            "fps": fps,
-            "aesthetic_score": float(item.get("aesthetic_score", 5.0)),
-            "temporal_consistency": float(item.get("temporal_consistency", 1.0)),
-            "ok": True,
-            "proxy_frames": proxy_frames,
-        }
-
-
 @torch.no_grad()
 def extract_stage1_candidates_on_device(
     decoded_item: dict,
@@ -585,17 +348,6 @@ def extract_stage1_candidates_on_device(
     return chosen, reject_counts
 
 
-def _build_basename_map(videos_dir: str) -> dict[str, str]:
-    idx: dict[str, str] = {}
-    if not os.path.isdir(videos_dir):
-        return idx
-    for root, _, files in os.walk(videos_dir):
-        for fn in files:
-            if fn.lower().endswith(VIDEO_EXTS):
-                idx.setdefault(fn, os.path.join(root, fn))
-    return idx
-
-
 def merge_rank_score_files(output_dir: str, source_dataset: str = "openvidhd") -> tuple[str, dict]:
     rank_files = sorted(
         os.path.join(output_dir, fn)
@@ -679,22 +431,70 @@ def parse_args():
     p.add_argument("--flow_batch_size", type=int, default=32)
 
     # Parallelism & resume
-    p.add_argument("--num_workers", type=int, default=4, help="CPU decode workers per GPU rank.")
+    p.add_argument("--num_workers", type=int, default=4, help="Isolated CPU decode workers per GPU rank.")
     p.add_argument("--decord_num_threads", type=int, default=1)
-    p.add_argument("--decode_timeout_sec", type=int, default=30, help="Per-video decode timeout in seconds on Unix workers (0 disables).")
-    p.add_argument("--dist_timeout_hours", type=float, default=24.0, help="Distributed process group timeout in hours (default: 24h).")
+    p.add_argument("--decode_timeout_sec", type=int, default=45, help="Hard wall-clock decode timeout per video (kills & respawns hung C++ worker).")
+    p.add_argument("--dist_timeout_hours", type=float, default=24.0, help="Max wait hours for all ranks to finish before Rank 0 merges.")
+    p.add_argument("--run_id", type=str, default=None, help="Shared launch token across ranks for lock-free file synchronization.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--merge_only", action="store_true", help="Only merge existing `scores_rank*.jsonl` files.")
     return p.parse_args()
 
 
-def _dist_barrier(local_rank: int):
-    if not torch.distributed.is_initialized():
-        return
-    if torch.cuda.is_available() and torch.distributed.get_backend() == "nccl":
-        torch.distributed.barrier(device_ids=[local_rank])
-    else:
-        torch.distributed.barrier()
+def _resolve_run_token(explicit_run_id: Optional[str]) -> str:
+    if explicit_run_id:
+        return str(explicit_run_id)
+    if os.environ.get("CURATION_RUN_ID"):
+        return str(os.environ["CURATION_RUN_ID"])
+    elastic_id = os.environ.get("TORCHELASTIC_RUN_ID", "")
+    if elastic_id and elastic_id.lower() != "none":
+        return f"elastic_{elastic_id}_{os.environ.get('MASTER_PORT', '0')}"
+    return f"{os.environ.get('MASTER_ADDR', 'local')}_{os.environ.get('MASTER_PORT', '0')}_{os.getppid()}"
+
+
+def _write_rank_done_sentinel(output_dir: str, rank: int, run_token: str, scored_cnt: int):
+    done_file = os.path.join(output_dir, f".rank_done_{rank:02d}.json")
+    tmp_file = f"{done_file}.{os.getpid()}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {"run_token": run_token, "rank": rank, "pid": os.getpid(), "scored_windows": scored_cnt, "ts": time.time()},
+            f,
+        )
+    os.replace(tmp_file, done_file)
+
+
+def _wait_for_all_ranks_done(output_dir: str, world_size: int, run_token: str, timeout_hours: float):
+    deadline = time.time() + max(0.1, float(timeout_hours)) * 3600.0
+    last_log = time.time()
+    while True:
+        ready_ranks: list[int] = []
+        for r in range(world_size):
+            p = os.path.join(output_dir, f".rank_done_{r:02d}.json")
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    obj = json.load(f)
+                if obj.get("run_token") == run_token:
+                    ready_ranks.append(r)
+            except Exception:
+                continue
+        if len(ready_ranks) == world_size:
+            for r in range(world_size):
+                try:
+                    os.remove(os.path.join(output_dir, f".rank_done_{r:02d}.json"))
+                except OSError:
+                    pass
+            return
+        now = time.time()
+        if now > deadline:
+            missing = [r for r in range(world_size) if r not in ready_ranks]
+            raise TimeoutError(f"Timed out after {timeout_hours}h waiting for ranks {missing} to finish.")
+        if now - last_log >= 30.0:
+            missing = [r for r in range(world_size) if r not in ready_ranks]
+            print(f"[Rank 0] Waiting for peer ranks {missing} to finish ({len(ready_ranks)}/{world_size} done)...")
+            last_log = now
+        time.sleep(0.5)
 
 
 def _prepare_basename_cache_if_needed(
@@ -702,7 +502,6 @@ def _prepare_basename_cache_if_needed(
     sample_items: list[dict],
     output_dir: str,
     rank: int,
-    local_rank: int,
     is_dist: bool,
 ) -> Optional[str]:
     """
@@ -724,13 +523,17 @@ def _prepare_basename_cache_if_needed(
         t_idx = time.time()
         print(f"[Index] Nested video subdirectories detected under `{videos_dir}`; building basename index once on Rank 0...")
         idx_map = _build_basename_map(videos_dir)
-        tmp_p = cache_path + ".tmp"
+        tmp_p = f"{cache_path}.{os.getpid()}.tmp"
         with open(tmp_p, "w", encoding="utf-8") as f:
             json.dump(idx_map, f, ensure_ascii=False)
         os.replace(tmp_p, cache_path)
         print(f"[Index] Indexed {len(idx_map)} videos in {time.time() - t_idx:.2f}s -> `{cache_path}`")
-    if is_dist and torch.distributed.is_initialized():
-        _dist_barrier(local_rank)
+    elif is_dist:
+        wait_t0 = time.time()
+        while not os.path.isfile(cache_path):
+            if time.time() - wait_t0 > 600.0:
+                break
+            time.sleep(0.25)
     return cache_path if os.path.isfile(cache_path) else None
 
 
@@ -748,23 +551,13 @@ def main():
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     is_dist = world_size > 1
-    if is_dist and not torch.distributed.is_initialized():
-        if torch.cuda.is_available():
-            torch.cuda.set_device(local_rank)
-            device = f"cuda:{local_rank}"
-            dist_backend = "nccl"
-        else:
-            device = args.device
-            dist_backend = "gloo"
-        torch.distributed.init_process_group(
-            backend=dist_backend,
-            init_method="env://",
-            timeout=datetime.timedelta(hours=args.dist_timeout_hours),
-        )
-        # Eagerly establish communicator at startup while all ranks are synchronized,
-        # preventing lazy NCCL unique-ID TCPStore timeouts after long unbalanced scoring runs.
-        _dist_barrier(local_rank)
-    elif is_dist and torch.cuda.is_available():
+    run_token = _resolve_run_token(args.run_id)
+
+    # IMPORTANT: Do NOT initialize NCCL (`torch.distributed.init_process_group`) here!
+    # Ranks require ZERO inter-GPU tensor collectives. Initializing NCCL across 8 GPUs causes
+    # finished ranks (`Remaining=0`) spinning in `ncclAllReduce` (`barrier`) to deadlock NVLink P2P
+    # `cudaMalloc` calls on active ranks! Each rank runs as a completely independent single-GPU worker.
+    if is_dist and torch.cuda.is_available() and str(args.device).startswith("cuda"):
         torch.cuda.set_device(local_rank)
         device = f"cuda:{local_rank}"
     else:
@@ -806,7 +599,6 @@ def main():
         sample_items=kept_items,
         output_dir=args.output_dir,
         rank=rank,
-        local_rank=local_rank,
         is_dist=is_dist,
     )
 
@@ -825,28 +617,6 @@ def main():
     decode_err_printed = 0
 
     if len(todo_items) > 0:
-        worker_ds = _SinglePassStage1WorkerDataset(
-            items=todo_items,
-            videos_dir=args.videos_dir,
-            basename_cache_path=basename_cache_path,
-            num_frames=args.num_frames,
-            decord_num_threads=args.decord_num_threads,
-            decode_timeout_sec=args.decode_timeout_sec,
-        )
-        # IMPORTANT: Use `spawn` (never `fork`) when num_workers > 0 because CUDA & NCCL
-        # are already initialized in the main process; `fork` after NCCL init deadlocks on Linux!
-        loader_kwargs = {
-            "batch_size": 1,
-            "shuffle": False,
-            "num_workers": args.num_workers,
-            "collate_fn": _collate_first,
-        }
-        if args.num_workers > 0:
-            loader_kwargs["prefetch_factor"] = 2
-            loader_kwargs["multiprocessing_context"] = "spawn"
-            loader_kwargs["worker_init_fn"] = _decode_worker_init_fn
-        loader = DataLoader(worker_ds, **loader_kwargs)
-
         motion_scorer = VFIMotionComplexityScorer(
             backend=args.flow_backend,
             device=device,
@@ -859,8 +629,18 @@ def main():
             batch_size=args.flow_batch_size,
         )
 
+        decoded_stream = iter_decoded_videos_fault_tolerant(
+            items=todo_items,
+            videos_dir=args.videos_dir,
+            basename_cache_path=basename_cache_path,
+            num_frames=args.num_frames,
+            num_workers=args.num_workers,
+            decord_num_threads=args.decord_num_threads,
+            decode_timeout_sec=args.decode_timeout_sec,
+        )
+
         with open(rank_score_path, "a", encoding="utf-8") as sf, open(done_log_path, "a", encoding="utf-8") as pf:
-            pbar = tqdm(loader, desc=f"Scoring [Rank {rank}]", disable=(rank != 0))
+            pbar = tqdm(decoded_stream, total=len(todo_items), desc=f"Scoring [Rank {rank}]", disable=(rank != 0))
             for idx, res in enumerate(pbar):
                 if not res.get("ok"):
                     err_msg = str(res.get("error", "unknown decode error"))
@@ -936,13 +716,17 @@ def main():
             pf.flush()
 
     rank_funnel_path = os.path.join(args.output_dir, f"funnel_rank{rank:02d}.json")
-    tmp_funnel = rank_funnel_path + ".tmp"
+    tmp_funnel = f"{rank_funnel_path}.{os.getpid()}.tmp"
     with open(tmp_funnel, "w", encoding="utf-8") as rf:
         json.dump({"scored_windows": scored_cnt, "stage1_reject_counts": dict(reject_agg)}, rf, indent=2)
     os.replace(tmp_funnel, rank_funnel_path)
 
-    if is_dist and torch.distributed.is_initialized():
-        _dist_barrier(local_rank)
+    if is_dist:
+        _write_rank_done_sentinel(args.output_dir, rank, run_token, scored_cnt)
+        if rank != 0:
+            print(f"[Rank {rank}/{world_size}] Finished shard (scored_windows={scored_cnt}); exiting cleanly.")
+            return
+        _wait_for_all_ranks_done(args.output_dir, world_size, run_token, args.dist_timeout_hours)
 
     if rank == 0:
         merged_path, merge_summary = merge_rank_score_files(args.output_dir, source_dataset=args.source_dataset)
@@ -961,14 +745,11 @@ def main():
             **merge_summary,
         }
         report_path = os.path.join(args.output_dir, "scoring_funnel_summary.json")
-        tmp_report = report_path + ".tmp"
+        tmp_report = f"{report_path}.{os.getpid()}.tmp"
         with open(tmp_report, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
         os.replace(tmp_report, report_path)
         print(f"[Done] Merged {merge_summary['total_scored_clean_windows']} windows -> `{merged_path}` | Report -> `{report_path}`")
-
-    if is_dist and torch.distributed.is_initialized():
-        torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

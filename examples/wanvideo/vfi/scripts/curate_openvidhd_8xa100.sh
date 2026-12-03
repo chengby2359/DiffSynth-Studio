@@ -24,6 +24,8 @@ MODE="${MODE:-full}"  # pilot | full | synth | curriculum
 NUM_GPUS="${NUM_GPUS:-8}"
 MASTER_PORT="${MASTER_PORT:-}"
 DIST_TIMEOUT_HOURS="${DIST_TIMEOUT_HOURS:-24}"
+CURATION_RUN_ID="${CURATION_RUN_ID:-$(date +%s)_$$}"
+export CURATION_RUN_ID
 
 if [[ "${NUM_GPUS}" -gt 1 ]]; then
   if [[ -n "${MASTER_PORT}" ]]; then
@@ -75,6 +77,7 @@ if [[ "${MODE}" == "pilot" ]]; then
     --max_source_videos "${PILOT_VIDEOS}" \
     --num_workers "${NUM_WORKERS}" \
     --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
+    --run_id "${CURATION_RUN_ID}" \
     "${EXCLUDE_ARGS[@]}" \
     "${FLOW_ARGS[@]}"
 
@@ -99,6 +102,7 @@ elif [[ "${MODE}" == "full" ]]; then
     --output_dir "${FULL_SCORE_DIR}" \
     --num_workers "${NUM_WORKERS}" \
     --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
+    --run_id "${CURATION_RUN_ID}" \
     "${EXCLUDE_ARGS[@]}" \
     "${FLOW_ARGS[@]}"
 
