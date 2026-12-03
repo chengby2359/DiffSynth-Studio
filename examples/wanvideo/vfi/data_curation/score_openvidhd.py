@@ -1,12 +1,9 @@
 import argparse
 from collections import Counter
-import faulthandler
 import json
 import os
 import random
-import signal
 import sys
-import threading
 import time
 from typing import Optional
 import warnings
@@ -436,216 +433,13 @@ def parse_args():
     # Parallelism & resume
     p.add_argument("--num_workers", type=int, default=4, help="Isolated zero-PyTorch CPU decode workers per GPU rank.")
     p.add_argument("--decord_num_threads", type=int, default=1)
-    p.add_argument("--decode_timeout_sec", type=int, default=60, help="Hard wall-clock decode timeout per video in seconds (kills hung C++ decoders; default: 60s).")
+    p.add_argument("--decode_timeout_sec", type=int, default=15, help="Hard wall-clock decode timeout per video in seconds (default: 15s).")
     p.add_argument("--max_video_size_mb", type=float, default=500.0, help="Skip oversized/raw video files larger than this MB threshold (0 disables).")
     p.add_argument("--dist_timeout_hours", type=float, default=24.0, help="Max wait hours for all ranks to finish before Rank 0 merges.")
     p.add_argument("--run_id", type=str, default=None, help="Shared launch token across ranks for lock-free file synchronization.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--merge_only", action="store_true", help="Only merge existing `scores_rank*.jsonl` files.")
-
-    # Hang diagnostics
-    p.add_argument("--heartbeat_sec", type=float, default=30.0, help="Every rank prints a status heartbeat (phase / pool state) at this interval (0 disables).")
-    p.add_argument("--stall_dump_sec", type=float, default=180.0, help="Dump ALL thread stacks (faulthandler) whenever a rank makes no per-video progress for this long (0 disables).")
-    p.add_argument("--skip_gpu_selfcheck", action="store_true", help="Skip the synthetic Stage-1 + flow GPU self-check before decoding real videos.")
-    p.add_argument("--selfcheck_timeout_sec", type=float, default=180.0, help="Abort (with stack dump) if the GPU self-check does not finish within this time.")
-    p.add_argument("--log_first_n", type=int, default=3, help="Print per-stage timing (decode / stage1 / flow) for the first N videos of each rank.")
     return p.parse_args()
-
-
-# ======================================================================================
-# Hang diagnostics: faulthandler stack dumps, heartbeat watchdog & synthetic GPU self-check
-# ======================================================================================
-def _install_hang_diagnostics() -> None:
-    """`kill -USR1 <pid>` dumps all Python thread stacks of a live rank to stderr (works even when the
-    main thread is blocked inside a C/CUDA call)."""
-    faulthandler.enable(file=sys.stderr, all_threads=True)
-    if hasattr(signal, "SIGUSR1"):
-        try:
-            faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True, chain=False)
-        except (RuntimeError, ValueError):
-            pass
-
-
-def _rank_log(rank: int, msg: str) -> None:
-    line = f"[Rank {rank}] {msg}"
-    if rank == 0:
-        tqdm.write(line)
-        sys.stdout.flush()
-    else:
-        print(line, flush=True)
-
-
-class _ProgressWatchdog:
-    """
-    Tracks the main loop phase (`decode_wait` / `stage1_gpu` / `flow_gpu` / ...) and:
-      - prints a heartbeat every `heartbeat_sec` from a daemon thread (phase, elapsed, pool in-flight items);
-      - re-arms `faulthandler.dump_traceback_later(stall_dump_sec, repeat=True)` on every completed video, so
-        a genuine stall prints full C-level-safe stacks of every thread without any external tool.
-    """
-
-    def __init__(self, rank: int, total: int, pool_stats: dict, heartbeat_sec: float, stall_dump_sec: float):
-        self.rank = rank
-        self.total = total
-        self.pool_stats = pool_stats
-        self.heartbeat_sec = float(heartbeat_sec)
-        self.stall_dump_sec = float(stall_dump_sec)
-        self.done = 0
-        self.phase = "starting"
-        self.item = ""
-        self.phase_t0 = time.time()
-        self.last_progress_t = time.time()
-        self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-
-    def set_phase(self, phase: str, item: str = "") -> None:
-        self.phase = phase
-        self.item = item
-        self.phase_t0 = time.time()
-
-    def progress(self) -> None:
-        self.done += 1
-        self.last_progress_t = time.time()
-        self._arm_stack_dump()
-
-    def _arm_stack_dump(self) -> None:
-        if self.stall_dump_sec > 0:
-            faulthandler.cancel_dump_traceback_later()
-            faulthandler.dump_traceback_later(self.stall_dump_sec, repeat=True, file=sys.stderr, exit=False)
-
-    def _status_line(self) -> str:
-        now = time.time()
-        ps = self.pool_stats
-        inflight = ps.get("inflight") or []
-        oldest = ""
-        if inflight:
-            path, t0 = min(inflight, key=lambda x: x[1])
-            oldest = f" oldest_inflight={now - t0:.0f}s `{path}`"
-        return (
-            f"[Heartbeat] done={self.done}/{self.total} phase={self.phase} ({now - self.phase_t0:.0f}s)"
-            f"{(' item=`' + self.item + '`') if self.item else ''} | since_last_progress={now - self.last_progress_t:.0f}s"
-            f" | pool_phase={ps.get('phase', '-')} busy={len(inflight)} spawned={ps.get('spawned', 0)}"
-            f" timeouts={ps.get('timeouts', 0)} crashes={ps.get('crashes', 0)}{oldest}"
-        )
-
-    def _loop(self) -> None:
-        while not self._stop.wait(self.heartbeat_sec):
-            try:
-                _rank_log(self.rank, self._status_line())
-            except Exception:
-                pass
-
-    def start(self) -> None:
-        self._arm_stack_dump()
-        if self.heartbeat_sec > 0:
-            self._thread = threading.Thread(target=self._loop, name=f"heartbeat_rank{self.rank}", daemon=True)
-            self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        faulthandler.cancel_dump_traceback_later()
-
-
-def _report_foreign_gpu_processes(rank: int, device: str) -> None:
-    """Warn if other processes (zombie ranks from earlier killed runs, training jobs) still hold this GPU."""
-    if not str(device).startswith("cuda"):
-        return
-    try:
-        info = torch.cuda.list_gpu_processes(torch.device(device))
-    except Exception:
-        return
-    lines = [ln.strip() for ln in str(info).splitlines()[1:] if ln.strip()]
-    foreign = [ln for ln in lines if "process" in ln and str(os.getpid()) not in ln]
-    if foreign:
-        _rank_log(
-            rank,
-            f"[GPU][Warn] {device} is shared with {len(foreign)} other process(es): {foreign[:4]} "
-            "(zombie ranks from killed runs or training jobs can stall CUDA calls; check `nvidia-smi`).",
-        )
-
-
-def _make_synthetic_proxy_video(num_frames: int, h: int = 240, w: int = 416, seed: int = 0) -> np.ndarray:
-    """Smoothly translating random texture (no cuts, no dup frames) so every Stage-1 branch executes."""
-    rng = np.random.default_rng(seed)
-    big = rng.integers(0, 256, size=(h // 4 + 8, (w + 4 * num_frames) // 4 + 8, 3), dtype=np.uint8)
-    big = np.repeat(np.repeat(big, 4, axis=0), 4, axis=1)
-    frames = np.stack([big[:h, 4 * t // 2 : 4 * t // 2 + w] for t in range(num_frames)], axis=0)
-    return np.ascontiguousarray(frames)
-
-
-def _run_gpu_selfcheck(
-    rank: int,
-    device: str,
-    motion_scorer: VFIMotionComplexityScorer,
-    args,
-    gates: CurationGateConfig,
-) -> None:
-    """
-    Execute the exact consumer path (H2D copy, Stage-1 GPU metrics, SEA-RAFT flow, lstsq/quantile) on a
-    synthetic clip BEFORE starting the decode pool. If it hangs -> GPU/driver/zombie-context problem
-    (stacks are dumped and the rank exits); if it passes -> any later stall lies in decoding/storage.
-    """
-    timeout = float(args.selfcheck_timeout_sec)
-    if timeout > 0:
-        faulthandler.dump_traceback_later(timeout, repeat=False, file=sys.stderr, exit=True)
-    try:
-        t0 = time.time()
-        if str(device).startswith("cuda"):
-            a = torch.randn(1024, 1024, device=device)
-            float((a @ a).sum().item())
-            torch.cuda.synchronize(device)
-        t_sync = time.time() - t0
-
-        t1 = time.time()
-        span = (args.num_frames - 1) * 2 + 1
-        synth = {
-            "ok": True,
-            "path": "<selfcheck>",
-            "fps": 50.0,
-            "aesthetic_score": 6.0,
-            "temporal_consistency": 1.0,
-            "proxy_frames": _make_synthetic_proxy_video(span + 8),
-        }
-        _, _ = extract_stage1_candidates_on_device(
-            decoded_item=synth,
-            num_frames=args.num_frames,
-            vfi_stride=args.vfi_stride,
-            window_step=args.window_step,
-            max_windows_per_video=args.max_windows_per_video,
-            gates=gates,
-            enable_hfr_stride2=True,
-            device=device,
-        )
-        if str(device).startswith("cuda"):
-            torch.cuda.synchronize(device)
-        t_stage1 = time.time() - t1
-
-        t2 = time.time()
-        win = _to_tchw_float255(synth["proxy_frames"][: args.num_frames], device=device, assume_255=True)
-        motion_scorer.score_window(win, vfi_stride=args.vfi_stride, assume_255=True)
-        if str(device).startswith("cuda"):
-            torch.cuda.synchronize(device)
-        t_flow = time.time() - t2
-    finally:
-        if timeout > 0:
-            faulthandler.cancel_dump_traceback_later()
-    _rank_log(rank, f"[SelfCheck] GPU path OK on {device}: cuda_sync={t_sync:.2f}s stage1={t_stage1:.2f}s flow={t_flow:.2f}s")
-
-
-def _attach_abs_paths(items: list[dict], videos_dir: str, basename_cache_path: Optional[str]) -> None:
-    """Resolve absolute video paths ONCE in the main process (decode workers then never load the basename
-    index JSON, which for ~1M-file trees is ~100MB and was re-parsed by every respawned worker)."""
-    index: Optional[dict[str, str]] = None
-    if basename_cache_path and os.path.isfile(basename_cache_path):
-        with open(basename_cache_path, "r", encoding="utf-8") as f:
-            index = json.load(f)
-    for it in items:
-        rp = it["path"]
-        if os.path.isabs(rp):
-            it["abs_path"] = rp
-        elif index is not None and os.path.basename(rp) in index:
-            it["abs_path"] = index[os.path.basename(rp)]
-        else:
-            it["abs_path"] = os.path.join(videos_dir, rp)
 
 
 def _resolve_run_token(explicit_run_id: Optional[str]) -> str:
@@ -746,7 +540,6 @@ def _prepare_basename_cache_if_needed(
 
 def main():
     warnings.filterwarnings("ignore", message="torch.meshgrid: in an upcoming release.*")
-    _install_hang_diagnostics()
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -800,11 +593,7 @@ def main():
             done_paths = {ln.strip() for ln in df if ln.strip()}
     todo_items = [it for it in rank_items if it["path"] not in done_paths]
     if rank == 0 or len(done_paths) > 0:
-        print(
-            f"[Rank {rank}/{world_size}] Assigned={len(rank_items)}, AlreadyDone={len(done_paths)}, "
-            f"Remaining={len(todo_items)} | pid={os.getpid()} (`kill -USR1 {os.getpid()}` dumps stacks)",
-            flush=True,
-        )
+        print(f"[Rank {rank}/{world_size}] Assigned={len(rank_items)}, AlreadyDone={len(done_paths)}, Remaining={len(todo_items)}")
 
     basename_cache_path = _prepare_basename_cache_if_needed(
         videos_dir=args.videos_dir,
@@ -829,8 +618,6 @@ def main():
     decode_err_printed = 0
 
     if len(todo_items) > 0:
-        _report_foreign_gpu_processes(rank, device)
-        t_model = time.time()
         motion_scorer = VFIMotionComplexityScorer(
             backend=args.flow_backend,
             device=device,
@@ -842,54 +629,39 @@ def main():
             raft_ckpt_path=args.raft_ckpt_path,
             batch_size=args.flow_batch_size,
         )
-        _rank_log(rank, f"Flow model `{args.flow_backend}` loaded on {device} in {time.time() - t_model:.1f}s.")
-        if not args.skip_gpu_selfcheck:
-            _run_gpu_selfcheck(rank, device, motion_scorer, args, gates)
+        if rank == 0:
+            print(
+                f"[Rank 0] Flow model `{args.flow_backend}` ready on {device}; "
+                f"starting decode pool (remaining={len(todo_items)}, workers={args.num_workers}, timeout={args.decode_timeout_sec}s)...",
+                flush=True,
+            )
 
-        _attach_abs_paths(todo_items, args.videos_dir, basename_cache_path)
-        _rank_log(
-            rank,
-            f"Starting decode pool (remaining={len(todo_items)}, workers={args.num_workers}, "
-            f"timeout={args.decode_timeout_sec}s, first=`{todo_items[0]['abs_path']}`)...",
-        )
-
-        pool_stats: dict = {}
         decoded_stream = iter_decoded_videos_fault_tolerant(
             items=todo_items,
             videos_dir=args.videos_dir,
-            basename_cache_path=None,
+            basename_cache_path=basename_cache_path,
             num_frames=args.num_frames,
             num_workers=args.num_workers,
             decord_num_threads=args.decord_num_threads,
             decode_timeout_sec=args.decode_timeout_sec,
             max_video_size_mb=args.max_video_size_mb,
-            stats=pool_stats,
         )
-        watchdog = _ProgressWatchdog(rank, len(todo_items), pool_stats, args.heartbeat_sec, args.stall_dump_sec)
-        watchdog.start()
 
         with open(rank_score_path, "a", encoding="utf-8") as sf, open(done_log_path, "a", encoding="utf-8") as pf:
-            pbar = tqdm(total=len(todo_items), desc=f"Scoring [Rank {rank}]", disable=(rank != 0))
-            stream_iter = iter(decoded_stream)
-            idx = 0
-            while True:
-                watchdog.set_phase("decode_wait")
-                t_wait0 = time.time()
-                try:
-                    res = next(stream_iter)
-                except StopIteration:
-                    break
-                t_stage1 = time.time()
-                t_wait = t_stage1 - t_wait0
+            pbar = tqdm(decoded_stream, total=len(todo_items), desc=f"Scoring [Rank {rank}]", disable=(rank != 0))
+            for idx, res in enumerate(pbar):
                 if not res.get("ok"):
                     err_msg = str(res.get("error", "unknown decode error"))
                     with open(decode_err_log_path, "a", encoding="utf-8") as ef:
                         ef.write(json.dumps({"path": res["path"], "error": err_msg}, ensure_ascii=False) + "\n")
                     if decode_err_printed < 10:
-                        _rank_log(rank, f"[DecodeSkip] `{res['path']}`: {err_msg}")
+                        msg = f"[Rank {rank}][DecodeSkip] `{res['path']}`: {err_msg}"
+                        if rank == 0:
+                            tqdm.write(msg)
+                        else:
+                            print(msg, flush=True)
                         decode_err_printed += 1
 
-                watchdog.set_phase("stage1_gpu", res.get("path", ""))
                 candidates, rej_counts = extract_stage1_candidates_on_device(
                     decoded_item=res,
                     num_frames=args.num_frames,
@@ -900,11 +672,8 @@ def main():
                     enable_hfr_stride2=not args.disable_hfr_stride2,
                     device=device,
                 )
-                t_flow = time.time()
-                t_stage1 = t_flow - t_stage1
                 for k, v in rej_counts.items():
                     reject_agg[k] += v
-                watchdog.set_phase("flow_gpu", res.get("path", ""))
                 for cand in candidates:
                     m_flow = motion_scorer.score_window(
                         cand["proxy_window"], vfi_stride=args.vfi_stride, assume_255=True
@@ -953,22 +722,9 @@ def main():
 
                 # Flush immediately on EVERY video so even if interrupted (`Ctrl+C`), already-scored or
                 # timed-out/corrupted videos are permanently recorded and never retried on resume!
-                watchdog.set_phase("write", res.get("path", ""))
                 sf.flush()
                 pf.write(res["path"] + "\n")
                 pf.flush()
-                if idx < max(0, int(args.log_first_n)):
-                    _rank_log(
-                        rank,
-                        f"[Timing #{idx + 1}] `{res.get('path')}` ok={bool(res.get('ok'))} "
-                        f"decode={float(res.get('decode_ms', 0.0)) / 1000.0:.2f}s(worker) wait={t_wait:.2f}s "
-                        f"stage1={t_stage1:.2f}s flow={time.time() - t_flow:.2f}s windows={len(candidates)}",
-                    )
-                idx += 1
-                watchdog.progress()
-                pbar.update(1)
-            pbar.close()
-        watchdog.stop()
 
     rank_funnel_path = os.path.join(args.output_dir, f"funnel_rank{rank:02d}.json")
     tmp_funnel = f"{rank_funnel_path}.{os.getpid()}.tmp"
