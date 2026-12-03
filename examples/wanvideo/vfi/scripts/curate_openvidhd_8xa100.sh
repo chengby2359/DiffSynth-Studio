@@ -15,6 +15,7 @@ set -euo pipefail
 # ======================================================================================
 
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
@@ -22,6 +23,7 @@ fi
 MODE="${MODE:-full}"  # pilot | full | synth | curriculum
 NUM_GPUS="${NUM_GPUS:-8}"
 MASTER_PORT="${MASTER_PORT:-}"
+DIST_TIMEOUT_HOURS="${DIST_TIMEOUT_HOURS:-24}"
 
 if [[ "${NUM_GPUS}" -gt 1 ]]; then
   if [[ -n "${MASTER_PORT}" ]]; then
@@ -72,6 +74,7 @@ if [[ "${MODE}" == "pilot" ]]; then
     --output_dir "${PILOT_DIR}/scores" \
     --max_source_videos "${PILOT_VIDEOS}" \
     --num_workers "${NUM_WORKERS}" \
+    --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
     "${EXCLUDE_ARGS[@]}" \
     "${FLOW_ARGS[@]}"
 
@@ -95,6 +98,7 @@ elif [[ "${MODE}" == "full" ]]; then
     --metadata_path "${METADATA_CSV}" \
     --output_dir "${FULL_SCORE_DIR}" \
     --num_workers "${NUM_WORKERS}" \
+    --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
     "${EXCLUDE_ARGS[@]}" \
     "${FLOW_ARGS[@]}"
 

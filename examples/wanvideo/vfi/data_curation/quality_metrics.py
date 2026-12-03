@@ -23,20 +23,29 @@ DEFAULT_LOCAL_SEA_RAFT_REPO = r"D:\Code\vfi\SEA-RAFT"
 FLOW_BACKENDS = ("sea_raft", "pwcnet", "raft_small", "diff_proxy")
 
 
-def _to_tchw_float255(frames: torch.Tensor | np.ndarray, device: torch.device | str = "cpu") -> torch.Tensor:
+def _to_tchw_float255(
+    frames: torch.Tensor | np.ndarray,
+    device: torch.device | str = "cpu",
+    assume_255: bool = False,
+) -> torch.Tensor:
     """
     Convert `(T, H, W, 3)` uint8/float or `(T, 3, H, W)` tensor into `(T, 3, H, W)` float32 in `[0, 255]`.
     """
+    is_uint8 = False
     if isinstance(frames, np.ndarray):
+        is_uint8 = frames.dtype == np.uint8
         t = torch.from_numpy(frames)
     else:
+        is_uint8 = frames.dtype == torch.uint8
         t = frames
     if t.ndim != 4:
         raise ValueError(f"Expected 4D video tensor, got shape={tuple(t.shape)}")
     if t.shape[-1] == 3 and t.shape[1] != 3:
         t = t.permute(0, 3, 1, 2)
-    t = t.to(device=device, dtype=torch.float32)
-    if t.numel() > 0 and float(t.max().item()) <= 1.05 and frames.dtype != np.uint8 and getattr(frames, "dtype", None) != torch.uint8:
+    target_device = torch.device(device)
+    if t.device != target_device or t.dtype != torch.float32:
+        t = t.to(device=target_device, dtype=torch.float32)
+    if not assume_255 and not is_uint8 and t.numel() > 0 and float(t.max().item()) <= 1.05:
         t = t * 255.0
     return t.contiguous()
 
@@ -53,12 +62,16 @@ def _rgb_to_luma(tchw_255: torch.Tensor) -> torch.Tensor:
 # 1. D1: Shot-Cut Segmentation & Temporal Integrity (Duplicate / Pulldown Detection)
 # ======================================================================================
 @torch.no_grad()
-def compute_frame_transition_signals(frames: torch.Tensor | np.ndarray, device: str = "cpu") -> dict[str, np.ndarray]:
+def compute_frame_transition_signals(
+    frames: torch.Tensor | np.ndarray,
+    device: str = "cpu",
+    assume_255: bool = False,
+) -> dict[str, np.ndarray]:
     """
     Compute per-transition frame difference `l1_diff[t]` and 4x4 spatial-grid 16-bin RGB histogram L1
     distance `hist_dist[t]` for `t = 0 .. T - 2` (in `[0, 1]` scale for histogram distance).
     """
-    x = _to_tchw_float255(frames, device=device)
+    x = _to_tchw_float255(frames, device=device, assume_255=assume_255)
     t_len, _, h, w = x.shape
     if t_len < 2:
         empty = np.zeros((0,), dtype=np.float32)
@@ -91,6 +104,7 @@ def segment_single_shots(
     cut_peak_ratio_thresh: float = 6.0,
     hist_cut_thresh: float = 0.42,
     device: str = "cpu",
+    assume_255: bool = False,
 ) -> tuple[list[tuple[int, int]], dict[str, np.ndarray]]:
     """
     Split a raw `[0, T)` video into contiguous cut-free `[start, end)` segments (`end` exclusive)
@@ -99,7 +113,7 @@ def segment_single_shots(
       - `hist_dist[t] >= hist_cut_thresh` AND local peak ratio `>= 2.8`, OR
       - `l1_diff[t] >= 18.0` AND local peak ratio `>= cut_peak_ratio_thresh`.
     """
-    sigs = compute_frame_transition_signals(frames, device=device)
+    sigs = compute_frame_transition_signals(frames, device=device, assume_255=assume_255)
     l1 = sigs["l1_diff"]
     hd = sigs["hist_dist"]
     total_t = len(l1) + 1
@@ -135,20 +149,15 @@ def segment_single_shots(
     return segments, sigs
 
 
-@torch.no_grad()
-def compute_temporal_integrity_metrics(
-    window_frames: torch.Tensor | np.ndarray,
+def compute_temporal_integrity_from_signals(
+    l1: np.ndarray,
+    hd: np.ndarray,
     dup_pixel_diff_thresh: float = 0.55,
-    device: str = "cpu",
 ) -> dict[str, float]:
     """
-    Compute `cut_peak_ratio`, `hist_cut_max`, and `dup_ratio` over a 65-frame window.
-    `dup_ratio` catches 3:2 pulldown / dropped-frame stutter: transitions where `l1_diff[t]` drops
-    near zero (`< dup_pixel_diff_thresh` or `< 0.08 * median_diff`) inside an otherwise moving clip.
+    Compute `cut_peak_ratio`, `hist_cut_max`, and `dup_ratio` directly from precomputed per-transition
+    `l1_diff` and `hist_dist` arrays (zero recomputation when slicing shot-segmentation signals).
     """
-    sigs = compute_frame_transition_signals(window_frames, device=device)
-    l1 = sigs["l1_diff"]
-    hd = sigs["hist_dist"]
     if l1.size == 0:
         return {"cut_peak_ratio": 1.0, "hist_cut_max": 0.0, "dup_ratio": 0.0}
 
@@ -172,6 +181,23 @@ def compute_temporal_integrity_metrics(
     }
 
 
+@torch.no_grad()
+def compute_temporal_integrity_metrics(
+    window_frames: torch.Tensor | np.ndarray,
+    dup_pixel_diff_thresh: float = 0.55,
+    device: str = "cpu",
+) -> dict[str, float]:
+    """
+    Compute `cut_peak_ratio`, `hist_cut_max`, and `dup_ratio` over a 65-frame window.
+    `dup_ratio` catches 3:2 pulldown / dropped-frame stutter: transitions where `l1_diff[t]` drops
+    near zero (`< dup_pixel_diff_thresh` or `< 0.08 * median_diff`) inside an otherwise moving clip.
+    """
+    sigs = compute_frame_transition_signals(window_frames, device=device)
+    return compute_temporal_integrity_from_signals(
+        sigs["l1_diff"], sigs["hist_dist"], dup_pixel_diff_thresh=dup_pixel_diff_thresh
+    )
+
+
 # ======================================================================================
 # 2. D2 & D5: Spatial Cleanliness (Sharpness, Blur Ratio, Overlay/Logo, Blockiness) & Gain
 # ======================================================================================
@@ -180,6 +206,7 @@ def compute_spatial_cleanliness_metrics(
     window_frames: torch.Tensor | np.ndarray,
     vfi_stride: int = 4,
     device: str = "cpu",
+    assume_255: bool = False,
 ) -> dict[str, float]:
     """
     Vectorized pure-PyTorch spatial cleanliness & artifact quantification:
@@ -189,29 +216,29 @@ def compute_spatial_cleanliness_metrics(
       - `overlay_ratio`: OCR-free static watermark / subtitle / TV logo area fraction
       - `blockiness`: 8x8 macroblock boundary discontinuity index
     """
-    x = _to_tchw_float255(window_frames, device=device)
+    x = _to_tchw_float255(window_frames, device=device, assume_255=assume_255)
     luma = _rgb_to_luma(x)  # (T, 1, H, W)
     t_len, _, h, w = luma.shape
 
     # 1. Detect top/bottom/left/right constant letterbox / pillarbox bars
     row_std = luma.std(dim=(0, 3)).squeeze(0)   # (H,)
     row_mean = luma.mean(dim=(0, 3)).squeeze(0)  # (H,)
-    is_bar_row = (row_std < 2.5) & ((row_mean < 18.0) | (row_mean > 242.0))
+    is_bar_row = ((row_std < 2.5) & ((row_mean < 18.0) | (row_mean > 242.0))).cpu().tolist()
     top_bars = 0
-    while top_bars < h // 3 and bool(is_bar_row[top_bars].item()):
+    while top_bars < h // 3 and is_bar_row[top_bars]:
         top_bars += 1
     bot_bars = 0
-    while bot_bars < h // 3 and bool(is_bar_row[h - 1 - bot_bars].item()):
+    while bot_bars < h // 3 and is_bar_row[h - 1 - bot_bars]:
         bot_bars += 1
 
     col_std = luma.std(dim=(0, 2)).squeeze(0)   # (W,)
     col_mean = luma.mean(dim=(0, 2)).squeeze(0)  # (W,)
-    is_bar_col = (col_std < 2.5) & ((col_mean < 18.0) | (col_mean > 242.0))
+    is_bar_col = ((col_std < 2.5) & ((col_mean < 18.0) | (col_mean > 242.0))).cpu().tolist()
     left_bars = 0
-    while left_bars < w // 3 and bool(is_bar_col[left_bars].item()):
+    while left_bars < w // 3 and is_bar_col[left_bars]:
         left_bars += 1
     right_bars = 0
-    while right_bars < w // 3 and bool(is_bar_col[w - 1 - right_bars].item()):
+    while right_bars < w // 3 and is_bar_col[w - 1 - right_bars]:
         right_bars += 1
 
     active_h = max(16, h - top_bars - bot_bars)
@@ -280,12 +307,13 @@ def compute_linear_interp_gain(
     window_frames: torch.Tensor | np.ndarray,
     vfi_stride: int = 4,
     device: str = "cpu",
+    assume_255: bool = False,
 ) -> dict[str, float]:
     """
     Compute parameter-free pixel linear interpolation PSNR across intermediate frames (`17 -> 65`)
     and VFI information gain `H_vfi = clip(36.0 - linear_psnr, 0.0, 20.0)`.
     """
-    x = _to_tchw_float255(window_frames, device=device)
+    x = _to_tchw_float255(window_frames, device=device, assume_255=assume_255)
     t_len = x.shape[0]
     if t_len <= vfi_stride or (t_len - 1) % vfi_stride != 0:
         return {"linear_psnr": 25.0, "vfi_info_gain": 11.0}
@@ -659,13 +687,17 @@ class VFIMotionComplexityScorer:
         self,
         window_frames: torch.Tensor | np.ndarray,
         vfi_stride: int = 4,
+        assume_255: bool = False,
     ) -> dict[str, float]:
         """
         Compute D3 & D4 motion metrics on a 65-frame window (only requiring keyframes `0, 4, ..., 64`
         and midpoint frames `2, 6, ..., 62` -> 32 proxy pairs total!).
         All displacements are scaled to `(target_h, target_w)` = `(480, 832)` pixel coordinates.
         """
-        x = _to_tchw_float255(window_frames, device="cpu")
+        if isinstance(window_frames, torch.Tensor) and window_frames.device == self.device:
+            x = _to_tchw_float255(window_frames, device=self.device, assume_255=assume_255)
+        else:
+            x = _to_tchw_float255(window_frames, device="cpu", assume_255=assume_255)
         t_len, _, h, w = x.shape
         num_intervals = (t_len - 1) // vfi_stride
         if num_intervals < 1:
@@ -684,7 +716,7 @@ class VFIMotionComplexityScorer:
         needed = sorted(set(key_idx + mid_idx))
         idx_map = {orig_i: sub_i for sub_i, orig_i in enumerate(needed)}
 
-        sub_frames = x[needed].to(self.device)
+        sub_frames = x[needed].to(self.device) if x.device != self.device else x[needed]
         if (h, w) != (self.proxy_h, self.proxy_w):
             sub_frames = F.interpolate(
                 sub_frames, size=(self.proxy_h, self.proxy_w), mode="bilinear", align_corners=False
