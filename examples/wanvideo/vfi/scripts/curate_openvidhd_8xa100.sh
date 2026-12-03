@@ -15,7 +15,7 @@ set -euo pipefail
 # ======================================================================================
 
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
