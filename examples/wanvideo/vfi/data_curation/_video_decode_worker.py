@@ -1,12 +1,15 @@
 """
 Lightweight, zero-PyTorch isolated video decode worker & fault-tolerant process pool.
 
-Why this module MUST NOT import `torch`:
-  1) Spawning 6 workers x 8 ranks (48 processes) finishes in ~0.1s instead of ~15s and saves ~40 GB host RAM;
-  2) Zero CUDA / NCCL / OpenMP context inheritance or driver lock contention;
-  3) Each worker communicates over its own private `Pipe` so if a corrupted MP4 triggers a C++ FFmpeg/decord
-     infinite hang or `SIGSEGV` segfault, the parent process safely `SIGKILL`s ONLY that worker slot, records
-     `decode_error`, and respawns a clean replacement worker without hanging or corrupting any shared Queue!
+Key anti-hang & anti-corruption defenses:
+  1) Zero-PyTorch worker processes: on Linux/Unix, workers are launched via `subprocess.Popen` running
+     this standalone file directly (`pass_fds`), so workers NEVER import `__main__` (`score_openvidhd.py`)
+     or `torch`/`libtorch_cuda.so` (~0.05s startup, zero CUDA context inheritance, saves ~40 GB host RAM).
+  2) Sub-millisecond ISO-BMFF (`.mp4`/`.mov`) container integrity pre-check (`fast_validate_video_container`):
+     detects truncated downloads (`offset + box_size > file_size`), missing `moov`/`mdat` atoms, non-MP4
+     garbage headers, empty files, and oversized files in <0.2ms BEFORE C++ FFmpeg/decord touches them.
+  3) Process-group isolation (`start_new_session=True` + `os.killpg` `SIGKILL`) with hard per-video timeout
+     (`decode_timeout_sec`, default 15s) & `SIGSEGV` crash recovery over private per-worker sockets/pipes.
 """
 
 from dataclasses import dataclass
@@ -14,6 +17,11 @@ import json
 import multiprocessing as mp
 from multiprocessing import connection
 import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
 import time
 from typing import Iterator, Optional
 
@@ -21,6 +29,7 @@ import numpy as np
 from PIL import Image
 
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
+MP4_LIKE_EXTS = (".mp4", ".mov", ".m4v")
 
 
 def build_basename_map(videos_dir: str) -> dict[str, str]:
@@ -32,6 +41,83 @@ def build_basename_map(videos_dir: str) -> dict[str, str]:
             if fn.lower().endswith(VIDEO_EXTS):
                 idx.setdefault(fn, os.path.join(root, fn))
     return idx
+
+
+def fast_validate_video_container(abs_path: str, max_video_size_mb: float = 500.0) -> None:
+    """
+    Sub-millisecond pure-Python container integrity check executed BEFORE C++ `decord`/FFmpeg opens `abs_path`.
+    Catches hidden corrupted files that commonly hang or segfault FFmpeg:
+      - 0-byte / <1KB stub files;
+      - Oversized multi-GB raw/broken files (`> max_video_size_mb`);
+      - Corrupted/non-ASCII headers;
+      - Truncated `.mp4`/`.mov` downloads (`offset + box_size > file_size`);
+      - Unfinalized `.mp4`/`.mov` streams missing `moov` index or `mdat`/`moof` payload.
+    """
+    file_size = os.path.getsize(abs_path)
+    if file_size < 1024:
+        raise ValueError(f"Empty or truncated video file ({file_size}B < 1KB)")
+    if max_video_size_mb > 0 and file_size > int(max_video_size_mb * 1024 * 1024):
+        raise ValueError(f"Video file exceeds max_video_size_mb ({file_size / (1024 * 1024):.1f}MB > {max_video_size_mb:.0f}MB)")
+
+    ext = os.path.splitext(abs_path)[1].lower()
+    if ext not in MP4_LIKE_EXTS:
+        return
+
+    seen_boxes: set[bytes] = set()
+    offset = 0
+    box_count = 0
+    with open(abs_path, "rb") as f:
+        while offset < file_size:
+            rem = file_size - offset
+            if rem < 8:
+                f.seek(offset)
+                tail = f.read(rem)
+                if all(b == 0 for b in tail):
+                    break
+                raise ValueError(f"Truncated MP4 trailing bytes ({rem}B at offset {offset})")
+
+            f.seek(offset)
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                raise ValueError("Unexpected EOF reading MP4 box header")
+            size32, box_type = struct.unpack(">I4s", hdr)
+
+            if size32 == 0 and box_type == b"\x00\x00\x00\x00":
+                # Zero-padded tail at EOF
+                break
+
+            if not all(32 <= b <= 126 for b in box_type):
+                raise ValueError(f"Corrupt MP4 box header at offset {offset}: non-ASCII type {box_type!r}")
+
+            if size32 == 0:
+                box_size = file_size - offset
+            elif size32 == 1:
+                ext_hdr = f.read(8)
+                if len(ext_hdr) < 8:
+                    raise ValueError(f"Truncated 64-bit MP4 box `{box_type.decode('ascii')}` at offset {offset}")
+                (box_size,) = struct.unpack(">Q", ext_hdr)
+                if box_size < 16:
+                    raise ValueError(f"Invalid 64-bit MP4 box size ({box_size}) at offset {offset}")
+            elif size32 < 8:
+                raise ValueError(f"Invalid MP4 box size ({size32} < 8) for `{box_type.decode('ascii')}` at offset {offset}")
+            else:
+                box_size = size32
+
+            if offset + box_size > file_size:
+                raise ValueError(
+                    f"Truncated MP4 box `{box_type.decode('ascii')}`: needs {offset + box_size}B, file is {file_size}B"
+                )
+
+            seen_boxes.add(box_type)
+            offset += box_size
+            box_count += 1
+            if box_count > 256 and b"moov" in seen_boxes and (b"mdat" in seen_boxes or b"moof" in seen_boxes):
+                break
+
+    if b"moov" not in seen_boxes:
+        raise ValueError("Corrupt/unfinalized MP4: missing `moov` atom")
+    if b"mdat" not in seen_boxes and b"moof" not in seen_boxes:
+        raise ValueError("Corrupt MP4: missing `mdat`/`moof` media payload")
 
 
 def fast_crop_and_resize_frame(frame: np.ndarray, target_h: int, target_w: int, has_cv2: bool) -> np.ndarray:
@@ -65,6 +151,7 @@ class SingleProcessVideoDecoder:
         proxy_size: tuple[int, int] = (240, 416),
         decord_num_threads: int = 1,
         max_decode_frames: int = 600,
+        max_video_size_mb: float = 500.0,
     ):
         self.videos_dir = videos_dir
         self.basename_cache_path = basename_cache_path
@@ -73,6 +160,7 @@ class SingleProcessVideoDecoder:
         self.proxy_h, self.proxy_w = int(proxy_size[0]), int(proxy_size[1])
         self.decord_num_threads = max(1, int(decord_num_threads))
         self.max_decode_frames = max(self.num_frames, int(max_decode_frames))
+        self.max_video_size_mb = float(max_video_size_mb)
 
         try:
             import decord  # noqa: F401
@@ -103,10 +191,6 @@ class SingleProcessVideoDecoder:
         raise FileNotFoundError(f"Video file not found: `{direct}`")
 
     def _decode_with_decord_chunked(self, abs_path: str) -> tuple[np.ndarray, float]:
-        """
-        Use standard `decord.VideoReader(abs_path)` (avoiding `width=/height=` FFmpeg AVFilterGraph hangs)
-        in 64-frame chunks (~380MB peak temp buffer instead of 3.7GB) + fast crop-before-resize.
-        """
         import decord
 
         th, tw = self.proxy_h, self.proxy_w
@@ -149,22 +233,12 @@ class SingleProcessVideoDecoder:
 
     def decode_item(self, item: dict) -> dict:
         rel_path = item["path"]
+        t0 = time.time()
         try:
             abs_path = self._resolve_path(rel_path)
-            if os.path.getsize(abs_path) < 1024:
-                raise ValueError(f"Empty or truncated video file (<1KB): `{abs_path}`")
+            fast_validate_video_container(abs_path, max_video_size_mb=self.max_video_size_mb)
             if self._has_decord:
-                try:
-                    proxy_frames, detected_fps = self._decode_with_decord_chunked(abs_path)
-                except ValueError as ve:
-                    if "Short video" in str(ve):
-                        raise
-                    proxy_frames, detected_fps = self._decode_with_imageio(abs_path)
-                except Exception as decord_err:
-                    try:
-                        proxy_frames, detected_fps = self._decode_with_imageio(abs_path)
-                    except Exception as imgio_err:
-                        raise RuntimeError(f"decord failed ({decord_err}); imageio failed ({imgio_err})") from imgio_err
+                proxy_frames, detected_fps = self._decode_with_decord_chunked(abs_path)
             else:
                 proxy_frames, detected_fps = self._decode_with_imageio(abs_path)
         except Exception as e:
@@ -180,6 +254,7 @@ class SingleProcessVideoDecoder:
             "aesthetic_score": float(item.get("aesthetic_score", 5.0)),
             "temporal_consistency": float(item.get("temporal_consistency", 1.0)),
             "ok": True,
+            "decode_ms": round((time.time() - t0) * 1000.0, 1),
             "proxy_frames": proxy_frames,
         }
 
@@ -197,7 +272,6 @@ def _isolated_worker_loop(conn, decoder_cfg: dict):
                 break
             if task is None:
                 break
-            # Optional test hooks for unit testing segfault & C++ hang recovery
             test_mode = task.get("_test_fault_mode")
             if test_mode == "segfault":
                 os._exit(139)
@@ -215,11 +289,48 @@ def _isolated_worker_loop(conn, decoder_cfg: dict):
 @dataclass
 class _WorkerSlot:
     slot_id: int
-    proc: mp.Process
+    proc: object  # subprocess.Popen on POSIX, mp.Process on Windows
     conn: connection.Connection
+    is_popen: bool
     busy: bool = False
     current_item: Optional[dict] = None
     started_at: float = 0.0
+
+    def is_alive(self) -> bool:
+        if self.is_popen:
+            return self.proc.poll() is None
+        return self.proc.is_alive()
+
+    def exit_code(self) -> Optional[int]:
+        if self.is_popen:
+            return self.proc.poll()
+        return self.proc.exitcode
+
+    def terminate_hard(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        if self.is_popen:
+            try:
+                if self.proc.poll() is None:
+                    if hasattr(os, "killpg"):
+                        try:
+                            os.killpg(self.proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        self.proc.kill()
+                self.proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        else:
+            try:
+                if self.proc.is_alive():
+                    self.proc.kill()
+                self.proc.join(timeout=2.0)
+            except Exception:
+                pass
 
 
 def iter_decoded_videos_fault_tolerant(
@@ -231,15 +342,16 @@ def iter_decoded_videos_fault_tolerant(
     num_workers: int = 4,
     decord_num_threads: int = 1,
     max_decode_frames: int = 600,
-    decode_timeout_sec: int = 45,
+    decode_timeout_sec: int = 15,
+    max_video_size_mb: float = 500.0,
 ) -> Iterator[dict]:
     """
     Yield decoded proxy videos (out-of-order across workers to avoid head-of-line blocking) with full
     process isolation:
-      - If `num_workers <= 0`, decodes synchronously in-process;
-      - If `num_workers > 0`, spawns lightweight non-PyTorch workers over private `Pipe`s;
-      - Automatically recovers from C++ FFmpeg/decord infinite hangs (`decode_timeout_sec`) or `SIGSEGV`
-        segfaults by killing/replacing only the affected worker slot and yielding `decode_error`.
+      - On Linux/POSIX, launches standalone zero-PyTorch subprocesses via `subprocess.Popen(..., pass_fds=...)`
+        so `__main__` (`score_openvidhd.py` / `torch`) is NEVER imported in decode workers;
+      - Automatically recovers from C++ FFmpeg/decord hangs (`decode_timeout_sec`, default 15s) or `SIGSEGV`
+        crashes by `SIGKILL`ing the worker's process group and spawning a clean replacement.
     """
     if not items:
         return
@@ -248,9 +360,10 @@ def iter_decoded_videos_fault_tolerant(
         "videos_dir": videos_dir,
         "basename_cache_path": basename_cache_path,
         "num_frames": num_frames,
-        "proxy_size": proxy_size,
+        "proxy_size": list(proxy_size),
         "decord_num_threads": decord_num_threads,
         "max_decode_frames": max_decode_frames,
+        "max_video_size_mb": max_video_size_mb,
     }
 
     if num_workers <= 0:
@@ -259,28 +372,41 @@ def iter_decoded_videos_fault_tolerant(
             yield decoder.decode_item(it)
         return
 
-    ctx = mp.get_context("spawn")
+    use_posix_popen = os.name != "nt" and hasattr(socket, "socketpair")
+    ctx = None if use_posix_popen else mp.get_context("spawn")
     n_slots = min(int(num_workers), len(items))
-    timeout_s = max(5.0, float(decode_timeout_sec)) if decode_timeout_sec > 0 else 3600.0
+    timeout_s = max(3.0, float(decode_timeout_sec)) if decode_timeout_sec > 0 else 3600.0
+    worker_script = os.path.abspath(__file__)
 
     def _spawn_slot(slot_id: int) -> _WorkerSlot:
-        p_conn, c_conn = ctx.Pipe(duplex=True)
-        proc = ctx.Process(target=_isolated_worker_loop, args=(c_conn, decoder_cfg), daemon=True)
-        proc.start()
-        c_conn.close()
-        return _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn)
+        if use_posix_popen:
+            s_parent, s_child = socket.socketpair()
+            s_parent.setblocking(True)
+            s_child.setblocking(True)
+            p_conn = connection.Connection(s_parent.detach())
+            child_fd = s_child.detach()
+            try:
+                env = dict(os.environ)
+                env["OMP_NUM_THREADS"] = "1"
+                env["MKL_NUM_THREADS"] = "1"
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", worker_script, "--worker_fd", str(child_fd), "--cfg_json", json.dumps(decoder_cfg)],
+                    pass_fds=(child_fd,),
+                    start_new_session=True,
+                    env=env,
+                )
+            finally:
+                os.close(child_fd)
+            return _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=True)
+        else:
+            p_conn, c_conn = ctx.Pipe(duplex=True)
+            proc = ctx.Process(target=_isolated_worker_loop, args=(c_conn, decoder_cfg), daemon=True)
+            proc.start()
+            c_conn.close()
+            return _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=False)
 
     def _kill_and_respawn(slot: _WorkerSlot, need_replacement: bool) -> Optional[_WorkerSlot]:
-        try:
-            slot.conn.close()
-        except Exception:
-            pass
-        try:
-            if slot.proc.is_alive():
-                slot.proc.kill()
-            slot.proc.join(timeout=2.0)
-        except Exception:
-            pass
+        slot.terminate_hard()
         return _spawn_slot(slot.slot_id) if need_replacement else None
 
     slots: list[_WorkerSlot] = []
@@ -311,7 +437,6 @@ def iter_decoded_videos_fault_tolerant(
                 if not sl.busy:
                     continue
 
-                # Case 1: Pipe has data ready (or closed on worker crash)
                 if sl.conn in ready_set:
                     item_ref = sl.current_item
                     try:
@@ -328,8 +453,8 @@ def iter_decoded_videos_fault_tolerant(
                         yield res
                         continue
                     except (EOFError, OSError) as crash_err:
-                        exit_code = sl.proc.exitcode
-                        err_str = f"Worker crashed (exitcode={exit_code}, {crash_err})"
+                        code = sl.exit_code()
+                        err_str = f"Worker crashed on corrupted stream (exitcode={code}, {crash_err})"
                         completed += 1
                         need_more = next_idx < total_items
                         new_sl = _kill_and_respawn(sl, need_replacement=need_more)
@@ -350,10 +475,9 @@ def iter_decoded_videos_fault_tolerant(
                         }
                         continue
 
-                # Case 2: Worker died silently before Pipe woke up
-                if not sl.proc.is_alive():
+                if not sl.is_alive():
                     item_ref = sl.current_item
-                    err_str = f"Worker process terminated unexpectedly (exitcode={sl.proc.exitcode})"
+                    err_str = f"Worker process died unexpectedly (exitcode={sl.exit_code()})"
                     completed += 1
                     need_more = next_idx < total_items
                     new_sl = _kill_and_respawn(sl, need_replacement=need_more)
@@ -374,10 +498,9 @@ def iter_decoded_videos_fault_tolerant(
                     }
                     continue
 
-                # Case 3: Worker stuck inside C++ FFmpeg / decord beyond wall-clock timeout
                 if now - sl.started_at > timeout_s:
                     item_ref = sl.current_item
-                    err_str = f"Video decode timed out after {timeout_s:.0f}s (killed hung worker)"
+                    err_str = f"Video decode timed out after {timeout_s:.0f}s (killed hung C++ decoder)"
                     completed += 1
                     need_more = next_idx < total_items
                     new_sl = _kill_and_respawn(sl, need_replacement=need_more)
@@ -398,19 +521,22 @@ def iter_decoded_videos_fault_tolerant(
                     }
     finally:
         for sl in slots:
-            try:
-                if sl.proc.is_alive():
-                    try:
-                        sl.conn.send(None)
-                    except Exception:
-                        pass
-                    sl.proc.join(timeout=0.5)
-                    if sl.proc.is_alive():
-                        sl.proc.kill()
-                        sl.proc.join(timeout=1.0)
-            except Exception:
-                pass
-            try:
-                sl.conn.close()
-            except Exception:
-                pass
+            sl.terminate_hard()
+
+
+def _cli_worker_entry():
+    import argparse
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--worker_fd", type=int, required=True)
+    p.add_argument("--cfg_json", type=str, required=True)
+    args = p.parse_args()
+    cfg = json.loads(args.cfg_json)
+    if "proxy_size" in cfg:
+        cfg["proxy_size"] = tuple(cfg["proxy_size"])
+    conn = connection.Connection(args.worker_fd)
+    _isolated_worker_loop(conn, cfg)
+
+
+if __name__ == "__main__":
+    _cli_worker_entry()

@@ -431,9 +431,10 @@ def parse_args():
     p.add_argument("--flow_batch_size", type=int, default=32)
 
     # Parallelism & resume
-    p.add_argument("--num_workers", type=int, default=4, help="Isolated CPU decode workers per GPU rank.")
+    p.add_argument("--num_workers", type=int, default=4, help="Isolated zero-PyTorch CPU decode workers per GPU rank.")
     p.add_argument("--decord_num_threads", type=int, default=1)
-    p.add_argument("--decode_timeout_sec", type=int, default=45, help="Hard wall-clock decode timeout per video (kills & respawns hung C++ worker).")
+    p.add_argument("--decode_timeout_sec", type=int, default=15, help="Hard wall-clock decode timeout per video in seconds (default: 15s).")
+    p.add_argument("--max_video_size_mb", type=float, default=500.0, help="Skip oversized/raw video files larger than this MB threshold (0 disables).")
     p.add_argument("--dist_timeout_hours", type=float, default=24.0, help="Max wait hours for all ranks to finish before Rank 0 merges.")
     p.add_argument("--run_id", type=str, default=None, help="Shared launch token across ranks for lock-free file synchronization.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -628,6 +629,12 @@ def main():
             raft_ckpt_path=args.raft_ckpt_path,
             batch_size=args.flow_batch_size,
         )
+        if rank == 0:
+            print(
+                f"[Rank 0] Flow model `{args.flow_backend}` ready on {device}; "
+                f"starting decode pool (remaining={len(todo_items)}, workers={args.num_workers}, timeout={args.decode_timeout_sec}s)...",
+                flush=True,
+            )
 
         decoded_stream = iter_decoded_videos_fault_tolerant(
             items=todo_items,
@@ -637,6 +644,7 @@ def main():
             num_workers=args.num_workers,
             decord_num_threads=args.decord_num_threads,
             decode_timeout_sec=args.decode_timeout_sec,
+            max_video_size_mb=args.max_video_size_mb,
         )
 
         with open(rank_score_path, "a", encoding="utf-8") as sf, open(done_log_path, "a", encoding="utf-8") as pf:
@@ -646,8 +654,12 @@ def main():
                     err_msg = str(res.get("error", "unknown decode error"))
                     with open(decode_err_log_path, "a", encoding="utf-8") as ef:
                         ef.write(json.dumps({"path": res["path"], "error": err_msg}, ensure_ascii=False) + "\n")
-                    if rank == 0 and decode_err_printed < 5:
-                        tqdm.write(f"[Rank {rank}][DecodeSkip] `{res['path']}`: {err_msg}")
+                    if decode_err_printed < 10:
+                        msg = f"[Rank {rank}][DecodeSkip] `{res['path']}`: {err_msg}"
+                        if rank == 0:
+                            tqdm.write(msg)
+                        else:
+                            print(msg, flush=True)
                         decode_err_printed += 1
 
                 candidates, rej_counts = extract_stage1_candidates_on_device(
@@ -708,12 +720,11 @@ def main():
                     sf.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
                     scored_cnt += 1
 
+                # Flush immediately on EVERY video so even if interrupted (`Ctrl+C`), already-scored or
+                # timed-out/corrupted videos are permanently recorded and never retried on resume!
+                sf.flush()
                 pf.write(res["path"] + "\n")
-                if (idx + 1) % 10 == 0:
-                    sf.flush()
-                    pf.flush()
-            sf.flush()
-            pf.flush()
+                pf.flush()
 
     rank_funnel_path = os.path.join(args.output_dir, f"funnel_rank{rank:02d}.json")
     tmp_funnel = f"{rank_funnel_path}.{os.getpid()}.tmp"
