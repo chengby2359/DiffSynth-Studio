@@ -1,13 +1,9 @@
 import argparse
 from collections import Counter
-from contextlib import closing, contextmanager
-import faulthandler
 import json
 import os
 import random
-import signal
 import sys
-import threading
 import time
 from typing import Optional
 import warnings
@@ -90,7 +86,7 @@ def stage0_filter_openvidhd_metadata(
     """
     Stage 0 (pure CPU, <5s for 433K rows):
       - Excludes held-out validation videos (`openvidhd_val_exclude_filenames.txt`) FIRST before any sampling;
-      - Optionally subsamples `max_source_videos` deterministically for Pilot runs;
+      - Optionally subsamples `max_source_videos` deterministically for 2-minute Pilot runs;
       - Applies fast metadata gates (frame count, FPS, aesthetic score, caption blacklist).
     """
     excluded = load_exclude_set(exclude_list_path)
@@ -408,7 +404,7 @@ def parse_args():
     p.add_argument("--exclude_list", type=str, default=None, help="Path to `openvidhd_val_exclude_filenames.txt`.")
 
     # Pilot fast testing mode
-    p.add_argument("--max_source_videos", type=int, default=None, help="Pilot mode: deterministically subsample N source videos.")
+    p.add_argument("--max_source_videos", type=int, default=None, help="Pilot mode: deterministically subsample N source videos (e.g. 5000 for ~2min test).")
     p.add_argument("--pilot_seed", type=int, default=42)
 
     # Window & gate parameters
@@ -437,7 +433,7 @@ def parse_args():
     # Parallelism & resume
     p.add_argument("--num_workers", type=int, default=4, help="Isolated zero-PyTorch CPU decode workers per GPU rank.")
     p.add_argument("--decord_num_threads", type=int, default=1)
-    p.add_argument("--decode_timeout_sec", type=int, default=15, help="Time limit for decoding and receiving each complete video with isolated workers (default: 15s).")
+    p.add_argument("--decode_timeout_sec", type=int, default=15, help="Hard wall-clock decode timeout per video in seconds (default: 15s).")
     p.add_argument("--max_video_size_mb", type=float, default=500.0, help="Skip oversized/raw video files larger than this MB threshold (0 disables).")
     p.add_argument("--dist_timeout_hours", type=float, default=24.0, help="Max wait hours for all ranks to finish before Rank 0 merges.")
     p.add_argument("--run_id", type=str, default=None, help="Shared launch token across ranks for lock-free file synchronization.")
@@ -542,40 +538,6 @@ def _prepare_basename_cache_if_needed(
     return cache_path if os.path.isfile(cache_path) else None
 
 
-@contextmanager
-def _report_scoring_stage(rank: int):
-    """Report the first visit and prolonged waits even while the scoring thread is blocked."""
-    stopped = threading.Event()
-    seen = set()
-    state = ("open_outputs", "", time.monotonic())
-
-    def enter(stage, path=""):
-        nonlocal state
-        state = (stage, path, time.monotonic())
-        if stage not in seen:
-            seen.add(stage)
-            print(f"[Rank {rank}] stage={stage} {path}".rstrip(), flush=True)
-
-    def report_slow_stage():
-        while not stopped.wait(15):
-            stage, path, started = state
-            elapsed = time.monotonic() - started
-            if elapsed >= 30:
-                print(f"[Rank {rank}][StillWaiting] stage={stage} elapsed={elapsed:.0f}s {path}".rstrip(), flush=True)
-
-    if hasattr(signal, "SIGUSR1"):
-        faulthandler.register(signal.SIGUSR1)
-    monitor = threading.Thread(target=report_slow_stage, daemon=True)
-    monitor.start()
-    try:
-        yield enter
-    finally:
-        stopped.set()
-        monitor.join()
-        if hasattr(signal, "SIGUSR1"):
-            faulthandler.unregister(signal.SIGUSR1)
-
-
 def main():
     warnings.filterwarnings("ignore", message="torch.meshgrid: in an upcoming release.*")
     args = parse_args()
@@ -667,6 +629,13 @@ def main():
             raft_ckpt_path=args.raft_ckpt_path,
             batch_size=args.flow_batch_size,
         )
+        if rank == 0:
+            print(
+                f"[Rank 0] Flow model `{args.flow_backend}` ready on {device}; "
+                f"starting decode pool (remaining={len(todo_items)}, workers={args.num_workers}, timeout={args.decode_timeout_sec}s)...",
+                flush=True,
+            )
+
         decoded_stream = iter_decoded_videos_fault_tolerant(
             items=todo_items,
             videos_dir=args.videos_dir,
@@ -678,22 +647,10 @@ def main():
             max_video_size_mb=args.max_video_size_mb,
         )
 
-        with (
-            _report_scoring_stage(rank) as enter_stage,
-            closing(decoded_stream),
-            open(rank_score_path, "a", encoding="utf-8") as sf,
-            open(done_log_path, "a", encoding="utf-8") as pf,
-            tqdm(total=len(todo_items), desc=f"Scoring [Rank {rank}]", disable=(rank != 0)) as pbar,
-        ):
-            print(
-                f"[Rank {rank}] Flow model `{args.flow_backend}` ready on {device}; pid={os.getpid()} "
-                f"remaining={len(todo_items)} workers={args.num_workers} decode_timeout={args.decode_timeout_sec}s",
-                flush=True,
-            )
-            enter_stage("decode_wait")
-            for res in decoded_stream:
+        with open(rank_score_path, "a", encoding="utf-8") as sf, open(done_log_path, "a", encoding="utf-8") as pf:
+            pbar = tqdm(decoded_stream, total=len(todo_items), desc=f"Scoring [Rank {rank}]", disable=(rank != 0))
+            for idx, res in enumerate(pbar):
                 if not res.get("ok"):
-                    enter_stage("write_results", res["path"])
                     err_msg = str(res.get("error", "unknown decode error"))
                     with open(decode_err_log_path, "a", encoding="utf-8") as ef:
                         ef.write(json.dumps({"path": res["path"], "error": err_msg}, ensure_ascii=False) + "\n")
@@ -704,8 +661,6 @@ def main():
                         else:
                             print(msg, flush=True)
                         decode_err_printed += 1
-                else:
-                    enter_stage("stage1", res["path"])
 
                 candidates, rej_counts = extract_stage1_candidates_on_device(
                     decoded_item=res,
@@ -720,7 +675,6 @@ def main():
                 for k, v in rej_counts.items():
                     reject_agg[k] += v
                 for cand in candidates:
-                    enter_stage("flow", res["path"])
                     m_flow = motion_scorer.score_window(
                         cand["proxy_window"], vfi_stride=args.vfi_stride, assume_255=True
                     )
@@ -763,18 +717,14 @@ def main():
                         motion_bucket=bucket,
                         flow_backend=args.flow_backend,
                     )
-                    enter_stage("write_results", res["path"])
                     sf.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
                     scored_cnt += 1
 
                 # Flush immediately on EVERY video so even if interrupted (`Ctrl+C`), already-scored or
                 # timed-out/corrupted videos are permanently recorded and never retried on resume!
-                enter_stage("write_results", res["path"])
                 sf.flush()
                 pf.write(res["path"] + "\n")
                 pf.flush()
-                pbar.update(1)
-                enter_stage("decode_wait")
 
     rank_funnel_path = os.path.join(args.output_dir, f"funnel_rank{rank:02d}.json")
     tmp_funnel = f"{rank_funnel_path}.{os.getpid()}.tmp"
