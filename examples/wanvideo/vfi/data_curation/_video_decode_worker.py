@@ -9,7 +9,8 @@ Key anti-hang & anti-corruption defenses:
      detects truncated downloads (`offset + box_size > file_size`), missing `moov`/`mdat` atoms, non-MP4
      garbage headers, empty files, and oversized files in <0.2ms BEFORE C++ FFmpeg/decord touches them.
   3) Process-group isolation (`start_new_session=True` + `os.killpg` `SIGKILL`) with hard per-video timeout
-     (`decode_timeout_sec`, default 15s) & `SIGSEGV` crash recovery over private per-worker sockets/pipes.
+     (`decode_timeout_sec`, default 60s) & `SIGSEGV` crash recovery over private per-worker sockets/pipes;
+     Linux workers also set `PR_SET_PDEATHSIG=SIGKILL` so they can never outlive a killed scoring rank.
 """
 
 from dataclasses import dataclass
@@ -169,11 +170,16 @@ class SingleProcessVideoDecoder:
             self._has_decord = False
         try:
             import cv2  # noqa: F401
+            cv2.setNumThreads(1)
             self._has_cv2 = True
         except ImportError:
             self._has_cv2 = False
 
-    def _resolve_path(self, rel_path: str) -> str:
+    def _resolve_path(self, rel_path: str, abs_hint: Optional[str] = None) -> str:
+        # Fast path: main process already resolved the absolute path (avoids loading a ~100MB basename
+        # index JSON inside every freshly (re)spawned worker, which alone can blow the decode timeout).
+        if abs_hint:
+            return abs_hint
         if os.path.isabs(rel_path) and os.path.isfile(rel_path):
             return rel_path
         direct = os.path.join(self.videos_dir, rel_path)
@@ -235,7 +241,7 @@ class SingleProcessVideoDecoder:
         rel_path = item["path"]
         t0 = time.time()
         try:
-            abs_path = self._resolve_path(rel_path)
+            abs_path = self._resolve_path(rel_path, item.get("abs_path"))
             fast_validate_video_container(abs_path, max_video_size_mb=self.max_video_size_mb)
             if self._has_decord:
                 proxy_frames, detected_fps = self._decode_with_decord_chunked(abs_path)
@@ -342,19 +348,34 @@ def iter_decoded_videos_fault_tolerant(
     num_workers: int = 4,
     decord_num_threads: int = 1,
     max_decode_frames: int = 600,
-    decode_timeout_sec: int = 15,
+    decode_timeout_sec: int = 60,
     max_video_size_mb: float = 500.0,
+    stats: Optional[dict] = None,
 ) -> Iterator[dict]:
     """
     Yield decoded proxy videos (out-of-order across workers to avoid head-of-line blocking) with full
     process isolation:
       - On Linux/POSIX, launches standalone zero-PyTorch subprocesses via `subprocess.Popen(..., pass_fds=...)`
         so `__main__` (`score_openvidhd.py` / `torch`) is NEVER imported in decode workers;
-      - Automatically recovers from C++ FFmpeg/decord hangs (`decode_timeout_sec`, default 15s) or `SIGSEGV`
-        crashes by `SIGKILL`ing the worker's process group and spawning a clean replacement.
+      - Automatically recovers from C++ FFmpeg/decord hangs (`decode_timeout_sec`) or `SIGSEGV` crashes by
+        `SIGKILL`ing the worker's process group and spawning a clean replacement.
+    `stats` (optional, mutated in place) exposes live pool state (`phase`, busy workers, oldest in-flight
+    item, kill/crash counters) to the caller's watchdog/heartbeat so any stall is attributable.
     """
     if not items:
         return
+    if stats is None:
+        stats = {}
+    stats.update(
+        {
+            "phase": "init",
+            "spawned": 0,
+            "timeouts": 0,
+            "crashes": 0,
+            "completed": 0,
+            "inflight": [],
+        }
+    )
 
     decoder_cfg = {
         "videos_dir": videos_dir,
@@ -369,7 +390,13 @@ def iter_decoded_videos_fault_tolerant(
     if num_workers <= 0:
         decoder = SingleProcessVideoDecoder(**decoder_cfg)
         for it in items:
-            yield decoder.decode_item(it)
+            stats["phase"] = "inproc_decode"
+            stats["inflight"] = [(it["path"], time.time())]
+            res = decoder.decode_item(it)
+            stats["completed"] += 1
+            stats["inflight"] = []
+            stats["phase"] = "yielded"
+            yield res
         return
 
     use_posix_popen = os.name != "nt" and hasattr(socket, "socketpair")
@@ -379,6 +406,7 @@ def iter_decoded_videos_fault_tolerant(
     worker_script = os.path.abspath(__file__)
 
     def _spawn_slot(slot_id: int) -> _WorkerSlot:
+        stats["phase"] = f"spawning_worker_{slot_id}"
         if use_posix_popen:
             s_parent, s_child = socket.socketpair()
             s_parent.setblocking(True)
@@ -389,144 +417,162 @@ def iter_decoded_videos_fault_tolerant(
                 env = dict(os.environ)
                 env["OMP_NUM_THREADS"] = "1"
                 env["MKL_NUM_THREADS"] = "1"
+                env["OPENBLAS_NUM_THREADS"] = "1"
+                # Workers must never touch the GPU (they do not import torch, but be explicit).
+                env["CUDA_VISIBLE_DEVICES"] = ""
                 proc = subprocess.Popen(
                     [sys.executable, "-u", worker_script, "--worker_fd", str(child_fd), "--cfg_json", json.dumps(decoder_cfg)],
                     pass_fds=(child_fd,),
                     start_new_session=True,
+                    stdin=subprocess.DEVNULL,
                     env=env,
                 )
             finally:
                 os.close(child_fd)
-            return _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=True)
+            slot = _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=True)
         else:
             p_conn, c_conn = ctx.Pipe(duplex=True)
             proc = ctx.Process(target=_isolated_worker_loop, args=(c_conn, decoder_cfg), daemon=True)
             proc.start()
             c_conn.close()
-            return _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=False)
+            slot = _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=False)
+        stats["spawned"] += 1
+        return slot
 
-    def _kill_and_respawn(slot: _WorkerSlot, need_replacement: bool) -> Optional[_WorkerSlot]:
-        slot.terminate_hard()
-        return _spawn_slot(slot.slot_id) if need_replacement else None
-
-    slots: list[_WorkerSlot] = []
+    slots: list[Optional[_WorkerSlot]] = []
     next_idx = 0
     total_items = len(items)
     completed = 0
+    scan_cursor = 0
+
+    def _assign_next(slot: _WorkerSlot) -> None:
+        nonlocal next_idx
+        slot.current_item = items[next_idx]
+        slot.started_at = time.time()
+        slot.busy = True
+        next_idx += 1
+        stats["phase"] = f"send_task_worker_{slot.slot_id}"
+        slot.conn.send(slot.current_item)
+
+    def _replace_failed(idx_s: int, slot: _WorkerSlot, err_str: str) -> dict:
+        """Kill a hung/crashed worker, spawn a replacement if work remains, and build the error record."""
+        nonlocal completed
+        item_ref = slot.current_item
+        completed += 1
+        stats["completed"] = completed
+        stats["phase"] = f"killing_worker_{slot.slot_id}"
+        slot.terminate_hard()
+        slot.busy = False
+        slot.current_item = None
+        if next_idx < total_items:
+            new_sl = _spawn_slot(slot.slot_id)
+            _assign_next(new_sl)
+            slots[idx_s] = new_sl
+        return {
+            "path": item_ref["path"] if item_ref else "<unknown>",
+            "ok": False,
+            "error": err_str,
+            "reject_counts": {"decode_error": 1},
+        }
+
+    def _refresh_inflight() -> None:
+        stats["inflight"] = [(s.current_item["path"], s.started_at) for s in slots if s is not None and s.busy and s.current_item]
 
     try:
         for sid in range(n_slots):
             sl = _spawn_slot(sid)
-            sl.current_item = items[next_idx]
-            sl.started_at = time.time()
-            sl.busy = True
-            sl.conn.send(sl.current_item)
-            next_idx += 1
             slots.append(sl)
+            _assign_next(sl)
 
         while completed < total_items:
-            busy_slots = [s for s in slots if s.busy]
+            busy_slots = [s for s in slots if s is not None and s.busy]
             if not busy_slots:
                 break
 
-            ready_conns = connection.wait([s.conn for s in busy_slots], timeout=0.25)
-            ready_set = set(ready_conns)
-            now = time.time()
+            _refresh_inflight()
+            stats["phase"] = "waiting_for_workers"
+            ready_set = set(connection.wait([s.conn for s in busy_slots], timeout=0.25))
+            pending_yield: Optional[dict] = None
 
-            for idx_s, sl in enumerate(list(slots)):
-                if not sl.busy:
+            for offset_s in range(len(slots)):
+                idx_s = (scan_cursor + offset_s) % len(slots)
+                sl = slots[idx_s]
+                if sl is None or not sl.busy:
                     continue
 
                 if sl.conn in ready_set:
                     item_ref = sl.current_item
                     try:
+                        stats["phase"] = f"recv_result_worker_{sl.slot_id}"
                         res = sl.conn.recv()
-                        sl.busy = False
-                        sl.current_item = None
-                        completed += 1
-                        if next_idx < total_items:
-                            sl.current_item = items[next_idx]
-                            sl.started_at = time.time()
-                            sl.busy = True
-                            sl.conn.send(sl.current_item)
-                            next_idx += 1
-                        yield res
-                        continue
                     except (EOFError, OSError) as crash_err:
-                        code = sl.exit_code()
-                        err_str = f"Worker crashed on corrupted stream (exitcode={code}, {crash_err})"
-                        completed += 1
-                        need_more = next_idx < total_items
-                        new_sl = _kill_and_respawn(sl, need_replacement=need_more)
-                        if new_sl is not None:
-                            new_sl.current_item = items[next_idx]
-                            new_sl.started_at = time.time()
-                            new_sl.busy = True
-                            new_sl.conn.send(new_sl.current_item)
-                            next_idx += 1
-                            slots[idx_s] = new_sl
-                        else:
-                            sl.busy = False
-                        yield {
-                            "path": item_ref["path"] if item_ref else "<unknown>",
-                            "ok": False,
-                            "error": err_str,
-                            "reject_counts": {"decode_error": 1},
-                        }
-                        continue
+                        stats["crashes"] += 1
+                        pending_yield = _replace_failed(
+                            idx_s, sl, f"Worker crashed on corrupted stream (exitcode={sl.exit_code()}, {crash_err})"
+                        )
+                        scan_cursor = (idx_s + 1) % len(slots)
+                        break
+                    completed += 1
+                    stats["completed"] = completed
+                    sl.busy = False
+                    sl.current_item = None
+                    if next_idx < total_items:
+                        _assign_next(sl)
+                    if isinstance(res, dict) and item_ref is not None:
+                        res.setdefault("path", item_ref["path"])
+                    pending_yield = res
+                    scan_cursor = (idx_s + 1) % len(slots)
+                    break
 
                 if not sl.is_alive():
-                    item_ref = sl.current_item
-                    err_str = f"Worker process died unexpectedly (exitcode={sl.exit_code()})"
-                    completed += 1
-                    need_more = next_idx < total_items
-                    new_sl = _kill_and_respawn(sl, need_replacement=need_more)
-                    if new_sl is not None:
-                        new_sl.current_item = items[next_idx]
-                        new_sl.started_at = time.time()
-                        new_sl.busy = True
-                        new_sl.conn.send(new_sl.current_item)
-                        next_idx += 1
-                        slots[idx_s] = new_sl
-                    else:
-                        sl.busy = False
-                    yield {
-                        "path": item_ref["path"] if item_ref else "<unknown>",
-                        "ok": False,
-                        "error": err_str,
-                        "reject_counts": {"decode_error": 1},
-                    }
-                    continue
+                    stats["crashes"] += 1
+                    pending_yield = _replace_failed(idx_s, sl, f"Worker process died unexpectedly (exitcode={sl.exit_code()})")
+                    scan_cursor = (idx_s + 1) % len(slots)
+                    break
 
-                if now - sl.started_at > timeout_s:
-                    item_ref = sl.current_item
-                    err_str = f"Video decode timed out after {timeout_s:.0f}s (killed hung C++ decoder)"
-                    completed += 1
-                    need_more = next_idx < total_items
-                    new_sl = _kill_and_respawn(sl, need_replacement=need_more)
-                    if new_sl is not None:
-                        new_sl.current_item = items[next_idx]
-                        new_sl.started_at = time.time()
-                        new_sl.busy = True
-                        new_sl.conn.send(new_sl.current_item)
-                        next_idx += 1
-                        slots[idx_s] = new_sl
-                    else:
-                        sl.busy = False
-                    yield {
-                        "path": item_ref["path"] if item_ref else "<unknown>",
-                        "ok": False,
-                        "error": err_str,
-                        "reject_counts": {"decode_error": 1},
-                    }
+                # Fresh clock per slot (never reuse a timestamp captured before a long consumer step).
+                if time.time() - sl.started_at > timeout_s:
+                    stats["timeouts"] += 1
+                    pending_yield = _replace_failed(
+                        idx_s, sl, f"Video decode timed out after {timeout_s:.0f}s (killed hung C++ decoder)"
+                    )
+                    scan_cursor = (idx_s + 1) % len(slots)
+                    break
+
+            if pending_yield is not None:
+                _refresh_inflight()
+                stats["phase"] = "yielded_to_consumer"
+                yield pending_yield
     finally:
+        stats["phase"] = "shutdown"
         for sl in slots:
-            sl.terminate_hard()
+            if sl is not None:
+                sl.terminate_hard()
+
+
+def _set_parent_death_signal() -> None:
+    """Linux: ask the kernel to SIGKILL this worker if its parent (scoring rank) dies for any reason,
+    so `start_new_session=True` workers can never linger as orphans hammering storage/CPU."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        PR_SET_PDEATHSIG = 1
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl.restype = ctypes.c_int
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() == 1:
+            os._exit(0)
+    except Exception:
+        pass
 
 
 def _cli_worker_entry():
     import argparse
 
+    _set_parent_death_signal()
     p = argparse.ArgumentParser()
     p.add_argument("--worker_fd", type=int, required=True)
     p.add_argument("--cfg_json", type=str, required=True)
