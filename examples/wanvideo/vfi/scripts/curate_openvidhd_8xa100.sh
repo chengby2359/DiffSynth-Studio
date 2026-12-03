@@ -5,9 +5,9 @@ set -euo pipefail
 # 8x A100 End-to-End VFI Data Curation, Pilot Testing & Two-Stage Curriculum Launcher
 #
 # Supported MODE values:
-#   1) MODE=pilot      (~2 mins on 8x A100): Score 5,000 videos + export `pilot_2k` curated
+#   1) MODE=pilot      Score 5,000 videos + export `pilot_2k` curated
 #                      vs `random_baseline_2000` for rapid A/B validation before full run.
-#   2) MODE=full       (~1.5-3h on 8x A100): Single-pass SEA-RAFT scoring over full OpenVidHD
+#   2) MODE=full       Single-pass SEA-RAFT scoring over full OpenVidHD
 #                      (~433K videos, crash-safe resumable) + export all 3 presets:
 #                      `curated_ablation_50k.jsonl`, `curated_main_100k.jsonl`, `curated_anneal_20k.jsonl`.
 #   3) MODE=synth      Generate 2.5D multi-layer parallax & thin-occluder 65f sequences.
@@ -48,6 +48,7 @@ SEA_RAFT_CFG="${SEA_RAFT_CFG:-config/eval/spring-M.json}"
 SEA_RAFT_CKPT="${SEA_RAFT_CKPT:-/DATA/dgg/models/SEA-RAFT/Tartan-C-T-TSKH-spring540x960-M.pth}"
 SEA_RAFT_ITERS="${SEA_RAFT_ITERS:-4}"
 NUM_WORKERS="${NUM_WORKERS:-6}"
+DECODE_TIMEOUT_SEC="${DECODE_TIMEOUT_SEC:-15}"
 
 FLOW_ARGS=(--flow_backend "${FLOW_BACKEND}")
 if [[ "${FLOW_BACKEND}" == "sea_raft" ]]; then
@@ -76,6 +77,7 @@ if [[ "${MODE}" == "pilot" ]]; then
     --output_dir "${PILOT_DIR}/scores" \
     --max_source_videos "${PILOT_VIDEOS}" \
     --num_workers "${NUM_WORKERS}" \
+    --decode_timeout_sec "${DECODE_TIMEOUT_SEC}" \
     --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
     --run_id "${CURATION_RUN_ID}" \
     "${EXCLUDE_ARGS[@]}" \
@@ -101,6 +103,7 @@ elif [[ "${MODE}" == "full" ]]; then
     --metadata_path "${METADATA_CSV}" \
     --output_dir "${FULL_SCORE_DIR}" \
     --num_workers "${NUM_WORKERS}" \
+    --decode_timeout_sec "${DECODE_TIMEOUT_SEC}" \
     --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
     --run_id "${CURATION_RUN_ID}" \
     "${EXCLUDE_ARGS[@]}" \

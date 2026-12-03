@@ -1,21 +1,10 @@
-"""
-Lightweight, zero-PyTorch isolated video decode worker & fault-tolerant process pool.
+"""Isolated OpenVidHD decoding with a deadline for each video's decode and RGB transfer."""
 
-Key anti-hang & anti-corruption defenses:
-  1) Zero-PyTorch worker processes: on Linux/Unix, workers are launched via `subprocess.Popen` running
-     this standalone file directly (`pass_fds`), so workers NEVER import `__main__` (`score_openvidhd.py`)
-     or `torch`/`libtorch_cuda.so` (~0.05s startup, zero CUDA context inheritance, saves ~40 GB host RAM).
-  2) Sub-millisecond ISO-BMFF (`.mp4`/`.mov`) container integrity pre-check (`fast_validate_video_container`):
-     detects truncated downloads (`offset + box_size > file_size`), missing `moov`/`mdat` atoms, non-MP4
-     garbage headers, empty files, and oversized files in <0.2ms BEFORE C++ FFmpeg/decord touches them.
-  3) Process-group isolation (`start_new_session=True` + `os.killpg` `SIGKILL`) with hard per-video timeout
-     (`decode_timeout_sec`, default 15s) & `SIGSEGV` crash recovery over private per-worker sockets/pipes.
-"""
-
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import multiprocessing as mp
-from multiprocessing import connection
 import os
 import signal
 import socket
@@ -168,7 +157,9 @@ class SingleProcessVideoDecoder:
         except ImportError:
             self._has_decord = False
         try:
-            import cv2  # noqa: F401
+            import cv2
+
+            cv2.setNumThreads(1)  # Resizes already run in parallel across decode workers.
             self._has_cv2 = True
         except ImportError:
             self._has_cv2 = False
@@ -202,8 +193,13 @@ class SingleProcessVideoDecoder:
             raise ValueError(f"Short video ({total} < {self.num_frames})")
 
         out = np.empty((total, th, tw, 3), dtype=np.uint8)
-        chunk = 64
-        for start in range(0, total, chunk):
+        # A 64-frame RGB batch at 1080p consumes 380 MiB before asnumpy() copies it.
+        # Measure the first frame to bound both allocations, including for 4K sources.
+        first = vr.get_batch([0]).asnumpy()[0]
+        out[0] = fast_crop_and_resize_frame(first, th, tw, self._has_cv2)
+        chunk = max(1, min(64, (16 * 1024**2) // first.nbytes))
+        del first
+        for start in range(1, total, chunk):
             end = min(total, start + chunk)
             raw = vr.get_batch(list(range(start, end))).asnumpy()
             for j in range(raw.shape[0]):
@@ -220,14 +216,14 @@ class SingleProcessVideoDecoder:
         try:
             meta = reader.get_meta_data()
             fps = float(meta.get("fps", 24.0) or 24.0)
-            frames = []
-            for idx, frame in enumerate(reader):
-                if idx >= self.max_decode_frames:
-                    break
-                frames.append(fast_crop_and_resize_frame(np.asarray(frame), th, tw, self._has_cv2))
-            if len(frames) < self.num_frames:
-                raise ValueError(f"Short video ({len(frames)} < {self.num_frames})")
-            return np.stack(frames, axis=0), fps
+            out = np.empty((self.max_decode_frames, th, tw, 3), dtype=np.uint8)
+            count = 0
+            for idx, frame in zip(range(self.max_decode_frames), reader):
+                out[idx] = fast_crop_and_resize_frame(np.asarray(frame), th, tw, self._has_cv2)
+                count = idx + 1
+            if count < self.num_frames:
+                raise ValueError(f"Short video ({count} < {self.num_frames})")
+            return out[:count], fps
         finally:
             reader.close()
 
@@ -259,78 +255,196 @@ class SingleProcessVideoDecoder:
         }
 
 
-def _isolated_worker_loop(conn, decoder_cfg: dict):
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    decoder = SingleProcessVideoDecoder(**decoder_cfg)
-    try:
+# Metadata is a length-prefixed JSON object. RGB bytes follow the successful response
+# header directly, so neither process builds a second serialized copy of the video.
+_HEADER_SIZE = struct.Struct("!I")
+_MAX_HEADER_BYTES = 16 * 1024 * 1024
+_WORKER_START_TIMEOUT = 60.0
+
+
+def _set_deadline(sock: socket.socket, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("IPC deadline expired")
+    sock.settimeout(remaining)
+
+
+def _read_exactly(sock: socket.socket, target, deadline: Optional[float]) -> None:
+    view = memoryview(target).cast("B")
+    while view:
+        if deadline is not None:
+            _set_deadline(sock, deadline)
+        received = sock.recv_into(view)
+        if received == 0:
+            raise EOFError("worker socket closed before message was complete")
+        view = view[received:]
+
+
+def _send_header(sock: socket.socket, message: dict) -> None:
+    data = json.dumps(message, ensure_ascii=True).encode("ascii")
+    if len(data) > _MAX_HEADER_BYTES:
+        raise ValueError(f"Decoder metadata exceeds {_MAX_HEADER_BYTES} bytes")
+    sock.sendall(_HEADER_SIZE.pack(len(data)) + data)
+
+
+def _read_header(sock: socket.socket, deadline: Optional[float] = None) -> dict:
+    prefix = bytearray(_HEADER_SIZE.size)
+    _read_exactly(sock, prefix, deadline)
+    (length,) = _HEADER_SIZE.unpack(prefix)
+    if not 0 < length <= _MAX_HEADER_BYTES:
+        raise ValueError(f"Invalid decoder metadata length {length}")
+    data = bytearray(length)
+    _read_exactly(sock, data, deadline)
+    message = json.loads(data)
+    if not isinstance(message, dict):
+        raise ValueError("Expected a decoder metadata object")
+    return message
+
+
+def _isolated_worker_loop(sock: socket.socket, decoder_cfg: dict):
+    with sock:
+        decoder = SingleProcessVideoDecoder(**decoder_cfg)
+        _send_header(sock, {"ready": True})
         while True:
             try:
-                task = conn.recv()
+                task = _read_header(sock)
             except EOFError:
-                break
-            if task is None:
-                break
+                return
             test_mode = task.get("_test_fault_mode")
             if test_mode == "segfault":
                 os._exit(139)
-            elif test_mode == "hang":
+            if test_mode == "hang":
                 time.sleep(3600)
-            res = decoder.decode_item(task)
-            conn.send(res)
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+            if test_mode == "partial_result":
+                _send_header(sock, {"ok": True, "path": task["path"], "frame_count": decoder.num_frames})
+                sock.sendall(b"\x00")
+                time.sleep(10)
+                return
+
+            result = decoder.decode_item(task)
+            frames = result.pop("proxy_frames", None)
+            if frames is not None:
+                result["frame_count"] = len(frames)
+            _send_header(sock, result)
+            if frames is not None:
+                sock.sendall(memoryview(frames).cast("B"))
+                del frames
+
+
+def _worker_socketpair():
+    if os.name != "nt":
+        return socket.socketpair()
+    # Python emulates socketpair with a blocking loopback accept on Windows. Bound
+    # setup too, so a blocked loopback connection fails before consuming any video.
+    with socket.socket() as listener, ExitStack() as cleanup:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(_WORKER_START_TIMEOUT)
+        parent = socket.create_connection(listener.getsockname(), timeout=_WORKER_START_TIMEOUT)
+        cleanup.callback(parent.close)
+        child, peer = listener.accept()
+        cleanup.callback(child.close)
+        if peer != parent.getsockname():
+            raise ConnectionError("Unexpected peer connecting to Windows decode worker socket")
+        parent.settimeout(None)
+        child.settimeout(None)
+        cleanup.pop_all()
+        return parent, child
 
 
 @dataclass
 class _WorkerSlot:
-    slot_id: int
     proc: object  # subprocess.Popen on POSIX, mp.Process on Windows
-    conn: connection.Connection
-    is_popen: bool
-    busy: bool = False
-    current_item: Optional[dict] = None
-    started_at: float = 0.0
+    sock: socket.socket
+    ready: bool = False
+    closed: bool = False
 
-    def is_alive(self) -> bool:
-        if self.is_popen:
-            return self.proc.poll() is None
-        return self.proc.is_alive()
-
-    def exit_code(self) -> Optional[int]:
-        if self.is_popen:
-            return self.proc.poll()
-        return self.proc.exitcode
-
-    def terminate_hard(self) -> None:
+    @classmethod
+    def start(cls, cfg: dict):
+        parent, child = _worker_socketpair()
         try:
-            self.conn.close()
-        except Exception:
-            pass
-        if self.is_popen:
-            try:
-                if self.proc.poll() is None:
-                    if hasattr(os, "killpg"):
-                        try:
-                            os.killpg(self.proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    else:
-                        self.proc.kill()
-                self.proc.wait(timeout=2.0)
-            except Exception:
-                pass
+            if os.name == "nt":
+                proc = mp.get_context("spawn").Process(target=_isolated_worker_loop, args=(child, cfg), daemon=True)
+                proc.start()
+            else:
+                fd = child.fileno()
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", os.path.abspath(__file__), "--worker_fd", str(fd),
+                     "--parent_pid", str(os.getpid()), "--cfg_json", json.dumps(cfg)],
+                    pass_fds=(fd,),
+                    start_new_session=True,
+                    env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+                )
+        except BaseException:
+            parent.close()
+            raise
+        finally:
+            child.close()
+        return cls(proc, parent)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.sock.close()
+        if os.name == "nt":
+            if self.proc.is_alive():
+                self.proc.kill()
+            self.proc.join(timeout=2)
+            if self.proc.is_alive():
+                raise RuntimeError(f"Decode worker {self.proc.pid} did not terminate")
+            self.proc.close()
         else:
             try:
-                if self.proc.is_alive():
-                    self.proc.kill()
-                self.proc.join(timeout=2.0)
-            except Exception:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"Decode worker {self.proc.pid} still alive 2s after SIGKILL") from exc
+
+    def decode(self, item: dict, cfg: dict, timeout: float) -> dict:
+        if not self.ready:
+            try:
+                message = _read_header(self.sock, time.monotonic() + _WORKER_START_TIMEOUT)
+                if message != {"ready": True}:
+                    raise ValueError(f"Unexpected decoder greeting {message!r}")
+            except (OSError, EOFError, ValueError) as exc:
+                pid = self.proc.pid
+                self.close()
+                raise RuntimeError(
+                    f"Decode worker {pid} failed to start (ready timeout {_WORKER_START_TIMEOUT:g}s): {exc}"
+                ) from exc
+            self.ready = True
+
+        deadline = time.monotonic() + timeout
+        stage = "dispatch"
+        try:
+            _set_deadline(self.sock, deadline)
+            _send_header(self.sock, item)
+            stage = "decode / result header"
+            result = _read_header(self.sock, deadline)
+            if result.get("path") != item["path"] or type(result.get("ok")) is not bool:
+                raise ValueError(f"Invalid decoder response for {item['path']!r}")
+            if result["ok"]:
+                stage = "RGB payload transfer"
+                frame_count = result.pop("frame_count")
+                if type(frame_count) is not int or not cfg["num_frames"] <= frame_count <= max(cfg["num_frames"], cfg["max_decode_frames"]):
+                    raise ValueError(f"Invalid decoder frame count {frame_count}")
+                frames = np.empty((frame_count, *cfg["proxy_size"], 3), dtype=np.uint8)
+                _read_exactly(self.sock, frames, deadline)
+                result["proxy_frames"] = frames
+            return result
+        except TimeoutError:
+            error = f"Video decode timed out after {timeout:g}s during {stage} (worker pid={self.proc.pid})"
+        except (EOFError, OSError) as exc:
+            error = f"Decode worker {self.proc.pid} disconnected during {stage}: {exc}"
+        try:
+            self.close()
+        except RuntimeError as exc:
+            raise RuntimeError(f"Cannot recover worker for {item['path']!r}: {exc}") from exc
+        return {"path": item["path"], "ok": False, "error": error, "reject_counts": {"decode_error": 1}}
 
 
 def iter_decoded_videos_fault_tolerant(
@@ -345,18 +459,10 @@ def iter_decoded_videos_fault_tolerant(
     decode_timeout_sec: int = 15,
     max_video_size_mb: float = 500.0,
 ) -> Iterator[dict]:
-    """
-    Yield decoded proxy videos (out-of-order across workers to avoid head-of-line blocking) with full
-    process isolation:
-      - On Linux/POSIX, launches standalone zero-PyTorch subprocesses via `subprocess.Popen(..., pass_fds=...)`
-        so `__main__` (`score_openvidhd.py` / `torch`) is NEVER imported in decode workers;
-      - Automatically recovers from C++ FFmpeg/decord hangs (`decode_timeout_sec`, default 15s) or `SIGSEGV`
-        crashes by `SIGKILL`ing the worker's process group and spawning a clean replacement.
-    """
+    """Decode in isolated workers and yield complete results as they become available."""
     if not items:
         return
-
-    decoder_cfg = {
+    cfg = {
         "videos_dir": videos_dir,
         "basename_cache_path": basename_cache_path,
         "num_frames": num_frames,
@@ -365,163 +471,49 @@ def iter_decoded_videos_fault_tolerant(
         "max_decode_frames": max_decode_frames,
         "max_video_size_mb": max_video_size_mb,
     }
-
     if num_workers <= 0:
-        decoder = SingleProcessVideoDecoder(**decoder_cfg)
-        for it in items:
-            yield decoder.decode_item(it)
+        decoder = SingleProcessVideoDecoder(**cfg)
+        for item in items:
+            yield decoder.decode_item(item)
         return
 
-    use_posix_popen = os.name != "nt" and hasattr(socket, "socketpair")
-    ctx = None if use_posix_popen else mp.get_context("spawn")
     n_slots = min(int(num_workers), len(items))
-    timeout_s = max(3.0, float(decode_timeout_sec)) if decode_timeout_sec > 0 else 3600.0
-    worker_script = os.path.abspath(__file__)
-
-    def _spawn_slot(slot_id: int) -> _WorkerSlot:
-        if use_posix_popen:
-            s_parent, s_child = socket.socketpair()
-            s_parent.setblocking(True)
-            s_child.setblocking(True)
-            p_conn = connection.Connection(s_parent.detach())
-            child_fd = s_child.detach()
-            try:
-                env = dict(os.environ)
-                env["OMP_NUM_THREADS"] = "1"
-                env["MKL_NUM_THREADS"] = "1"
-                proc = subprocess.Popen(
-                    [sys.executable, "-u", worker_script, "--worker_fd", str(child_fd), "--cfg_json", json.dumps(decoder_cfg)],
-                    pass_fds=(child_fd,),
-                    start_new_session=True,
-                    env=env,
-                )
-            finally:
-                os.close(child_fd)
-            return _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=True)
-        else:
-            p_conn, c_conn = ctx.Pipe(duplex=True)
-            proc = ctx.Process(target=_isolated_worker_loop, args=(c_conn, decoder_cfg), daemon=True)
-            proc.start()
-            c_conn.close()
-            return _WorkerSlot(slot_id=slot_id, proc=proc, conn=p_conn, is_popen=False)
-
-    def _kill_and_respawn(slot: _WorkerSlot, need_replacement: bool) -> Optional[_WorkerSlot]:
-        slot.terminate_hard()
-        return _spawn_slot(slot.slot_id) if need_replacement else None
-
-    slots: list[_WorkerSlot] = []
-    next_idx = 0
-    total_items = len(items)
-    completed = 0
-
+    timeout = float(decode_timeout_sec) if decode_timeout_sec > 0 else 3600.0
+    remaining = iter(items)
+    slots = []
+    pending = {}
+    # One parent I/O thread per slot continuously drains the socket while the caller
+    # scores on the GPU. At most one result per slot can accumulate behind the caller.
+    pool = ThreadPoolExecutor(max_workers=n_slots, thread_name_prefix="decode-ipc")
     try:
-        for sid in range(n_slots):
-            sl = _spawn_slot(sid)
-            sl.current_item = items[next_idx]
-            sl.started_at = time.time()
-            sl.busy = True
-            sl.conn.send(sl.current_item)
-            next_idx += 1
-            slots.append(sl)
-
-        while completed < total_items:
-            busy_slots = [s for s in slots if s.busy]
-            if not busy_slots:
-                break
-
-            ready_conns = connection.wait([s.conn for s in busy_slots], timeout=0.25)
-            ready_set = set(ready_conns)
-            now = time.time()
-
-            for idx_s, sl in enumerate(list(slots)):
-                if not sl.busy:
-                    continue
-
-                if sl.conn in ready_set:
-                    item_ref = sl.current_item
-                    try:
-                        res = sl.conn.recv()
-                        sl.busy = False
-                        sl.current_item = None
-                        completed += 1
-                        if next_idx < total_items:
-                            sl.current_item = items[next_idx]
-                            sl.started_at = time.time()
-                            sl.busy = True
-                            sl.conn.send(sl.current_item)
-                            next_idx += 1
-                        yield res
-                        continue
-                    except (EOFError, OSError) as crash_err:
-                        code = sl.exit_code()
-                        err_str = f"Worker crashed on corrupted stream (exitcode={code}, {crash_err})"
-                        completed += 1
-                        need_more = next_idx < total_items
-                        new_sl = _kill_and_respawn(sl, need_replacement=need_more)
-                        if new_sl is not None:
-                            new_sl.current_item = items[next_idx]
-                            new_sl.started_at = time.time()
-                            new_sl.busy = True
-                            new_sl.conn.send(new_sl.current_item)
-                            next_idx += 1
-                            slots[idx_s] = new_sl
-                        else:
-                            sl.busy = False
-                        yield {
-                            "path": item_ref["path"] if item_ref else "<unknown>",
-                            "ok": False,
-                            "error": err_str,
-                            "reject_counts": {"decode_error": 1},
-                        }
-                        continue
-
-                if not sl.is_alive():
-                    item_ref = sl.current_item
-                    err_str = f"Worker process died unexpectedly (exitcode={sl.exit_code()})"
-                    completed += 1
-                    need_more = next_idx < total_items
-                    new_sl = _kill_and_respawn(sl, need_replacement=need_more)
-                    if new_sl is not None:
-                        new_sl.current_item = items[next_idx]
-                        new_sl.started_at = time.time()
-                        new_sl.busy = True
-                        new_sl.conn.send(new_sl.current_item)
-                        next_idx += 1
-                        slots[idx_s] = new_sl
-                    else:
-                        sl.busy = False
-                    yield {
-                        "path": item_ref["path"] if item_ref else "<unknown>",
-                        "ok": False,
-                        "error": err_str,
-                        "reject_counts": {"decode_error": 1},
-                    }
-                    continue
-
-                if now - sl.started_at > timeout_s:
-                    item_ref = sl.current_item
-                    err_str = f"Video decode timed out after {timeout_s:.0f}s (killed hung C++ decoder)"
-                    completed += 1
-                    need_more = next_idx < total_items
-                    new_sl = _kill_and_respawn(sl, need_replacement=need_more)
-                    if new_sl is not None:
-                        new_sl.current_item = items[next_idx]
-                        new_sl.started_at = time.time()
-                        new_sl.busy = True
-                        new_sl.conn.send(new_sl.current_item)
-                        next_idx += 1
-                        slots[idx_s] = new_sl
-                    else:
-                        sl.busy = False
-                    yield {
-                        "path": item_ref["path"] if item_ref else "<unknown>",
-                        "ok": False,
-                        "error": err_str,
-                        "reject_counts": {"decode_error": 1},
-                    }
+        for idx in range(n_slots):
+            slot = _WorkerSlot.start(cfg)
+            slots.append(slot)
+            pending[pool.submit(slot.decode, next(remaining), cfg, timeout)] = idx
+        while pending:
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            while completed:
+                future = completed.pop()
+                idx = pending.pop(future)
+                result = future.result()
+                del future
+                item = next(remaining, None)
+                if item is not None:
+                    if slots[idx].closed:
+                        slots[idx] = _WorkerSlot.start(cfg)
+                    pending[pool.submit(slots[idx].decode, item, cfg, timeout)] = idx
+                yield result
+                del result
     finally:
-        for sl in slots:
-            sl.terminate_hard()
+        # Interrupt recv_into even on generator.close(), before joining I/O threads.
+        with ExitStack() as cleanup:
+            for slot in slots:
+                cleanup.callback(slot.close)
+                try:
+                    slot.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            pool.shutdown(wait=True)
 
 
 def _cli_worker_entry():
@@ -529,13 +521,25 @@ def _cli_worker_entry():
 
     p = argparse.ArgumentParser()
     p.add_argument("--worker_fd", type=int, required=True)
+    p.add_argument("--parent_pid", type=int, required=True)
     p.add_argument("--cfg_json", type=str, required=True)
     args = p.parse_args()
+    if sys.platform == "linux":
+        import ctypes
+
+        # A torchrun SIGTERM/SIGKILL can bypass the parent generator's finally block.
+        # PR_SET_PDEATHSIG also stops a worker blocked in native code. Check the PID
+        # after installing the signal in case the parent exited during Python startup.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, f"Setting decode worker parent-death signal: {os.strerror(errno)}")
+        if os.getppid() != args.parent_pid:
+            return
     cfg = json.loads(args.cfg_json)
     if "proxy_size" in cfg:
         cfg["proxy_size"] = tuple(cfg["proxy_size"])
-    conn = connection.Connection(args.worker_fd)
-    _isolated_worker_loop(conn, cfg)
+    _isolated_worker_loop(socket.socket(fileno=args.worker_fd), cfg)
 
 
 if __name__ == "__main__":

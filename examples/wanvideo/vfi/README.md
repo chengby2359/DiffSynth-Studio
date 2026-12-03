@@ -139,7 +139,7 @@ bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 针对原始 `OpenVidHD` 随机抽取 65 帧存在的跨镜头硬切、3:2 重复卡顿帧、匀速镜头平移低信息增益及 24fps 快门模糊问题，`examples/wanvideo/vfi/data_curation/` 提供完整的离线数据量化与精选流水线（推荐搭配离线 [`princeton-vl/SEA-RAFT`](https://github.com/princeton-vl/SEA-RAFT) `spring-S/M` `iters=4` 极速光流后端）：
 
 ```bash
-# 1) 小样本快速测试 (Pilot Mode, 8× A100 约 2 分钟)：抽样 5,000 条视频打分并导出 2k 精选集 vs 同池 2k 随机对照集
+# 1) Pilot：抽样 5,000 条视频打分并导出 2k 精选集与同池 2k 随机对照集
 MODE=pilot \
 VIDEOS_DIR=/path/to/OpenVidHD/videos \
 METADATA_CSV=/path/to/OpenVidHD/OpenVidHD.csv \
@@ -147,7 +147,7 @@ SEA_RAFT_REPO_DIR=/path/to/SEA-RAFT \
 SEA_RAFT_CKPT=/path/to/Tartan-C-T-TSKH-spring540x960-M.pth \
 bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
 
-# 2) 全量 OpenVidHD 单遍流式打分 (~1.5-3h，支持中断续跑) + 一键导出三档标准预设 (ablation_50k / main_100k / anneal_20k)
+# 2) 全量 OpenVidHD 单遍流式打分（支持中断续跑）+ 一键导出三档标准预设 (ablation_50k / main_100k / anneal_20k)
 # 多卡默认使用 `torchrun --standalone` 自动分配空闲端口（不会与同机 29500 端口训练冲突）；若同机已有训练占卡，可指定空闲卡如 `CUDA_VISIBLE_DEVICES=4,5,6,7 NUM_GPUS=4`（`NUM_GPUS=1` 自动走单卡 `python`）
 MODE=full \
 VIDEOS_DIR=/path/to/OpenVidHD/videos \
@@ -175,6 +175,13 @@ VIDEOS_DIR=/path/to/OpenVidHD/videos \
 bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
 ```
 
+**Pilot 断点续跑与停顿定位**
+
+- 结束旧作业后，保留原 `pilot_5000/scores/` 目录，以相同的卡数、采样参数和数据路径重跑原命令。各 rank 会跳过自己 `processed_videos_rank*.txt` 中的路径。这里也包含解码失败或无合格窗口的视频，产出窗口数以 `window_scores.jsonl` 为准。
+- `NUM_WORKERS` 默认每卡 6 个。使用独立 worker 时，`DECODE_TIMEOUT_SEC`（默认 15）从分发视频起覆盖解码和完整 RGB 回传。worker 启动单独限时 60 秒，启动失败会使打分报错退出。`NUM_WORKERS=0` 为进程内调试模式。
+- 每个活跃 rank 打印 PID 和首次进入的阶段。同一阶段停留超过 30 秒后会定期打印 `[StillWaiting]`。`decode_wait` 表示等待进程池产出，`stage1` 表示收到视频、正在提取候选窗口，`flow` 表示光流打分，`write_results` 表示写分数或处理记录。进度条在每条处理记录刷新到文件后增加。解码或传输超时的文件名、阶段和 worker PID 可在 `decode_errors_rank*.jsonl` 查到。
+- Linux 上若同一阶段持续等待，可在另一终端执行 `kill -USR1 <活跃打分 rank 的 PID>`，在作业日志中查看该 rank 各 Python 线程的栈。完成后检查 `[Done] Merged`、`manifests/curation_audit_report.json` 及新增解码错误数量。
+
 ---
 
 ## 6. 单元测试与链路验证
@@ -182,4 +189,5 @@ bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
 python examples/wanvideo/vfi/test_vfi_pipeline.py
 python examples/wanvideo/vfi/benchmark/test_vfi_benchmark.py
 python examples/wanvideo/vfi/data_curation/test_data_curation.py
+python examples/wanvideo/vfi/data_curation/test_decode_pool.py
 ```
