@@ -38,6 +38,10 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     load_task_raw_gt_frames,
     save_prediction_frames_png,
 )
+from examples.wanvideo.vfi.benchmark.render_previews import (
+    build_side_by_side_frames,
+    save_preview_video,
+)
 
 
 def torch_load_compat(path: str, map_location: str = "cpu"):
@@ -178,6 +182,18 @@ class ExternalVFIAdapter(ABC):
         parser.add_argument("--warmup_runs", type=int, default=1)
         parser.add_argument("--max_clips", type=int, default=None)
         parser.add_argument("--skip_existing", action="store_true")
+        parser.add_argument(
+            "--save_preview_videos",
+            type=int,
+            default=4,
+            help="Save up to N side-by-side preview MP4s under `<output_dir>/previews/` (0=none, <0=all).",
+        )
+        parser.add_argument(
+            "--preview_fps",
+            type=float,
+            default=None,
+            help="Optional FPS override for saved preview MP4s (defaults to clip FPS).",
+        )
         parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
         parser.add_argument(
             "--cli_template",
@@ -220,6 +236,10 @@ class ExternalVFIAdapter(ABC):
         clips = manifest.clips[: self.args.max_clips] if self.args.max_clips is not None else manifest.clips
         abs_out = os.path.abspath(self.args.output_dir)
         os.makedirs(abs_out, exist_ok=True)
+        save_preview_limit = int(getattr(self.args, "save_preview_videos", 0))
+        preview_fps_override = getattr(self.args, "preview_fps", None)
+        if save_preview_limit != 0:
+            os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
         method_tag = self.args.method_tag or self.method_name
 
         profiler = TaskEfficiencyProfiler(device=self.args.device)
@@ -231,7 +251,7 @@ class ExternalVFIAdapter(ABC):
                 print(f"[{method_tag} | {idx + 1}/{len(clips)}] Skipping existing `{task.clip_id}`.")
                 continue
             try:
-                raw_gt, _ = load_task_raw_gt_frames(task)
+                raw_gt, fps = load_task_raw_gt_frames(task)
                 eval_gt = apply_eval_spatial_protocol(
                     raw_gt,
                     spatial_protocol=self.args.spatial_protocol,
@@ -261,6 +281,19 @@ class ExternalVFIAdapter(ABC):
                     )
 
                 save_prediction_frames_png(pred_frames, abs_out, task.clip_id)
+
+                save_preview = save_preview_limit < 0 or idx < save_preview_limit
+                if save_preview:
+                    try:
+                        cmp_frames = build_side_by_side_frames(
+                            keyframes, pred_frames, vfi_stride=task.interp_factor, gt_frames=eval_gt
+                        )
+                        safe_name = task.clip_id.replace("/", "__")
+                        preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
+                        out_fps = float(preview_fps_override) if preview_fps_override is not None else float(fps)
+                        save_preview_video(cmp_frames, preview_path, fps=out_fps)
+                    except Exception as prev_err:
+                        print(f"[{method_tag}] Warning: failed to write preview MP4 for `{task.clip_id}`: {prev_err}")
                 rec = profiler.record_clip(
                     clip_id=task.clip_id,
                     e2e_s=t1 - t0,

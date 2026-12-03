@@ -195,3 +195,25 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
 | **EDEN**<br>*(CVPR'25 两步大运动扩散)* | https://github.com/bbldCVer/EDEN (`checkpoints/`) | `python examples/wanvideo/vfi/benchmark/adapters/eden_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/EDEN --ckpt_path /path/to/EDEN/checkpoints --output_dir <out_dir> --spatial_protocol resize_crop_480p --use_official_cli` |
 | **LDF-VFI**<br>*(CVPR'26 自回归块扩散)* | https://github.com/xypeng9903/LDF-VFI (`Wan2.1_VAE_cond_v2.pth` + DiT) | `python examples/wanvideo/vfi/benchmark/adapters/ldf_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDF-VFI --ckpt_path /path/to/ldf_dit.pth --cond_vae_path /path/to/Wan2.1_VAE_cond_v2.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 | **LDMVFI**<br>*(AAAI'24 潜在扩散 + VQ-FIGAN)* | https://github.com/danier97/LDMVFI (`ldmvfi-vqflow-f32-c256-concat_max.ckpt`) | `python examples/wanvideo/vfi/benchmark/adapters/ldmvfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDMVFI --ckpt_path /path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
+
+### 3.1 预览对比视频生成（自动出图 & 离线补建 / 多方法同屏对比）
+
+- **推理期自动保存预览**：所有外部适配器（继承自 `ExternalVFIAdapter`）与 `run_benchmark_infer.py` 均支持 `--save_preview_videos N`（默认 `4`，`0` 关闭、`<0` 全部）与 `--preview_fps <fps>`，在测速统计之后于 `<output_dir>/previews/` 下写出 `[Low-FPS | Pred | GT]` 对比 MP4。
+- **从已有 `predictions/` 离线补建（单方法 / 多方法同屏）**：使用 `examples/wanvideo/vfi/benchmark/render_previews.py`：
+  ```bash
+  # 1) 针对某个已有 predictions/ 子文件夹补建单方法 previews/<clip_id>_<method_tag>.mp4
+  python examples/wanvideo/vfi/benchmark/render_previews.py \
+    --offline \
+    --manifest <manifest.json> \
+    --method_dirs <out_dir>/rife/predictions/<clip_id> \
+    --fps 15
+
+  # 2) 多方法同屏网格对比 [Low-FPS | RIFE | GIMM-VFI | Wan-VFI | GT]（自动带标题栏与 [KEY]/[INTERP] 帧标）
+  python examples/wanvideo/vfi/benchmark/render_previews.py \
+    --offline \
+    --manifest <manifest.json> \
+    --method_dirs <dir>/rife <dir>/gimm_vfi <dir>/wan_vfi_step30000 \
+    --clip_ids <clip_id_1> <clip_id_2> \
+    --layout grid --grid_cols 3 --fps 15 \
+    --output_dir <dir>/compare_previews
+  ```

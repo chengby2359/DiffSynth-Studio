@@ -762,6 +762,172 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
                 meta_v38 = json.load(f)
             self.assertEqual(meta_v38["num_failed_clips"], 0)
 
+    def test_11_external_adapter_previews_and_render_previews_cli(self):
+        from examples.wanvideo.vfi.benchmark.render_previews import (
+            normalize_method_dir,
+            parse_args as parse_preview_args,
+            render_previews_from_args,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seq_root = os.path.join(tmp, "xtest_mock", "test")
+            for name in ("TEST01", "TEST02"):
+                sdir = os.path.join(seq_root, name)
+                os.makedirs(sdir, exist_ok=True)
+                for idx, im in enumerate(_make_moving_square_frames(17, width=96, height=64)):
+                    im.save(os.path.join(sdir, f"{idx:04d}.png"))
+
+            manifest_json = build_xtest_manifests(
+                os.path.join(tmp, "xtest_mock"), os.path.join(tmp, "manifests"), interp_factors=[4], clip_length=17
+            )[0]
+
+            class _PreviewMockAdapter(ExternalVFIAdapter):
+                method_name = "mock_prev"
+
+                def setup_model(self) -> None:
+                    pass
+
+                def interpolate_clip(self, keyframes, task):
+                    from examples.wanvideo.vfi.benchmark.run_benchmark_infer import interpolate_naive_sequence
+
+                    mode = "linear" if self.args.method_tag == "m_linear" else "nearest"
+                    preds = interpolate_naive_sequence(
+                        keyframes, task.keyframe_positions, task.num_frames, mode=mode
+                    )
+                    return preds, 4
+
+            mock_repo = os.path.join(tmp, "mock_repo")
+            os.makedirs(mock_repo, exist_ok=True)
+            parser = _PreviewMockAdapter.build_arg_parser()
+
+            # 1) ExternalVFIAdapter with `--save_preview_videos 1` -> saves preview for clip 1 only
+            out_m1 = os.path.join(tmp, "runs", "m_linear")
+            args_m1 = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--output_dir",
+                    out_m1,
+                    "--repo_dir",
+                    mock_repo,
+                    "--method_tag",
+                    "m_linear",
+                    "--spatial_protocol",
+                    "native_pad",
+                    "--save_preview_videos",
+                    "1",
+                    "--preview_fps",
+                    "15",
+                    "--warmup_runs",
+                    "0",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            _PreviewMockAdapter(args_m1).run()
+            p1 = os.path.join(out_m1, "previews", "TEST01_17f_4x_m_linear.mp4")
+            p2 = os.path.join(out_m1, "previews", "TEST02_17f_4x_m_linear.mp4")
+            self.assertTrue(os.path.isfile(p1) and os.path.getsize(p1) > 0)
+            self.assertFalse(os.path.exists(p2))
+
+            rdr = imageio.get_reader(p1)
+            try:
+                frames_p1 = [f for f in rdr]
+                self.assertEqual(len(frames_p1), 17)
+                # 3 panels horizontally (Low-FPS | m_linear | GT): 3 * 96 = 288, height = 64
+                self.assertEqual(frames_p1[0].shape[:2], (64, 288))
+            finally:
+                rdr.close()
+
+            # 2) ExternalVFIAdapter with `--save_preview_videos 0` -> no `previews/` dir
+            out_m2 = os.path.join(tmp, "runs", "m_nearest")
+            args_m2 = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--output_dir",
+                    out_m2,
+                    "--repo_dir",
+                    mock_repo,
+                    "--method_tag",
+                    "m_nearest",
+                    "--spatial_protocol",
+                    "native_pad",
+                    "--save_preview_videos",
+                    "0",
+                    "--warmup_runs",
+                    "0",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            _PreviewMockAdapter(args_m2).run()
+            self.assertFalse(os.path.exists(os.path.join(out_m2, "previews")))
+
+            # 3) `normalize_method_dir` tolerates `.../<method>/predictions` and `.../predictions/<clip_id>`
+            d_norm, c_norm = normalize_method_dir(os.path.join(out_m2, "predictions"))
+            self.assertEqual(os.path.abspath(d_norm), os.path.abspath(out_m2))
+            self.assertIsNone(c_norm)
+            d_clip, c_clip = normalize_method_dir(os.path.join(out_m2, "predictions", "TEST02_17f_4x"))
+            self.assertEqual(os.path.abspath(d_clip), os.path.abspath(out_m2))
+            self.assertEqual(c_clip, "TEST02_17f_4x")
+
+            # 4) `render_previews.py` single-method mode passing `.../predictions/TEST02_17f_4x` directly
+            written_single = render_previews_from_args(
+                parse_preview_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        manifest_json,
+                        "--method_dirs",
+                        os.path.join(out_m2, "predictions", "TEST02_17f_4x"),
+                    ]
+                )
+            )
+            self.assertEqual(len(written_single), 1)
+            expected_single = os.path.join(out_m2, "previews", "TEST02_17f_4x_m_nearest.mp4")
+            self.assertEqual(os.path.abspath(written_single[0]), os.path.abspath(expected_single))
+            self.assertTrue(os.path.isfile(expected_single) and os.path.getsize(expected_single) > 0)
+
+            # 5) `render_previews.py` multi-method comparison mode with labeled 2x2 grid
+            cmp_dir = os.path.join(tmp, "cmp_out")
+            written_multi = render_previews_from_args(
+                parse_preview_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        manifest_json,
+                        "--method_dirs",
+                        os.path.join(out_m1, "predictions"),
+                        out_m2,
+                        "--method_tags",
+                        "linear_tag",
+                        "nearest_tag",
+                        "--clip_ids",
+                        "TEST01_17f_4x",
+                        "--output_dir",
+                        cmp_dir,
+                        "--layout",
+                        "grid",
+                        "--grid_cols",
+                        "2",
+                        "--fps",
+                        "12",
+                    ]
+                )
+            )
+            self.assertEqual(len(written_multi), 1)
+            rdr_cmp = imageio.get_reader(written_multi[0])
+            try:
+                frames_cmp = [f for f in rdr_cmp]
+                self.assertEqual(len(frames_cmp), 17)
+                # 2 columns * 96px = 192px wide; 2 rows * (64px + 32px header) = 192px tall (macro_block-16 aligned)
+                self.assertEqual(frames_cmp[0].shape[:2], (192, 192))
+            finally:
+                rdr_cmp.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
