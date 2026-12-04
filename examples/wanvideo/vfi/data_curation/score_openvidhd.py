@@ -414,7 +414,7 @@ def parse_args():
     p.add_argument("--num_frames", type=int, default=65)
     p.add_argument("--vfi_stride", type=int, default=4)
     p.add_argument("--window_step", type=int, default=32, help="Sliding window step inside each single-shot segment.")
-    p.add_argument("--max_windows_per_video", type=int, default=2, help="Max non-overlapping candidate windows kept per video.")
+    p.add_argument("--max_windows_per_video", type=int, default=4, help="Max non-overlapping candidate windows scored per video in Stage 1/2 (Stage 3 controls final diversity quota).")
     p.add_argument("--min_aesthetic_score", type=float, default=4.0)
     p.add_argument("--min_sharpness", type=float, default=8.0)
     p.add_argument("--min_blur_ratio", type=float, default=0.78)

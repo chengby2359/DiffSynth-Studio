@@ -32,7 +32,7 @@ flowchart TD
     S0 -->|"MODE=pilot 确定性采样 5,000"| POOL["Pre-CUDA 并行解码池 (posix_spawn + AF_UNIX + 容器预检)"]
     S0 -->|"MODE=full 全量分片 (8 GPUs)"| POOL
     POOL -->|"240x416 RGB 代理帧 (最多前 600 帧)"| S1["Stage 1 (GPU): 单镜头切分 + 多步长滑窗 + 10 项硬门控 + 区间 NMS"]
-    S1 -->|"<= 2 个干净窗口/视频"| S2["Stage 2 (GPU SEA-RAFT iters=4): 仿射相机流剥离 + 拉格朗日非线性 + 遮挡不确定性"]
+    S1 -->|"<= 4 个干净窗口/视频"| S2["Stage 2 (GPU SEA-RAFT iters=4): 仿射相机流剥离 + 拉格朗日非线性 + 遮挡不确定性"]
     S2 --> WS["scores/window_scores.jsonl (单遍落盘, 断点续跑)"]
 
     EXT["外部 HFR 库 (X-TRAIN / BVI-DVC / SportsSloMo / Inter4K)"] --> ING["ingest_external_datasets.py (dHash 防泄漏 + 多步长扩展)"]
@@ -132,7 +132,7 @@ flowchart TD
 
 - **预排序与时间区间 NMS**：通过门控的候选窗口按
   $$\text{pre\_rank} = 0.4 \min\!\left(\frac{\text{sharpness}}{40.0},\, 1\right) + 0.6 \min\!\left(\frac{H_{\text{VFI}}}{16.0},\, 1\right) + 0.08 \cdot \mathbb{I}[\text{sample\_stride} > 1]$$
-  降序排列，执行不重叠时间区间 NMS，每条源视频最多保留 `max_windows_per_video = 2` 个窗口送入 Stage 2。
+  降序排列，执行不重叠时间区间 NMS，Stage 1/2 打分阶段每条源视频最多保留 `max_windows_per_video = 4` 个窗口送入 Stage 2 落盘（Stage 3 构建训练集时默认再按每源视频 `2` 个控制多样性）。
 
 ---
 
