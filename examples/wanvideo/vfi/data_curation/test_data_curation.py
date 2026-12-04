@@ -46,6 +46,7 @@ from examples.wanvideo.vfi.data_curation.ingest_external_datasets import (
 from examples.wanvideo.vfi.data_curation.quality_metrics import (
     DEFAULT_LOCAL_SEA_RAFT_REPO,
     VFIMotionComplexityScorer,
+    _sobel_3x3_valid,
     _to_tchw_float255,
     compute_frame_transition_signals,
     compute_linear_interp_gain,
@@ -631,7 +632,7 @@ def test_fault_tolerant_decode_pool_and_gpu_stage1():
         assert "missing_file.mp4" in bad_items and "not found" in bad_items["missing_file.mp4"]["error"].lower()
         assert elapsed_pool < 25.0, f"Fault recovery took unexpectedly long ({elapsed_pool:.1f}s)"
 
-        # 3. Chunked histogram numerical equivalence + CUDA Stage-1 verification
+        # 3. Chunked histogram & Sobel slicing numerical equivalence + CUDA Stage-1 verification
         rng = np.random.default_rng(7)
         rand_clip = rng.integers(0, 256, size=(120, 240, 416, 3), dtype=np.uint8)
         black_clip = np.zeros((120, 240, 416, 3), dtype=np.uint8)
@@ -642,6 +643,22 @@ def test_fault_tolerant_decode_pool_and_gpu_stage1():
                 got = compute_frame_transition_signals(clip_arr, device=dev, assume_255=True)
                 assert np.max(np.abs(got["l1_diff"] - ref_l1)) < 1e-6
                 assert np.max(np.abs(got["hist_dist"] - ref_hd)) < 1e-6
+
+            x_sobel = torch.randn((16, 1, 240, 416), device=dev, dtype=torch.float32) * 50.0 + 128.0
+            sx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=dev).view(1, 1, 3, 3)
+            sy = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], device=dev).view(1, 1, 3, 3)
+            ref_gx = torch.nn.functional.conv2d(x_sobel, sx, padding=0)
+            ref_gy = torch.nn.functional.conv2d(x_sobel, sy, padding=0)
+            got_gx, got_gy = _sobel_3x3_valid(x_sobel)
+            assert float((got_gx - ref_gx).abs().max().item()) < 1e-3
+            assert float((got_gy - ref_gy).abs().max().item()) < 1e-3
+
+        x_sobel_64 = torch.randn((4, 1, 120, 208), dtype=torch.float64) * 50.0 + 128.0
+        sx_64 = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float64).view(1, 1, 3, 3)
+        sy_64 = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], dtype=torch.float64).view(1, 1, 3, 3)
+        got_gx_64, got_gy_64 = _sobel_3x3_valid(x_sobel_64)
+        assert float((got_gx_64 - torch.nn.functional.conv2d(x_sobel_64, sx_64, padding=0)).abs().max().item()) < 1e-11
+        assert float((got_gy_64 - torch.nn.functional.conv2d(x_sobel_64, sy_64, padding=0)).abs().max().item()) < 1e-11
 
         if torch.cuda.is_available():
             cands, rej = extract_stage1_candidates_on_device(

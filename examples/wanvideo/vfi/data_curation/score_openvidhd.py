@@ -662,6 +662,7 @@ def _run_gpu_selfcheck(
     motion_scorer: VFIMotionComplexityScorer,
     args,
     gates: CurationGateConfig,
+    on_phase: Optional[Callable[[str], None]] = None,
 ) -> tuple[float, float]:
     t_len = max(int(args.num_frames), 65)
     h, w = 240, 416
@@ -679,6 +680,8 @@ def _run_gpu_selfcheck(
         clip[t] = np.roll(base, shift=t * 2, axis=1)
 
     is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+    if on_phase is not None:
+        on_phase("gpu_selfcheck:stage1")
     t0 = time.time()
     cands, _ = extract_stage1_candidates_on_device(
         decoded_item={"ok": True, "proxy_frames": clip, "fps": 30.0},
@@ -694,6 +697,8 @@ def _run_gpu_selfcheck(
         torch.cuda.synchronize()
     stage1_s = time.time() - t0
 
+    if on_phase is not None:
+        on_phase("gpu_selfcheck:flow")
     t1 = time.time()
     win = cands[0]["proxy_window"] if cands else clip[: args.num_frames]
     _ = motion_scorer.score_window(win, vfi_stride=args.vfi_stride, assume_255=True)
@@ -829,16 +834,21 @@ def main():
             )
             t_model = time.time() - t_model0
 
-            t_sc = 0.0
+            stage1_sc_s, flow_sc_s = 0.0, 0.0
             if not args.skip_gpu_selfcheck:
                 wd.set_phase("gpu_selfcheck")
-                stage1_sc_s, flow_sc_s = _run_gpu_selfcheck(device, motion_scorer, args, gates)
-                t_sc = stage1_sc_s + flow_sc_s
+                stage1_sc_s, flow_sc_s = _run_gpu_selfcheck(
+                    device,
+                    motion_scorer,
+                    args,
+                    gates,
+                    on_phase=lambda ph: wd.set_phase(ph),
+                )
 
             if rank == 0:
                 print(
                     f"[Rank 0] Flow model `{args.flow_backend}` & GPU self-check ready on {device} "
-                    f"(workers={t_spawn:.2f}s, model={t_model:.2f}s, selfcheck={t_sc:.2f}s); starting scoring loop...",
+                    f"(workers={t_spawn:.2f}s, model={t_model:.2f}s, stage1={stage1_sc_s:.2f}s, flow={flow_sc_s:.2f}s); starting scoring loop...",
                     flush=True,
                 )
 

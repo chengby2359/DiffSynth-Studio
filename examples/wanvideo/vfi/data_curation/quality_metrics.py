@@ -58,6 +58,25 @@ def _rgb_to_luma(tchw_255: torch.Tensor) -> torch.Tensor:
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
+def _sobel_3x3_valid(img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Exact 3x3 valid-padding Sobel horizontal (`gx`) and vertical (`gy`) gradients via pure tensor slicing.
+    Mathematically identical to `F.conv2d` with standard 3x3 Sobel kernels while avoiding cuDNN 1-channel
+    FP32 kernel hangs on A100 GPUs and eliminating cuDNN workspace overhead.
+    """
+    gx = (
+        (img[:, :, :-2, 2:] - img[:, :, :-2, :-2])
+        + 2.0 * (img[:, :, 1:-1, 2:] - img[:, :, 1:-1, :-2])
+        + (img[:, :, 2:, 2:] - img[:, :, 2:, :-2])
+    )
+    gy = (
+        (img[:, :, 2:, :-2] - img[:, :, :-2, :-2])
+        + 2.0 * (img[:, :, 2:, 1:-1] - img[:, :, :-2, 1:-1])
+        + (img[:, :, 2:, 2:] - img[:, :, :-2, 2:])
+    )
+    return gx, gy
+
+
 # ======================================================================================
 # 1. D1: Shot-Cut Segmentation & Temporal Integrity (Duplicate / Pulldown Detection)
 # ======================================================================================
@@ -255,23 +274,25 @@ def compute_spatial_cleanliness_metrics(
 
     active_luma = luma[:, :, top_bars : h - bot_bars if bot_bars > 0 else h, left_bars : w - right_bars if right_bars > 0 else w]
 
-    # 2. Sobel Tenengrad sharpness per frame
-    sobel_x = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=x.device).view(1, 1, 3, 3)
-    sobel_y = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], device=x.device).view(1, 1, 3, 3)
-    gx = F.conv2d(active_luma, sobel_x, padding=0)
-    gy = F.conv2d(active_luma, sobel_y, padding=0)
-    grad_mag = torch.sqrt(gx * gx + gy * gy + 1e-6)  # (T, 1, H'-2, W'-2)
-    per_frame_sharp = grad_mag.mean(dim=(1, 2, 3))    # (T,)
-    sharpness = float(per_frame_sharp.mean().item())
+    # 2. Sobel Tenengrad sharpness per frame (pure tensor slicing -> zero cuDNN conv2d dependency)
+    if active_luma.shape[-2] >= 3 and active_luma.shape[-1] >= 3:
+        gx, gy = _sobel_3x3_valid(active_luma)
+        grad_mag = gx.mul_(gx).add_(gy.mul_(gy)).add_(1e-6).sqrt_()  # (T, 1, H'-2, W'-2)
+        per_frame_sharp = grad_mag.mean(dim=(1, 2, 3))                # (T,)
+        sharpness = float(per_frame_sharp.mean().item())
 
-    if t_len > vfi_stride:
-        key_mask = torch.zeros(t_len, dtype=torch.bool, device=x.device)
-        key_mask[::vfi_stride] = True
-        inter_mask = ~key_mask
-        key_sharp = float(per_frame_sharp[key_mask].mean().item())
-        inter_sharp = float(per_frame_sharp[inter_mask].mean().item()) if inter_mask.any() else key_sharp
-        blur_ratio = inter_sharp / max(key_sharp, 1e-3)
+        if t_len > vfi_stride:
+            key_mask = torch.zeros(t_len, dtype=torch.bool, device=x.device)
+            key_mask[::vfi_stride] = True
+            inter_mask = ~key_mask
+            key_sharp = float(per_frame_sharp[key_mask].mean().item())
+            inter_sharp = float(per_frame_sharp[inter_mask].mean().item()) if inter_mask.any() else key_sharp
+            blur_ratio = inter_sharp / max(key_sharp, 1e-3)
+        else:
+            blur_ratio = 1.0
     else:
+        grad_mag = active_luma.new_zeros((t_len, 1, 0, 0))
+        sharpness = 0.0
         blur_ratio = 1.0
 
     # 3. OCR-free static watermark / subtitle / TV logo detection:
@@ -808,9 +829,6 @@ def _estimate_multiscale_lk_proxy_flow(
         pyr1.append(F.avg_pool2d(pyr1[-1], kernel_size=2, stride=2))
         pyr2.append(F.avg_pool2d(pyr2[-1], kernel_size=2, stride=2))
 
-    sobel_x = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=y1.device).view(1, 1, 3, 3) / 8.0
-    sobel_y = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], device=y1.device).view(1, 1, 3, 3) / 8.0
-
     flow = torch.zeros((b, 2, pyr1[-1].shape[-2], pyr1[-1].shape[-1]), device=y1.device, dtype=torch.float32)
     for lvl in reversed(range(num_levels)):
         cur1 = pyr1[lvl]
@@ -825,8 +843,10 @@ def _estimate_multiscale_lk_proxy_flow(
 
         for _ in range(2):
             warped2 = _warp_flow_field(cur2, flow)
-            ix = F.conv2d(F.pad(0.5 * (cur1 + warped2), (1, 1, 1, 1), mode="replicate"), sobel_x)
-            iy = F.conv2d(F.pad(0.5 * (cur1 + warped2), (1, 1, 1, 1), mode="replicate"), sobel_y)
+            mid_pad = F.pad(0.5 * (cur1 + warped2), (1, 1, 1, 1), mode="replicate")
+            ix, iy = _sobel_3x3_valid(mid_pad)
+            ix = ix * 0.125
+            iy = iy * 0.125
             it = warped2 - cur1
 
             s_xx = F.avg_pool2d(ix * ix, kernel_size=7, stride=1, padding=3) + 4.0
