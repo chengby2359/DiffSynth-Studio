@@ -1,11 +1,14 @@
 import argparse
 from collections import Counter
+import faulthandler
 import json
 import os
 import random
+import signal
 import sys
+import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 import warnings
 
 import numpy as np
@@ -18,8 +21,8 @@ if REPO_ROOT not in sys.path:
 
 from examples.wanvideo.vfi.data_curation._video_decode_worker import (
     VIDEO_EXTS,
+    FaultTolerantVideoDecodePool,
     build_basename_map as _build_basename_map,
-    iter_decoded_videos_fault_tolerant,
 )
 from examples.wanvideo.vfi.data_curation.quality_metrics import (
     FLOW_BACKENDS,
@@ -433,12 +436,18 @@ def parse_args():
     # Parallelism & resume
     p.add_argument("--num_workers", type=int, default=4, help="Isolated zero-PyTorch CPU decode workers per GPU rank.")
     p.add_argument("--decord_num_threads", type=int, default=1)
-    p.add_argument("--decode_timeout_sec", type=int, default=15, help="Hard wall-clock decode timeout per video in seconds (default: 15s).")
+    p.add_argument("--decode_timeout_sec", type=int, default=30, help="Hard wall-clock decode timeout per video in seconds (default: 30s).")
     p.add_argument("--max_video_size_mb", type=float, default=500.0, help="Skip oversized/raw video files larger than this MB threshold (0 disables).")
     p.add_argument("--dist_timeout_hours", type=float, default=24.0, help="Max wait hours for all ranks to finish before Rank 0 merges.")
     p.add_argument("--run_id", type=str, default=None, help="Shared launch token across ranks for lock-free file synchronization.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--merge_only", action="store_true", help="Only merge existing `scores_rank*.jsonl` files.")
+
+    # Hang diagnostics & self-check
+    p.add_argument("--heartbeat_sec", type=float, default=20.0, help="Print stall heartbeat every N seconds when a phase stalls (0 disables).")
+    p.add_argument("--stall_dump_sec", type=float, default=60.0, help="Dump all thread stacks via faulthandler if no video finishes within N seconds (0 disables).")
+    p.add_argument("--skip_gpu_selfcheck", action="store_true", help="Skip synthetic Stage-1 + flow GPU self-check before scoring real videos.")
+    p.add_argument("--log_first_n", type=int, default=3, help="Print per-stage timings for the first N videos on Rank 0.")
     return p.parse_args()
 
 
@@ -538,8 +547,165 @@ def _prepare_basename_cache_if_needed(
     return cache_path if os.path.isfile(cache_path) else None
 
 
+def _install_faulthandler() -> None:
+    try:
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+    except Exception:
+        pass
+    if hasattr(signal, "SIGUSR1"):
+        try:
+            faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True, chain=False)
+        except (RuntimeError, ValueError, OSError):
+            pass
+
+
+class _StageWatchdog:
+    """
+    Lightweight daemon watchdog that reports stalled phases and dumps thread stack traces
+    via `faulthandler` whenever a rank stops making progress.
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        total: int,
+        heartbeat_sec: float = 20.0,
+        stall_dump_sec: float = 60.0,
+    ):
+        self.rank = int(rank)
+        self.total = int(total)
+        self.heartbeat_sec = max(0.0, float(heartbeat_sec))
+        self.stall_dump_sec = max(0.0, float(stall_dump_sec))
+        self.pool_state_fn: Optional[Callable[[], str]] = None
+
+        now = time.monotonic()
+        self._lock = threading.Lock()
+        self._phase = "init"
+        self._detail = ""
+        self._phase_since = now
+        self._last_progress = now
+        self._done = 0
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def set_phase(self, phase: str, detail: str = "") -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._phase = phase
+            self._detail = detail
+            self._phase_since = now
+
+    def mark_progress(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._done += 1
+            self._last_progress = now
+
+    def _run(self) -> None:
+        intervals = [v for v in (self.heartbeat_sec, self.stall_dump_sec, 5.0) if v > 0]
+        poll_sec = max(0.5, min(intervals))
+        last_hb = 0.0
+        last_dump = 0.0
+
+        while not self._stop_event.wait(poll_sec):
+            now = time.monotonic()
+            with self._lock:
+                phase = self._phase
+                detail = self._detail
+                phase_since = self._phase_since
+                last_progress = self._last_progress
+                done = self._done
+                pool_fn = self.pool_state_fn
+
+            pool_state = "n/a"
+            if pool_fn is not None:
+                try:
+                    pool_state = pool_fn()
+                except Exception as exc:
+                    pool_state = f"<err:{exc}>"
+
+            if self.heartbeat_sec > 0 and (now - phase_since) >= self.heartbeat_sec and (now - last_hb) >= self.heartbeat_sec:
+                print(
+                    f"[Rank {self.rank}][Stall {now - phase_since:.0f}s] pid={os.getpid()} "
+                    f"phase={phase} done={done}/{self.total} detail={detail} pool={pool_state}",
+                    flush=True,
+                )
+                last_hb = now
+
+            if self.stall_dump_sec > 0 and (now - last_progress) >= self.stall_dump_sec and (now - last_dump) >= self.stall_dump_sec:
+                print(
+                    f"\n[Rank {self.rank}][WatchdogDump] No progress for {now - last_progress:.0f}s "
+                    f"(phase={phase}, detail={detail}, pool={pool_state}); dumping all thread stacks:",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+                except Exception:
+                    pass
+                last_dump = now
+
+    def __enter__(self) -> "_StageWatchdog":
+        if self.heartbeat_sec > 0 or self.stall_dump_sec > 0:
+            self._thread = threading.Thread(target=self._run, name=f"vfi-watchdog-r{self.rank}", daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def _run_gpu_selfcheck(
+    device: str | torch.device,
+    motion_scorer: VFIMotionComplexityScorer,
+    args,
+    gates: CurationGateConfig,
+) -> tuple[float, float]:
+    t_len = max(int(args.num_frames), 65)
+    h, w = 240, 416
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
+    base = np.stack(
+        [
+            120.0 + 50.0 * np.sin(xx * 0.14) * np.cos(yy * 0.14),
+            115.0 + 50.0 * np.cos(xx * 0.11 + yy * 0.09),
+            125.0 + 45.0 * np.sin(yy * 0.17 - xx * 0.07),
+        ],
+        axis=-1,
+    ).astype(np.uint8)
+    clip = np.empty((t_len, h, w, 3), dtype=np.uint8)
+    for t in range(t_len):
+        clip[t] = np.roll(base, shift=t * 2, axis=1)
+
+    is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+    t0 = time.time()
+    cands, _ = extract_stage1_candidates_on_device(
+        decoded_item={"ok": True, "proxy_frames": clip, "fps": 30.0},
+        num_frames=args.num_frames,
+        vfi_stride=args.vfi_stride,
+        window_step=args.window_step,
+        max_windows_per_video=1,
+        gates=gates,
+        enable_hfr_stride2=False,
+        device=device,
+    )
+    if is_cuda:
+        torch.cuda.synchronize()
+    stage1_s = time.time() - t0
+
+    t1 = time.time()
+    win = cands[0]["proxy_window"] if cands else clip[: args.num_frames]
+    _ = motion_scorer.score_window(win, vfi_stride=args.vfi_stride, assume_255=True)
+    if is_cuda:
+        torch.cuda.synchronize()
+    flow_s = time.time() - t1
+    return stage1_s, flow_s
+
+
 def main():
     warnings.filterwarnings("ignore", message="torch.meshgrid: in an upcoming release.*")
+    _install_faulthandler()
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -554,12 +720,10 @@ def main():
     is_dist = world_size > 1
     run_token = _resolve_run_token(args.run_id)
 
-    # IMPORTANT: Do NOT initialize NCCL (`torch.distributed.init_process_group`) here!
-    # Ranks require ZERO inter-GPU tensor collectives. Initializing NCCL across 8 GPUs causes
-    # finished ranks (`Remaining=0`) spinning in `ncclAllReduce` (`barrier`) to deadlock NVLink P2P
-    # `cudaMalloc` calls on active ranks! Each rank runs as a completely independent single-GPU worker.
+    # IMPORTANT: Do NOT initialize NCCL (`torch.distributed.init_process_group`) or touch CUDA before
+    # launching decode workers! Finished ranks (`Remaining=0`) exit cleanly without ever creating a CUDA
+    # context, and active ranks spawn zero-PyTorch decode workers via `posix_spawn` BEFORE `torch.cuda.set_device`.
     if is_dist and torch.cuda.is_available() and str(args.device).startswith("cuda"):
-        torch.cuda.set_device(local_rank)
         device = f"cuda:{local_rank}"
     else:
         device = args.device
@@ -618,113 +782,174 @@ def main():
     decode_err_printed = 0
 
     if len(todo_items) > 0:
-        motion_scorer = VFIMotionComplexityScorer(
-            backend=args.flow_backend,
-            device=device,
-            sea_raft_repo_dir=args.sea_raft_repo_dir,
-            sea_raft_cfg=args.sea_raft_cfg,
-            sea_raft_ckpt_path=args.sea_raft_ckpt_path,
-            sea_raft_iters=args.sea_raft_iters,
-            metric_weights_dir=args.metric_weights_dir,
-            raft_ckpt_path=args.raft_ckpt_path,
-            batch_size=args.flow_batch_size,
-        )
-        if rank == 0:
-            print(
-                f"[Rank 0] Flow model `{args.flow_backend}` ready on {device}; "
-                f"starting decode pool (remaining={len(todo_items)}, workers={args.num_workers}, timeout={args.decode_timeout_sec}s)...",
-                flush=True,
-            )
-
-        decoded_stream = iter_decoded_videos_fault_tolerant(
-            items=todo_items,
-            videos_dir=args.videos_dir,
-            basename_cache_path=basename_cache_path,
-            num_frames=args.num_frames,
-            num_workers=args.num_workers,
-            decord_num_threads=args.decord_num_threads,
-            decode_timeout_sec=args.decode_timeout_sec,
-            max_video_size_mb=args.max_video_size_mb,
-        )
-
-        with open(rank_score_path, "a", encoding="utf-8") as sf, open(done_log_path, "a", encoding="utf-8") as pf:
-            pbar = tqdm(decoded_stream, total=len(todo_items), desc=f"Scoring [Rank {rank}]", disable=(rank != 0))
-            for idx, res in enumerate(pbar):
-                if not res.get("ok"):
-                    err_msg = str(res.get("error", "unknown decode error"))
-                    with open(decode_err_log_path, "a", encoding="utf-8") as ef:
-                        ef.write(json.dumps({"path": res["path"], "error": err_msg}, ensure_ascii=False) + "\n")
-                    if decode_err_printed < 10:
-                        msg = f"[Rank {rank}][DecodeSkip] `{res['path']}`: {err_msg}"
-                        if rank == 0:
-                            tqdm.write(msg)
-                        else:
-                            print(msg, flush=True)
-                        decode_err_printed += 1
-
-                candidates, rej_counts = extract_stage1_candidates_on_device(
-                    decoded_item=res,
-                    num_frames=args.num_frames,
-                    vfi_stride=args.vfi_stride,
-                    window_step=args.window_step,
-                    max_windows_per_video=args.max_windows_per_video,
-                    gates=gates,
-                    enable_hfr_stride2=not args.disable_hfr_stride2,
-                    device=device,
+        with (
+            _StageWatchdog(
+                rank=rank,
+                total=len(todo_items),
+                heartbeat_sec=args.heartbeat_sec,
+                stall_dump_sec=args.stall_dump_sec,
+            ) as wd,
+            FaultTolerantVideoDecodePool(
+                videos_dir=args.videos_dir,
+                basename_cache_path=basename_cache_path,
+                num_frames=args.num_frames,
+                num_workers=args.num_workers,
+                decord_num_threads=args.decord_num_threads,
+                decode_timeout_sec=args.decode_timeout_sec,
+                max_video_size_mb=args.max_video_size_mb,
+                allow_walk_fallback=(basename_cache_path is not None),
+            ) as decode_pool,
+        ):
+            wd.set_phase("spawn_workers")
+            if rank == 0:
+                print(
+                    f"[Rank 0] Pre-CUDA: starting decode pool (workers={args.num_workers}, "
+                    f"remaining={len(todo_items)}, timeout={args.decode_timeout_sec}s)...",
+                    flush=True,
                 )
-                for k, v in rej_counts.items():
-                    reject_agg[k] += v
-                for cand in candidates:
-                    m_flow = motion_scorer.score_window(
-                        cand["proxy_window"], vfi_stride=args.vfi_stride, assume_255=True
-                    )
-                    full_m = {**cand["stage1_metrics"], **m_flow}
-                    q_score = compute_composite_vfi_score(full_m)
-                    bucket = assign_motion_bucket(full_m["flow_p95_480p"])
+            t_spawn0 = time.time()
+            decode_pool.start(max_slots=len(todo_items))
+            t_spawn = time.time() - t_spawn0
+            wd.pool_state_fn = decode_pool.describe_state
 
-                    stem = os.path.splitext(res["path"].replace("\\", "/"))[0]
-                    cid = f"{args.source_dataset}/{stem}_s{cand['start_frame']:05d}_e{cand['end_frame']:05d}_st{cand['sample_stride']}"
-                    rec = CuratedWindowRecord(
-                        clip_id=cid,
-                        source_dataset=args.source_dataset,
-                        path=res["path"],
-                        start_frame=cand["start_frame"],
-                        end_frame=cand["end_frame"],
-                        sample_stride=cand["sample_stride"],
+            wd.set_phase("init_cuda_and_flow")
+            if is_dist and torch.cuda.is_available() and str(args.device).startswith("cuda"):
+                torch.cuda.set_device(local_rank)
+            t_model0 = time.time()
+            motion_scorer = VFIMotionComplexityScorer(
+                backend=args.flow_backend,
+                device=device,
+                sea_raft_repo_dir=args.sea_raft_repo_dir,
+                sea_raft_cfg=args.sea_raft_cfg,
+                sea_raft_ckpt_path=args.sea_raft_ckpt_path,
+                sea_raft_iters=args.sea_raft_iters,
+                metric_weights_dir=args.metric_weights_dir,
+                raft_ckpt_path=args.raft_ckpt_path,
+                batch_size=args.flow_batch_size,
+            )
+            t_model = time.time() - t_model0
+
+            t_sc = 0.0
+            if not args.skip_gpu_selfcheck:
+                wd.set_phase("gpu_selfcheck")
+                stage1_sc_s, flow_sc_s = _run_gpu_selfcheck(device, motion_scorer, args, gates)
+                t_sc = stage1_sc_s + flow_sc_s
+
+            if rank == 0:
+                print(
+                    f"[Rank 0] Flow model `{args.flow_backend}` & GPU self-check ready on {device} "
+                    f"(workers={t_spawn:.2f}s, model={t_model:.2f}s, selfcheck={t_sc:.2f}s); starting scoring loop...",
+                    flush=True,
+                )
+
+            with (
+                open(rank_score_path, "a", encoding="utf-8") as sf,
+                open(done_log_path, "a", encoding="utf-8") as pf,
+                tqdm(total=len(todo_items), desc=f"Scoring [Rank {rank}]", disable=(rank != 0)) as pbar,
+            ):
+                stream_iter = iter(decode_pool.iter_results(todo_items))
+                idx = 0
+                while True:
+                    wd.set_phase("decode_wait")
+                    t_wait0 = time.time()
+                    try:
+                        res = next(stream_iter)
+                    except StopIteration:
+                        break
+                    t_wait = time.time() - t_wait0
+
+                    if not res.get("ok"):
+                        err_msg = str(res.get("error", "unknown decode error"))
+                        with open(decode_err_log_path, "a", encoding="utf-8") as ef:
+                            ef.write(json.dumps({"path": res["path"], "error": err_msg}, ensure_ascii=False) + "\n")
+                        if decode_err_printed < 10:
+                            msg = f"[Rank {rank}][DecodeSkip] `{res['path']}`: {err_msg}"
+                            if rank == 0:
+                                tqdm.write(msg)
+                            else:
+                                print(msg, flush=True)
+                            decode_err_printed += 1
+
+                    wd.set_phase("stage1_gpu", res["path"])
+                    t_s1_0 = time.time()
+                    candidates, rej_counts = extract_stage1_candidates_on_device(
+                        decoded_item=res,
                         num_frames=args.num_frames,
-                        media_type="video",
-                        fps=float(res.get("fps", 24.0)),
-                        caption=res.get("caption", ""),
-                        cut_peak_ratio=float(full_m["cut_peak_ratio"]),
-                        hist_cut_max=float(full_m["hist_cut_max"]),
-                        dup_ratio=float(full_m["dup_ratio"]),
-                        sharpness=float(full_m["sharpness"]),
-                        blur_ratio=float(full_m["blur_ratio"]),
-                        overlay_ratio=float(full_m["overlay_ratio"]),
-                        letterbox_ratio=float(full_m["letterbox_ratio"]),
-                        blockiness=float(full_m["blockiness"]),
-                        flow_mean_480p=float(full_m["flow_mean_480p"]),
-                        flow_p95_480p=float(full_m["flow_p95_480p"]),
-                        flow_residual_p95=float(full_m["flow_residual_p95"]),
-                        flow_nonlinearity=float(full_m["flow_nonlinearity"]),
-                        flow_uncertainty=float(full_m["flow_uncertainty"]),
-                        occlusion_ratio=float(full_m["occlusion_ratio"]),
-                        linear_psnr=float(full_m["linear_psnr"]),
-                        vfi_info_gain=float(full_m["vfi_info_gain"]),
-                        aesthetic_score=float(full_m["aesthetic_score"]),
-                        temporal_consistency=float(full_m["temporal_consistency"]),
-                        vfi_quality_score=q_score,
-                        motion_bucket=bucket,
-                        flow_backend=args.flow_backend,
+                        vfi_stride=args.vfi_stride,
+                        window_step=args.window_step,
+                        max_windows_per_video=args.max_windows_per_video,
+                        gates=gates,
+                        enable_hfr_stride2=not args.disable_hfr_stride2,
+                        device=device,
                     )
-                    sf.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
-                    scored_cnt += 1
+                    t_s1 = time.time() - t_s1_0
+                    for k, v in rej_counts.items():
+                        reject_agg[k] += v
 
-                # Flush immediately on EVERY video so even if interrupted (`Ctrl+C`), already-scored or
-                # timed-out/corrupted videos are permanently recorded and never retried on resume!
-                sf.flush()
-                pf.write(res["path"] + "\n")
-                pf.flush()
+                    wd.set_phase("flow_gpu", res["path"])
+                    t_fl_0 = time.time()
+                    for cand in candidates:
+                        m_flow = motion_scorer.score_window(
+                            cand["proxy_window"], vfi_stride=args.vfi_stride, assume_255=True
+                        )
+                        full_m = {**cand["stage1_metrics"], **m_flow}
+                        q_score = compute_composite_vfi_score(full_m)
+                        bucket = assign_motion_bucket(full_m["flow_p95_480p"])
+
+                        stem = os.path.splitext(res["path"].replace("\\", "/"))[0]
+                        cid = f"{args.source_dataset}/{stem}_s{cand['start_frame']:05d}_e{cand['end_frame']:05d}_st{cand['sample_stride']}"
+                        rec = CuratedWindowRecord(
+                            clip_id=cid,
+                            source_dataset=args.source_dataset,
+                            path=res["path"],
+                            start_frame=cand["start_frame"],
+                            end_frame=cand["end_frame"],
+                            sample_stride=cand["sample_stride"],
+                            num_frames=args.num_frames,
+                            media_type="video",
+                            fps=float(res.get("fps", 24.0)),
+                            caption=res.get("caption", ""),
+                            cut_peak_ratio=float(full_m["cut_peak_ratio"]),
+                            hist_cut_max=float(full_m["hist_cut_max"]),
+                            dup_ratio=float(full_m["dup_ratio"]),
+                            sharpness=float(full_m["sharpness"]),
+                            blur_ratio=float(full_m["blur_ratio"]),
+                            overlay_ratio=float(full_m["overlay_ratio"]),
+                            letterbox_ratio=float(full_m["letterbox_ratio"]),
+                            blockiness=float(full_m["blockiness"]),
+                            flow_mean_480p=float(full_m["flow_mean_480p"]),
+                            flow_p95_480p=float(full_m["flow_p95_480p"]),
+                            flow_residual_p95=float(full_m["flow_residual_p95"]),
+                            flow_nonlinearity=float(full_m["flow_nonlinearity"]),
+                            flow_uncertainty=float(full_m["flow_uncertainty"]),
+                            occlusion_ratio=float(full_m["occlusion_ratio"]),
+                            linear_psnr=float(full_m["linear_psnr"]),
+                            vfi_info_gain=float(full_m["vfi_info_gain"]),
+                            aesthetic_score=float(full_m["aesthetic_score"]),
+                            temporal_consistency=float(full_m["temporal_consistency"]),
+                            vfi_quality_score=q_score,
+                            motion_bucket=bucket,
+                            flow_backend=args.flow_backend,
+                        )
+                        sf.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+                        scored_cnt += 1
+                    t_fl = time.time() - t_fl_0
+
+                    # Flush immediately on EVERY video so even if interrupted (`Ctrl+C`), already-scored or
+                    # timed-out/corrupted videos are permanently recorded and never retried on resume!
+                    wd.set_phase("write_flush", res["path"])
+                    sf.flush()
+                    pf.write(res["path"] + "\n")
+                    pf.flush()
+                    wd.mark_progress()
+                    pbar.update(1)
+                    if rank == 0 and idx < max(0, int(args.log_first_n)):
+                        tqdm.write(
+                            f"[Rank 0][Timing #{idx + 1}] `{res['path']}` ok={bool(res.get('ok'))} "
+                            f"wait={t_wait:.2f}s worker_decode={float(res.get('decode_ms', 0.0)) / 1000.0:.2f}s "
+                            f"stage1={t_s1:.2f}s flow={t_fl:.2f}s windows={len(candidates)}"
+                        )
+                    idx += 1
 
     rank_funnel_path = os.path.join(args.output_dir, f"funnel_rank{rank:02d}.json")
     tmp_funnel = f"{rank_funnel_path}.{os.getpid()}.tmp"

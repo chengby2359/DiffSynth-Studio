@@ -83,14 +83,22 @@ def compute_frame_transition_signals(
     gh, gw = 4, 4
     crop_h = (h // gh) * gh
     crop_w = (w // gw) * gw
-    xg = x[:, :, :crop_h, :crop_w].reshape(t_len, 3, gh, crop_h // gh, gw, crop_w // gw)
-    xg = xg.permute(0, 1, 2, 4, 3, 5).reshape(t_len, 3 * gh * gw, -1)  # (T, 48, N_cell)
-    bins = torch.clamp((xg / 16.0).long(), 0, 15)
-    hist = torch.zeros((t_len, 3 * gh * gw, 16), device=x.device, dtype=torch.float32)
-    hist.scatter_add_(2, bins, torch.ones_like(xg, dtype=torch.float32))
-    hist = hist / max(float(xg.shape[-1]), 1.0)
-    # L1 distance between normalized probability distributions is in [0, 2]; divide by 2 -> [0, 1]
-    hist_dist = 0.5 * (hist[1:] - hist[:-1]).abs().sum(dim=-1).mean(dim=-1)  # (T-1,)
+    if crop_h == 0 or crop_w == 0:
+        hist_dist = torch.zeros((t_len - 1,), device=x.device, dtype=torch.float32)
+    else:
+        n_cells = 3 * gh * gw
+        n_pix = max((crop_h // gh) * (crop_w // gw), 1)
+        hist = torch.empty((t_len, n_cells, 16), device=x.device, dtype=torch.float32)
+        bin_ids = torch.arange(16, device=x.device, dtype=torch.uint8).view(1, 1, 1, 16)
+        chunk_t = 32
+        for t0 in range(0, t_len, chunk_t):
+            t1 = min(t_len, t0 + chunk_t)
+            xg = x[t0:t1, :, :crop_h, :crop_w].reshape(t1 - t0, 3, gh, crop_h // gh, gw, crop_w // gw)
+            xg = xg.permute(0, 1, 2, 4, 3, 5).reshape(t1 - t0, n_cells, n_pix)
+            bins = torch.clamp((xg * 0.0625).to(torch.int32), 0, 15).to(torch.uint8)
+            hist[t0:t1] = (bins.unsqueeze(-1) == bin_ids).sum(dim=2, dtype=torch.float32) / float(n_pix)
+        # L1 distance between normalized probability distributions is in [0, 2]; divide by 2 -> [0, 1]
+        hist_dist = 0.5 * (hist[1:] - hist[:-1]).abs().sum(dim=-1).mean(dim=-1)  # (T-1,)
 
     return {
         "l1_diff": l1_diff.cpu().numpy().astype(np.float32),

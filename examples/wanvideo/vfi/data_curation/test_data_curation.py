@@ -7,9 +7,11 @@ and 2.5D parallax occlusion synthesis pipeline.
 import csv
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 import imageio
 import numpy as np
@@ -24,6 +26,12 @@ if VFI_DIR not in sys.path:
     sys.path.insert(0, VFI_DIR)
 
 from dataset import OpenVidHDVFIDataset
+from examples.wanvideo.vfi.data_curation._video_decode_worker import (
+    FaultTolerantVideoDecodePool,
+    SingleProcessVideoDecoder,
+    fast_crop_and_resize_frame,
+    fast_validate_video_container,
+)
 from examples.wanvideo.vfi.data_curation.build_curated_manifest import (
     compute_bucket_entropy_bits,
     export_random_unfiltered_baseline,
@@ -38,6 +46,8 @@ from examples.wanvideo.vfi.data_curation.ingest_external_datasets import (
 from examples.wanvideo.vfi.data_curation.quality_metrics import (
     DEFAULT_LOCAL_SEA_RAFT_REPO,
     VFIMotionComplexityScorer,
+    _to_tchw_float255,
+    compute_frame_transition_signals,
     compute_linear_interp_gain,
     compute_spatial_cleanliness_metrics,
     compute_temporal_integrity_metrics,
@@ -47,6 +57,7 @@ from examples.wanvideo.vfi.data_curation.quality_metrics import (
     remove_affine_camera_flow,
     segment_single_shots,
 )
+from examples.wanvideo.vfi.data_curation.score_openvidhd import extract_stage1_candidates_on_device
 from examples.wanvideo.vfi.data_curation.schema import (
     PRESET_SPECS,
     CuratedWindowRecord,
@@ -492,10 +503,200 @@ def test_parallax_synth_hfr_ingest_and_multisource_dataset():
     print("  -> Passed!")
 
 
+def _reference_scatter_hist_dist(frames_u8: np.ndarray, device: str) -> tuple[np.ndarray, np.ndarray]:
+    x = _to_tchw_float255(frames_u8, device=device, assume_255=True)
+    t_len, _, h, w = x.shape
+    l1_diff = (x[1:] - x[:-1]).abs().mean(dim=(1, 2, 3))
+    gh, gw = 4, 4
+    crop_h = (h // gh) * gh
+    crop_w = (w // gw) * gw
+    xg = x[:, :, :crop_h, :crop_w].reshape(t_len, 3, gh, crop_h // gh, gw, crop_w // gw)
+    xg = xg.permute(0, 1, 2, 4, 3, 5).reshape(t_len, 3 * gh * gw, -1)
+    bins = torch.clamp((xg / 16.0).long(), 0, 15)
+    hist = torch.zeros((t_len, 3 * gh * gw, 16), device=x.device, dtype=torch.float32)
+    hist.scatter_add_(2, bins, torch.ones_like(xg, dtype=torch.float32))
+    hist = hist / max(float(xg.shape[-1]), 1.0)
+    hist_dist = 0.5 * (hist[1:] - hist[:-1]).abs().sum(dim=-1).mean(dim=-1)
+    return l1_diff.cpu().numpy().astype(np.float32), hist_dist.cpu().numpy().astype(np.float32)
+
+
+def test_fault_tolerant_decode_pool_and_gpu_stage1():
+    print("[Test 6] Verifying container validator, FaultTolerantVideoDecodePool fault recovery, chunked hist equivalence & CUDA Stage-1...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        vdir = os.path.join(tmpdir, "videos")
+        os.makedirs(vdir, exist_ok=True)
+        clip_135 = _make_textured_moving_clip(135, h=240, w=416, mode="clean_fg_accel")
+        valid_mp4 = os.path.join(vdir, "valid_135.mp4")
+        imageio.mimwrite(valid_mp4, clip_135, fps=60)
+
+        # 1. fast_validate_video_container checks
+        fast_validate_video_container(valid_mp4, max_video_size_mb=500.0)
+
+        empty_mp4 = os.path.join(vdir, "empty.mp4")
+        with open(empty_mp4, "wb") as f:
+            f.write(b"0" * 128)
+        for bad_fn, expected_substr in [
+            (empty_mp4, "Empty or truncated"),
+        ]:
+            try:
+                fast_validate_video_container(bad_fn)
+                raise AssertionError(f"Expected ValueError for `{bad_fn}`")
+            except ValueError as e:
+                assert expected_substr in str(e), f"Unexpected error: {e}"
+
+        garbage_mp4 = os.path.join(vdir, "garbage.mp4")
+        with open(garbage_mp4, "wb") as f:
+            f.write(b"\xff\x00\xfe\x80ABCD" + b"x" * 2048)
+        try:
+            fast_validate_video_container(garbage_mp4)
+            raise AssertionError("Expected ValueError for non-ASCII header")
+        except ValueError:
+            pass
+
+        trunc_mp4 = os.path.join(vdir, "trunc.mp4")
+        with open(trunc_mp4, "wb") as f:
+            f.write(struct.pack(">I4s", 24, b"ftyp") + b"isom" + b"\x00" * 12)
+            f.write(struct.pack(">I4s", 999999, b"mdat") + b"\x00" * 2048)
+        try:
+            fast_validate_video_container(trunc_mp4)
+            raise AssertionError("Expected ValueError for truncated MP4 box")
+        except ValueError as e:
+            assert "Truncated MP4 box" in str(e), f"Unexpected error: {e}"
+
+        no_moov_mp4 = os.path.join(vdir, "no_moov.mp4")
+        with open(no_moov_mp4, "wb") as f:
+            f.write(struct.pack(">I4s", 24, b"ftyp") + b"isom" + b"\x00" * 12)
+            f.write(struct.pack(">I4s", 2048, b"mdat") + b"\x00" * 2040)
+        try:
+            fast_validate_video_container(no_moov_mp4)
+            raise AssertionError("Expected ValueError for missing moov")
+        except ValueError as e:
+            assert "moov" in str(e), f"Unexpected error: {e}"
+
+        try:
+            fast_validate_video_container(valid_mp4, max_video_size_mb=0.0001)
+            raise AssertionError("Expected ValueError for oversized threshold")
+        except ValueError as e:
+            assert "max_video_size_mb" in str(e), f"Unexpected error: {e}"
+
+        # 2. SingleProcessVideoDecoder vs decord.get_batch consistency & FaultTolerantVideoDecodePool recovery
+        inline_dec = SingleProcessVideoDecoder(videos_dir=vdir, num_frames=65, allow_walk_fallback=False)
+        ref_res = inline_dec.decode_item({"path": "valid_135.mp4", "fps": 60.0})
+        assert ref_res["ok"] and ref_res["proxy_frames"].shape == (135, 240, 416, 3)
+
+        try:
+            import decord
+
+            vr = decord.VideoReader(valid_mp4, num_threads=1)
+            raw_batch = vr.get_batch(list(range(len(vr)))).asnumpy()
+            del vr
+            expected_batch = np.stack(
+                [fast_crop_and_resize_frame(raw_batch[i], 240, 416, inline_dec._has_cv2) for i in range(len(raw_batch))],
+                axis=0,
+            )
+            assert np.array_equal(ref_res["proxy_frames"], expected_batch), "vr.next() vs get_batch frame mismatch!"
+        except ImportError:
+            pass
+
+        fault_items = [
+            {"path": "valid_135.mp4", "fps": 60.0, "aesthetic_score": float("nan")},
+            {"path": "fault_segfault.mp4", "_test_fault_mode": "segfault"},
+            {"path": "fault_hang.mp4", "_test_fault_mode": "hang"},
+            {"path": "fault_partial.mp4", "_test_fault_mode": "partial_result"},
+            {"path": "missing_file.mp4"},
+            {"path": "valid_135.mp4", "fps": 60.0},
+        ]
+        results_by_idx: list[dict] = []
+        t_miss_check0 = time.time()
+        with FaultTolerantVideoDecodePool(
+            videos_dir=vdir,
+            num_frames=65,
+            num_workers=2,
+            decode_timeout_sec=3,
+            allow_walk_fallback=False,
+        ) as pool:
+            pool.start(max_slots=len(fault_items))
+            for r in pool.iter_results(fault_items):
+                results_by_idx.append(r)
+        elapsed_pool = time.time() - t_miss_check0
+        assert len(results_by_idx) == len(fault_items), f"Expected {len(fault_items)} results, got {len(results_by_idx)}"
+        ok_items = [r for r in results_by_idx if r.get("ok")]
+        bad_items = {r["path"]: r for r in results_by_idx if not r.get("ok")}
+        assert len(ok_items) == 2, f"Expected 2 valid decodes despite faults, got {len(ok_items)} ({results_by_idx})"
+        for ok_r in ok_items:
+            assert np.array_equal(ok_r["proxy_frames"], ref_res["proxy_frames"]), "Pool decoded frames mismatch inline decoder!"
+        assert "fault_segfault.mp4" in bad_items
+        assert "fault_hang.mp4" in bad_items
+        assert "fault_partial.mp4" in bad_items
+        assert "missing_file.mp4" in bad_items and "not found" in bad_items["missing_file.mp4"]["error"].lower()
+        assert elapsed_pool < 25.0, f"Fault recovery took unexpectedly long ({elapsed_pool:.1f}s)"
+
+        # 3. Chunked histogram numerical equivalence + CUDA Stage-1 verification
+        rng = np.random.default_rng(7)
+        rand_clip = rng.integers(0, 256, size=(120, 240, 416, 3), dtype=np.uint8)
+        black_clip = np.zeros((120, 240, 416, 3), dtype=np.uint8)
+        devices_to_check = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for dev in devices_to_check:
+            for clip_arr in (rand_clip, black_clip):
+                ref_l1, ref_hd = _reference_scatter_hist_dist(clip_arr, device=dev)
+                got = compute_frame_transition_signals(clip_arr, device=dev, assume_255=True)
+                assert np.max(np.abs(got["l1_diff"] - ref_l1)) < 1e-6
+                assert np.max(np.abs(got["hist_dist"] - ref_hd)) < 1e-6
+
+        if torch.cuda.is_available():
+            cands, rej = extract_stage1_candidates_on_device(
+                decoded_item={"ok": True, "proxy_frames": clip_135, "fps": 60.0},
+                num_frames=65,
+                vfi_stride=4,
+                window_step=32,
+                max_windows_per_video=2,
+                gates=CurationGateConfig(),
+                enable_hfr_stride2=True,
+                device="cuda:0",
+            )
+            assert len(cands) >= 1, f"Expected CUDA Stage-1 candidates, got rej={rej}"
+            for c in cands:
+                assert all(np.isfinite(float(v)) for v in c["stage1_metrics"].values())
+
+        # 4. End-to-end `score_openvidhd.py` CLI test with `--num_workers 2` + resume (`Remaining=0`)
+        csv_path = os.path.join(tmpdir, "OpenVidHD.csv")
+        with open(csv_path, "w", encoding="utf-8", newline="") as cf:
+            writer = csv.writer(cf)
+            writer.writerow(["video", "caption", "aesthetic score", "fps", "frame"])
+            writer.writerow(["valid_135.mp4", "Clean moving scene", "5.4", "60", "135"])
+            writer.writerow(["missing_in_csv.mp4", "Missing file", "5.2", "30", "80"])
+
+        score_out = os.path.join(tmpdir, "scores_mp")
+        cmd_base = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "score_openvidhd.py"),
+            "--videos_dir", vdir,
+            "--metadata_path", csv_path,
+            "--output_dir", score_out,
+            "--flow_backend", "diff_proxy",
+            "--num_workers", "2",
+            "--decode_timeout_sec", "10",
+            "--heartbeat_sec", "5",
+            "--stall_dump_sec", "30",
+        ]
+        subprocess.run(cmd_base, check=True)
+        recs = load_window_records_jsonl(os.path.join(score_out, "window_scores.jsonl"))
+        assert len(recs) >= 1, "Expected scored windows from `--num_workers 2` CLI run"
+        with open(os.path.join(score_out, "processed_videos_rank00.txt"), "r", encoding="utf-8") as df:
+            done_set = {ln.strip() for ln in df if ln.strip()}
+        assert done_set == {"valid_135.mp4", "missing_in_csv.mp4"}, f"Unexpected done_set={done_set}"
+        assert os.path.isfile(os.path.join(score_out, "scoring_funnel_summary.json"))
+
+        # Re-run on same output_dir -> Remaining=0 clean exit
+        subprocess.run(cmd_base, check=True)
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
     test_offline_sea_raft_and_pwcnet_backends()
     test_presets_nesting_and_end_to_end_cli()
     test_parallax_synth_hfr_ingest_and_multisource_dataset()
+    test_fault_tolerant_decode_pool_and_gpu_stage1()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")
