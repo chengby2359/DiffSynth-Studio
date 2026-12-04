@@ -13,7 +13,10 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", 
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from examples.wanvideo.vfi.data_curation.quality_metrics import passes_hard_quality_gates
+from examples.wanvideo.vfi.data_curation.quality_metrics import (
+    compute_composite_vfi_score,
+    passes_hard_quality_gates,
+)
 from examples.wanvideo.vfi.data_curation.schema import (
     MOTION_BUCKETS,
     PRESET_SPECS,
@@ -364,12 +367,14 @@ def parse_args():
     p.add_argument("--exclude_list", type=str, default=None, help="Held-out benchmark/validation exclude file.")
 
     # Optional gate overrides for rapid Stage-3 re-thresholding without re-decoding videos
-    p.add_argument("--min_sharpness", type=float, default=8.0)
+    p.add_argument("--min_sharpness", type=float, default=15.0)
     p.add_argument("--min_blur_ratio", type=float, default=0.78)
     p.add_argument("--max_dup_ratio", type=float, default=0.02)
     p.add_argument("--max_overlay_ratio", type=float, default=0.12)
     p.add_argument("--max_linear_psnr", type=float, default=36.0)
     p.add_argument("--min_aesthetic_score", type=float, default=4.0)
+    p.add_argument("--recompute_composite_score", action="store_true", help="Recompute `vfi_quality_score` from raw window metrics (zero video re-decoding).")
+    p.add_argument("--sharpness_norm_range", type=str, default="20.0,100.0", help="Sharpness normalization range `lo,hi` when `--recompute_composite_score` is enabled.")
 
     # Optional random baseline export for Pilot A/B & Paper Exp-D0
     p.add_argument("--export_random_baseline", action="store_true")
@@ -388,6 +393,14 @@ def main():
     all_scored: list[CuratedWindowRecord] = []
     for p_str in [s.strip() for s in args.score_jsonl.split(",") if s.strip()]:
         all_scored.extend(load_window_records_jsonl(p_str))
+
+    if args.recompute_composite_score:
+        parts_sr = [float(x.strip()) for x in args.sharpness_norm_range.split(",") if x.strip()]
+        if len(parts_sr) != 2:
+            raise ValueError(f"--sharpness_norm_range must be `lo,hi`, got `{args.sharpness_norm_range}`")
+        sharp_range = (parts_sr[0], parts_sr[1])
+        for rec in all_scored:
+            rec.vfi_quality_score = compute_composite_vfi_score(rec.to_dict(), sharpness_range=sharp_range)
 
     gates = CurationGateConfig(
         max_dup_ratio=args.max_dup_ratio,

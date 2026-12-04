@@ -660,20 +660,27 @@ def test_fault_tolerant_decode_pool_and_gpu_stage1():
         assert float((got_gx_64 - torch.nn.functional.conv2d(x_sobel_64, sx_64, padding=0)).abs().max().item()) < 1e-11
         assert float((got_gy_64 - torch.nn.functional.conv2d(x_sobel_64, sy_64, padding=0)).abs().max().item()) < 1e-11
 
-        if torch.cuda.is_available():
+        for dev_s1 in (["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])):
             cands, rej = extract_stage1_candidates_on_device(
                 decoded_item={"ok": True, "proxy_frames": clip_135, "fps": 60.0},
                 num_frames=65,
                 vfi_stride=4,
                 window_step=32,
-                max_windows_per_video=2,
+                max_windows_per_video=4,
                 gates=CurationGateConfig(),
                 enable_hfr_stride2=True,
-                device="cuda:0",
+                device=dev_s1,
             )
-            assert len(cands) >= 1, f"Expected CUDA Stage-1 candidates, got rej={rej}"
+            assert len(cands) >= 1, f"Expected {dev_s1} Stage-1 candidates, got rej={rej}"
             for c in cands:
-                assert all(np.isfinite(float(v)) for v in c["stage1_metrics"].values())
+                sm = c["stage1_metrics"]
+                assert all(np.isfinite(float(v)) for v in sm.values())
+                win_sub = clip_135[c["start_frame"] : c["start_frame"] + (65 - 1) * c["sample_stride"] + 1 : c["sample_stride"]]
+                ref_sp = compute_spatial_cleanliness_metrics(win_sub, vfi_stride=4, device=dev_s1, assume_255=True)
+                ref_gn = compute_linear_interp_gain(win_sub, vfi_stride=4, device=dev_s1, assume_255=True)
+                for k_m in ("sharpness", "blur_ratio", "letterbox_ratio", "overlay_ratio", "blockiness"):
+                    assert abs(sm[k_m] - ref_sp[k_m]) < 1e-3, f"{dev_s1} {k_m} mismatch: {sm[k_m]} vs {ref_sp[k_m]}"
+                assert abs(sm["linear_psnr"] - ref_gn["linear_psnr"]) < 1e-3
 
         # 4. End-to-end `score_openvidhd.py` CLI test with `--num_workers 2` + resume (`Remaining=0`)
         csv_path = os.path.join(tmpdir, "OpenVidHD.csv")
@@ -868,6 +875,30 @@ def test_visualize_curation_and_resume_funnel():
         with open(os.path.join(vis_dir, "curation_report.html"), "r", encoding="utf-8") as hf:
             html_txt = hf.read()
         assert "<svg" in html_txt and "data:image/png;base64," in html_txt
+
+        # Verify `build_curated_manifest.py --recompute_composite_score` updates Q_VFI cleanly
+        recomp_src = os.path.join(tmpdir, "recomp_scores.jsonl")
+        distinct_recs = [
+            CuratedWindowRecord.from_dict({**r.to_dict(), "path": f"vid_{i}.mp4", "source_video_id": f"openvidhd::vid_{i}.mp4"})
+            for i, r in enumerate(pool_recs[:4])
+        ]
+        save_window_records_jsonl(distinct_recs, recomp_src)
+        recomp_out = os.path.join(tmpdir, "recomp_manifests")
+        cmd_recomp = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "build_curated_manifest.py"),
+            "--score_jsonl", recomp_src,
+            "--output_dir", recomp_out,
+            "--preset", "custom",
+            "--target_size", "4",
+            "--recompute_composite_score",
+            "--sharpness_norm_range", "20.0,100.0",
+        ]
+        subprocess.run(cmd_recomp, check=True)
+        recomp_recs = load_window_records_jsonl(os.path.join(recomp_out, "curated_custom_4.jsonl"))
+        assert len(recomp_recs) == 4, f"Expected 4 recomputed records, got {len(recomp_recs)}"
+        by_cid = {r.clip_id: r for r in recomp_recs}
+        assert by_cid["openvidhd/sample_easy"].vfi_quality_score != 0.48, "Expected recomputed Q_VFI!"
     print("  -> Passed!")
 
 

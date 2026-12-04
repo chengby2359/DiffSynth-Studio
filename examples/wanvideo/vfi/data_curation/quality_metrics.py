@@ -332,6 +332,146 @@ def compute_spatial_cleanliness_metrics(
 
 
 @torch.no_grad()
+def precompute_video_stage1_maps(x_dev: torch.Tensor) -> dict:
+    """
+    Precompute per-video Stage-1 spatial maps (luminance, letterbox mask, Sobel gradient magnitude,
+    per-frame sharpness, luma transitions, and 8x8 boundary diffs) ONCE on `x_dev` `(T, 3, H, W)`
+    in `[0, 255]` so overlapping sliding windows reuse all heavy 2D ops without redundant work.
+    """
+    luma = _rgb_to_luma(x_dev)  # (T, 1, H, W)
+    t_len, _, h, w = luma.shape
+
+    row_std = luma.std(dim=(0, 3)).squeeze(0)
+    row_mean = luma.mean(dim=(0, 3)).squeeze(0)
+    col_std = luma.std(dim=(0, 2)).squeeze(0)
+    col_mean = luma.mean(dim=(0, 2)).squeeze(0)
+    is_bar_row_t = (row_std < 2.5) & ((row_mean < 18.0) | (row_mean > 242.0))
+    is_bar_col_t = (col_std < 2.5) & ((col_mean < 18.0) | (col_mean > 242.0))
+    bars_cpu = torch.cat([is_bar_row_t, is_bar_col_t], dim=0).cpu().tolist()
+    is_bar_row = bars_cpu[:h]
+    is_bar_col = bars_cpu[h:]
+
+    top_bars = 0
+    while top_bars < h // 3 and is_bar_row[top_bars]:
+        top_bars += 1
+    bot_bars = 0
+    while bot_bars < h // 3 and is_bar_row[h - 1 - bot_bars]:
+        bot_bars += 1
+    left_bars = 0
+    while left_bars < w // 3 and is_bar_col[left_bars]:
+        left_bars += 1
+    right_bars = 0
+    while right_bars < w // 3 and is_bar_col[w - 1 - right_bars]:
+        right_bars += 1
+
+    active_h = max(16, h - top_bars - bot_bars)
+    active_w = max(16, w - left_bars - right_bars)
+    letterbox_ratio = 1.0 - float(active_h * active_w) / float(max(h * w, 1))
+    active_luma = luma[:, :, top_bars : h - bot_bars if bot_bars > 0 else h, left_bars : w - right_bars if right_bars > 0 else w]
+
+    if active_luma.shape[-2] >= 3 and active_luma.shape[-1] >= 3:
+        gx, gy = _sobel_3x3_valid(active_luma)
+        grad_mag = gx.mul_(gx).add_(gy.mul_(gy)).add_(1e-6).sqrt_()  # (T, 1, H'-2, W'-2)
+        per_frame_sharp = grad_mag.mean(dim=(1, 2, 3))                # (T,)
+    else:
+        grad_mag = active_luma.new_zeros((t_len, 1, 0, 0))
+        per_frame_sharp = active_luma.new_zeros((t_len,))
+
+    luma_diff = (active_luma[1:] - active_luma[:-1]).abs().mean(dim=(1, 2, 3)) if t_len > 1 else active_luma.new_zeros((0,))
+
+    if active_luma.shape[-2] >= 24 and active_luma.shape[-1] >= 24:
+        dh_all = (active_luma[:, :, 1:, :] - active_luma[:, :, :-1, :]).abs().mean(dim=(1, 3))  # (T, H'-1)
+        dw_all = (active_luma[:, :, :, 1:] - active_luma[:, :, :, :-1]).abs().mean(dim=(1, 2))  # (T, W'-1)
+        h_b_mask = (torch.arange(dh_all.shape[1], device=x_dev.device) % 8) == 7
+        w_b_mask = (torch.arange(dw_all.shape[1], device=x_dev.device) % 8) == 7
+    else:
+        dh_all = None
+        dw_all = None
+        h_b_mask = None
+        w_b_mask = None
+
+    return {
+        "letterbox_ratio": float(letterbox_ratio),
+        "active_luma": active_luma,
+        "grad_mag": grad_mag,
+        "per_frame_sharp": per_frame_sharp,
+        "luma_diff": luma_diff,
+        "dh_all": dh_all,
+        "dw_all": dw_all,
+        "h_b_mask": h_b_mask,
+        "w_b_mask": w_b_mask,
+    }
+
+
+@torch.no_grad()
+def compute_window_overlay_and_blockiness_tensors(
+    active_luma_win: torch.Tensor,
+    grad_mag_win: torch.Tensor,
+    luma_diff_win: Optional[torch.Tensor],
+    dh_win: Optional[torch.Tensor],
+    dw_win: Optional[torch.Tensor],
+    h_b_mask: Optional[torch.Tensor],
+    w_b_mask: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Compute `(overlay_ratio, blockiness)` as 0-D device tensors with zero CUDA-CPU syncs.
+    """
+    t_len = active_luma_win.shape[0]
+    zero = active_luma_win.new_zeros(())
+    one = active_luma_win.new_ones(())
+
+    if t_len > 1 and grad_mag_win.numel() > 0:
+        if luma_diff_win is None:
+            luma_diff_win = (active_luma_win[1:] - active_luma_win[:-1]).abs().mean(dim=(1, 2, 3))
+        frame_motion_med = luma_diff_win.median()
+        inner_luma = active_luma_win[:, :, 1:-1, 1:-1]
+        temp_std = inner_luma.std(dim=0)
+        mean_grad = grad_mag_win.mean(dim=0)
+        static_edge_mask = (temp_std < 3.0) & (mean_grad > 38.0)
+        dilated_overlay = F.max_pool2d(static_edge_mask.float().unsqueeze(0), kernel_size=5, stride=1, padding=2)
+        overlay_t = torch.where(frame_motion_med > 1.5, dilated_overlay.mean(), zero)
+    else:
+        overlay_t = zero
+
+    if dh_win is not None and dw_win is not None and h_b_mask is not None and w_b_mask is not None:
+        dh = dh_win.mean(dim=0)
+        dw = dw_win.mean(dim=0)
+        b_h = dh[h_b_mask].mean() / torch.clamp(dh[~h_b_mask].mean(), min=0.25)
+        b_w = dw[w_b_mask].mean() / torch.clamp(dw[~w_b_mask].mean(), min=0.25)
+        blockiness_t = 0.5 * (b_h + b_w)
+    else:
+        blockiness_t = one
+
+    return overlay_t, blockiness_t
+
+
+@torch.no_grad()
+def compute_linear_interp_psnr_tensor(win: torch.Tensor, vfi_stride: int = 4) -> torch.Tensor:
+    """
+    Zero-sync GPU tensor computation of linear-interpolation PSNR for a `(T, 3, H, W)` `[0, 255]` window.
+    """
+    t_len = win.shape[0]
+    if t_len <= vfi_stride or (t_len - 1) % vfi_stride != 0:
+        return win.new_tensor(25.0)
+
+    num_intervals = (t_len - 1) // vfi_stride
+    keys = win[::vfi_stride]  # (K+1, 3, H, W)
+    k0 = keys[:-1].unsqueeze(1)
+    k1 = keys[1:].unsqueeze(1)
+    alphas = torch.arange(1, vfi_stride, device=win.device, dtype=torch.float32).view(1, vfi_stride - 1, 1, 1, 1) / float(vfi_stride)
+    pred_inter = (1.0 - alphas) * k0 + alphas * k1
+    gt_inter = win[:-1].reshape(num_intervals, vfi_stride, *win.shape[1:])[:, 1:]
+
+    mse_per_frame = (pred_inter - gt_inter).pow(2).mean(dim=(2, 3, 4)).reshape(-1)
+    psnr_per_frame = torch.where(
+        mse_per_frame < 1e-10,
+        torch.full_like(mse_per_frame, 100.0),
+        20.0 * torch.log10(255.0 / torch.sqrt(torch.clamp(mse_per_frame, min=1e-10))),
+    )
+    return psnr_per_frame.mean()
+
+
+@torch.no_grad()
 def compute_linear_interp_gain(
     window_frames: torch.Tensor | np.ndarray,
     vfi_stride: int = 4,
@@ -343,29 +483,7 @@ def compute_linear_interp_gain(
     and VFI information gain `H_vfi = clip(36.0 - linear_psnr, 0.0, 20.0)`.
     """
     x = _to_tchw_float255(window_frames, device=device, assume_255=assume_255)
-    t_len = x.shape[0]
-    if t_len <= vfi_stride or (t_len - 1) % vfi_stride != 0:
-        return {"linear_psnr": 25.0, "vfi_info_gain": 11.0}
-
-    num_intervals = (t_len - 1) // vfi_stride
-    keys = x[::vfi_stride]  # (K+1, 3, H, W)
-    k0 = keys[:-1].unsqueeze(1)  # (K, 1, 3, H, W)
-    k1 = keys[1:].unsqueeze(1)   # (K, 1, 3, H, W)
-
-    alphas = torch.arange(1, vfi_stride, device=x.device, dtype=torch.float32).view(1, vfi_stride - 1, 1, 1, 1) / float(vfi_stride)
-    pred_inter = (1.0 - alphas) * k0 + alphas * k1  # (K, s-1, 3, H, W)
-
-    # Gather matching ground-truth intermediate frames
-    inter_indices = [k * vfi_stride + r for k in range(num_intervals) for r in range(1, vfi_stride)]
-    gt_inter = x[inter_indices].reshape(num_intervals, vfi_stride - 1, *x.shape[1:])
-
-    mse_per_frame = (pred_inter - gt_inter).pow(2).mean(dim=(2, 3, 4)).reshape(-1)
-    psnr_per_frame = torch.where(
-        mse_per_frame < 1e-10,
-        torch.full_like(mse_per_frame, 100.0),
-        20.0 * torch.log10(255.0 / torch.sqrt(torch.clamp(mse_per_frame, min=1e-10))),
-    )
-    linear_psnr = float(psnr_per_frame.mean().item())
+    linear_psnr = float(compute_linear_interp_psnr_tensor(x, vfi_stride=vfi_stride).item())
     vfi_info_gain = float(np.clip(36.0 - linear_psnr, 0.0, 20.0))
     return {"linear_psnr": linear_psnr, "vfi_info_gain": vfi_info_gain}
 
@@ -899,27 +1017,34 @@ def passes_hard_quality_gates(
     return True, None
 
 
-def compute_composite_vfi_score(metrics: dict[str, float]) -> float:
+def compute_composite_vfi_score(
+    metrics: dict[str, float],
+    sharpness_range: tuple[float, float] = (20.0, 100.0),
+) -> float:
     """
     Compute bounded `[0, 1]` VFI composite quality & complexity score `Q_VFI`:
-      0.25 * norm_sharpness
+      0.25 * norm_sharpness_and_blur
     + 0.20 * norm_flow_residual_p95
     + 0.20 * norm_flow_nonlinearity
     + 0.15 * norm_uncertainty_or_occlusion
     + 0.15 * norm_vfi_info_gain
     + 0.05 * norm_aesthetic
+
+    Normalization anchors are calibrated against the Pilot 5,000 OpenVidHD SEA-RAFT distribution
+    (`sharpness` [20, 100], `blur_ratio` [0.90, 1.00], `occlusion_ratio` / 0.04, `flow_uncertainty` / 0.20).
     """
-    s_sharp = min(1.0, max(0.0, (float(metrics.get("sharpness", 0.0)) - 8.0) / 42.0))
+    s_lo, s_hi = float(sharpness_range[0]), float(sharpness_range[1])
+    s_sharp = min(1.0, max(0.0, (float(metrics.get("sharpness", 0.0)) - s_lo) / max(s_hi - s_lo, 1e-6)))
     # Reward sharp midframes alongside raw sharpness
-    s_blur = min(1.0, max(0.0, (float(metrics.get("blur_ratio", 1.0)) - 0.75) / 0.25))
-    s_spatial = 0.75 * s_sharp + 0.25 * s_blur
+    s_blur = min(1.0, max(0.0, (float(metrics.get("blur_ratio", 1.0)) - 0.90) / 0.10))
+    s_spatial = 0.90 * s_sharp + 0.10 * s_blur
 
     s_res = min(1.0, max(0.0, float(metrics.get("flow_residual_p95", 0.0)) / 40.0))
     s_nonlin = min(1.0, max(0.0, float(metrics.get("flow_nonlinearity", 0.0)) / 0.65))
 
     occ = float(metrics.get("occlusion_ratio", 0.0))
     unc = float(metrics.get("flow_uncertainty", 0.0))
-    s_occ = min(1.0, max(0.0, max(occ / 0.18, unc / 2.5)))
+    s_occ = min(1.0, max(0.0, max(occ / 0.04, unc / 0.20)))
 
     s_gain = min(1.0, max(0.0, float(metrics.get("vfi_info_gain", 0.0)) / 16.0))
     s_aes = min(1.0, max(0.0, (float(metrics.get("aesthetic_score", 5.0)) - 4.0) / 2.0))

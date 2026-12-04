@@ -48,7 +48,8 @@ SEA_RAFT_CFG="${SEA_RAFT_CFG:-config/eval/spring-M.json}"
 SEA_RAFT_CKPT="${SEA_RAFT_CKPT:-/DATA/dgg/models/SEA-RAFT/Tartan-C-T-TSKH-spring540x960-M.pth}"
 SEA_RAFT_ITERS="${SEA_RAFT_ITERS:-4}"
 NUM_WORKERS="${NUM_WORKERS:-6}"
-DECODE_TIMEOUT_SEC="${DECODE_TIMEOUT_SEC:-30}"
+MAX_DECODE_FRAMES="${MAX_DECODE_FRAMES:-600}"
+DECODE_TIMEOUT_SEC="${DECODE_TIMEOUT_SEC:-60}"
 ENABLE_VISUALIZE="${ENABLE_VISUALIZE:-1}"
 
 FLOW_ARGS=(--flow_backend "${FLOW_BACKEND}")
@@ -78,6 +79,7 @@ if [[ "${MODE}" == "pilot" ]]; then
     --output_dir "${PILOT_DIR}/scores" \
     --max_source_videos "${PILOT_VIDEOS}" \
     --num_workers "${NUM_WORKERS}" \
+    --max_decode_frames "${MAX_DECODE_FRAMES}" \
     --decode_timeout_sec "${DECODE_TIMEOUT_SEC}" \
     --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
     --run_id "${CURATION_RUN_ID}" \
@@ -110,6 +112,7 @@ elif [[ "${MODE}" == "full" ]]; then
     --metadata_path "${METADATA_CSV}" \
     --output_dir "${FULL_SCORE_DIR}" \
     --num_workers "${NUM_WORKERS}" \
+    --max_decode_frames "${MAX_DECODE_FRAMES}" \
     --decode_timeout_sec "${DECODE_TIMEOUT_SEC}" \
     --dist_timeout_hours "${DIST_TIMEOUT_HOURS}" \
     --run_id "${CURATION_RUN_ID}" \

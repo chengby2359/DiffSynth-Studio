@@ -124,15 +124,16 @@ flowchart TD
 | `max_dup_ratio` | `> 0.02` | `duplicate_frames` | 3:2 pulldown / 掉帧卡顿 |
 | `max_letterbox_ratio` | `> 0.18` | `letterbox_bars` | 宽银幕上下黑边 / 竖屏侧边条 |
 | `max_overlay_ratio` | `> 0.12` | `static_overlay` | 电视台标 / 固定硬字幕 / 水印 |
-| `min_sharpness` | `< 8.0` | `low_sharpness` | 全局失焦 / 过模糊视频 |
+| `min_sharpness` | `< 15.0` | `low_sharpness` | 全局失焦 / 过模糊视频 |
 | `min_blur_ratio` | `< 0.78` | `midframe_motion_blur` | 中间帧相对关键帧严重拖影模糊 |
 | `max_blockiness` | `> 1.65` | `compression_blockiness` | 低码率 H.264 块效应压缩损伤 |
 | `max_linear_psnr` | `> 36.0` | `trivial_static` | 静止或几乎无插帧信息增益片段 |
 | `min_aesthetic_score` | `< 4.0` | `low_aesthetic` | 低美学质量样本 |
 
 - **预排序与时间区间 NMS**：通过门控的候选窗口按
-  $$\text{pre\_rank} = 0.4 \min\!\left(\frac{\text{sharpness}}{40.0},\, 1\right) + 0.6 \min\!\left(\frac{H_{\text{VFI}}}{16.0},\, 1\right) + 0.08 \cdot \mathbb{I}[\text{sample\_stride} > 1]$$
+  $$\text{pre\_rank} = 0.4 \min\!\left(\max\!\left(\frac{\text{sharpness} - 20.0}{80.0},\, 0\right),\, 1\right) + 0.6 \min\!\left(\frac{H_{\text{VFI}}}{16.0},\, 1\right) + 0.08 \cdot \mathbb{I}[\text{sample\_stride} > 1]$$
   降序排列，执行不重叠时间区间 NMS，Stage 1/2 打分阶段每条源视频最多保留 `max_windows_per_video = 4` 个窗口送入 Stage 2 落盘（Stage 3 构建训练集时默认再按每源视频 `2` 个控制多样性）。
+  - **Stage-1 视频级预计算优化**：在 `extract_stage1_candidates_on_device` 中通过 `precompute_video_stage1_maps` 对整段视频一次性计算亮度、黑边裁剪与逐帧 Sobel 梯度幅值，滑窗先经单次同步的锐度/模糊比/线性 PSNR 早退门控，再仅对存活窗口计算 `overlay_ratio` 与 `blockiness`，大幅减少冗余卷积与 CUDA-CPU 同步停顿。
 
 ---
 
@@ -152,11 +153,11 @@ flowchart TD
 4. **D4 Mixture-of-Laplace 遮挡不确定性（`flow_uncertainty`, `occlusion_ratio`）**：
    直接解析 `SEA-RAFT` 原生输出的 `info[-1]`（4 通道混合拉普拉斯分布参数），提取对数尺度方差热力图 $U(x) \ge 0$，计算均值 `flow_uncertainty` 与高不确定性像素占比 $\text{occlusion\_ratio} = \operatorname{mean}(U > 1.5)$。
 5. **综合质量评分 $Q_{\text{VFI}}$（`vfi_quality_score`）**：
-   定义各归一化分量（均截断至 $[0, 1]$）：
+   依据 Pilot 5,000 `SEA-RAFT` 实测分布标定归一化区间，定义各分量（均截断至 $[0, 1]$）：
    $$\begin{aligned}
-   S_{\text{spatial}} &= 0.75\,\mathrm{clip}\!\left(\frac{\text{sharpness}-8}{42}\right) + 0.25\,\mathrm{clip}\!\left(\frac{\text{blur\_ratio}-0.75}{0.25}\right), \\
+   S_{\text{spatial}} &= 0.90\,\mathrm{clip}\!\left(\frac{\text{sharpness}-20}{80}\right) + 0.10\,\mathrm{clip}\!\left(\frac{\text{blur\_ratio}-0.90}{0.10}\right), \\
    S_{\text{res}} &= \mathrm{clip}\!\left(\frac{\text{flow\_residual\_p95}}{40.0}\right), \qquad S_{\text{nonlin}} = \mathrm{clip}\!\left(\frac{\text{flow\_nonlinearity}}{0.65}\right), \\
-   S_{\text{occ}} &= \mathrm{clip}\!\left(\max\!\left(\frac{\text{occlusion\_ratio}}{0.18},\, \frac{\text{flow\_uncertainty}}{2.5}\right)\right), \\
+   S_{\text{occ}} &= \mathrm{clip}\!\left(\max\!\left(\frac{\text{occlusion\_ratio}}{0.04},\, \frac{\text{flow\_uncertainty}}{0.20}\right)\right), \\
    S_{\text{gain}} &= \mathrm{clip}\!\left(\frac{H_{\text{VFI}}}{16.0}\right), \qquad S_{\text{aes}} = \mathrm{clip}\!\left(\frac{\text{aesthetic\_score}-4.0}{2.0}\right)
    \end{aligned}$$
    加权合成最终质量分：
@@ -258,10 +259,12 @@ outputs/vfi_curation/
 - **实测耗时剖析**：Rank 0 自检通过耗时 `workers=0.15s, model=1.46s, stage1=0.46s, flow=1.63s`；残余 122 条视频在 `2 分 11 秒` 内完成（均速 **`1.08s/视频`**）；单条典型视频耗时：`worker_decode = 9.4~14.7s`（6 worker 并发后掩盖为 `wait = 0.09~0.30s`）、`stage1 = 1.03~2.59s`、`sea_raft = 0.48~0.84s`。
 
 ### 6.3 面向全量（`MODE=full`）与后续迭代的优化方向
-1. **调优长视频解码超时阈值（立即可行）**：本次 Pilot 中 6 条超过 500 帧（537–1,179 帧）的正常视频因 `DECODE_TIMEOUT_SEC=30` 被误跳过；全量运行前建议传 `DECODE_TIMEOUT_SEC=60` 或 `90`，或将 `max_decode_frames` 设为 `300~360`（已足够滑出 4–5 个非重叠 65 帧窗口），预计可将单视频解码与 Stage 1 耗时同时砍半。
-2. **Stage 1 GPU 算子进一步加速**：当前单条视频 `stage1` 耗时 `1.03~2.59s`（甚至高于 `sea_raft` 的 `0.48~0.84s`），主要源于对每个滑窗单独循环调用 `compute_spatial_cleanliness_metrics` / `compute_linear_interp_gain` 并多次触发 `.item()` CUDA-CPU 同步。后续可将多滑窗打包为一个 batch 并延迟同步，预期 `stage1` 可压至 `<0.2s/视频`。
-3. **语义多样性与加权采样利用**：当前 `CuratedWindowRecord.sampling_weight` 默认为 `1.0`，后续可结合 Caption 聚类/CLIP 相似度抑制高频同质化场景（如单调风景航拍）过采样，或按 $Q_{\text{VFI}}$ 赋予连续采样权重配合 `train_vfi.py --use_manifest_weights` 使用。
-4. **门控阈值基于 Pilot 分布精细标定**：全量前建议先检查本次 Pilot 的 `scoring_funnel_summary.json` 与 `curation_summary.md`，确认各门控（尤其 `blur_ratio >= 0.78`、`linear_psnr <= 36`、`overlay_ratio <= 0.12`）与 `hard`/`extreme` 占比是否符合预期。
+1. **已落地的全量前标定与提速优化（2026-12-04）**：
+   - 将默认 `DECODE_TIMEOUT_SEC` 提升至 `60s` 并暴露 `--max_decode_frames`（默认 `600`，可通过 `MAX_DECODE_FRAMES` 调整），防止长视频误超时跳过；
+   - 将 `--max_windows_per_video` 放宽至 `4`，充分挖掘长视频中的高难大运动段落；
+   - `extract_stage1_candidates_on_device` 改为视频级一次性预计算空间图 + 少同步早退，显著压缩 Stage 1 耗时；
+   - 依据 Pilot `diagnostics.json` 分布将 `s_sharp` 标定至 `[20, 100]`、`s_occ` 标定至 `max(occ/0.04, unc/0.20)`、`s_blur` 标定至 `[0.90, 1.00]`、`min_sharpness` 设为 `15.0`，并在 `build_curated_manifest.py` 新增 `--recompute_composite_score` 支持零重解码重算评分。
+2. **后续可选扩展**：结合 Caption 聚类/CLIP 相似度抑制高频同质化场景过采样，或按标定后 $Q_{\text{VFI}}$ 赋予连续 `sampling_weight` 配合 `train_vfi.py --use_manifest_weights` 使用。
 
 ---
 

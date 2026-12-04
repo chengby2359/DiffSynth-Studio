@@ -40,7 +40,7 @@ class CurationGateConfig:
     dup_pixel_diff_thresh: float = 0.55
     max_overlay_ratio: float = 0.12
     max_letterbox_ratio: float = 0.18
-    min_sharpness: float = 8.0
+    min_sharpness: float = 15.0
     min_blur_ratio: float = 0.78
     max_blockiness: float = 1.65
     max_linear_psnr: float = 36.0

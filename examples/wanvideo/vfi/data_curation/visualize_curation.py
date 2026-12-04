@@ -148,7 +148,7 @@ def _summarize_split(records: list[CuratedWindowRecord], name: str) -> dict:
         metrics_summary[attr] = _summarize_metric(_metric_values(records, attr))
 
     sharp_arr = _metric_values(records, "sharpness")
-    sat_frac = float((sharp_arr >= 50.0).mean()) if sharp_arr.size > 0 else 0.0
+    sat_frac = float((sharp_arr >= 100.0).mean()) if sharp_arr.size > 0 else 0.0
 
     return {
         "name": name,
@@ -198,19 +198,18 @@ def compute_curation_diagnostics(
 
     alerts: list[dict[str, str]] = []
 
-    # 1. Sharpness score saturation check (s_sharp saturates at 50.0)
+    # 1. Sharpness score saturation check (s_sharp saturates at 100.0)
     sat_pct = pool_summary["sharpness_saturation_pct"]
     if sat_pct >= 30.0:
         alerts.append(
             {
                 "level": "warn",
                 "code": "sharpness_saturation",
-                "title": f"Sharpness saturation in Q_VFI ({sat_pct:.1f}% of pool >= 50.0)",
+                "title": f"Sharpness saturation in Q_VFI ({sat_pct:.1f}% of pool >= 100.0)",
                 "detail": (
                     f"Pool mean sharpness is {pool_summary['metrics']['sharpness']['mean']:.2f} "
                     f"(p90={pool_summary['metrics']['sharpness']['p90']:.1f}), while `compute_composite_vfi_score` "
-                    "saturates `s_sharp` at 50.0 and `min_sharpness` gate is 8.0. Consider raising the upper "
-                    "normalization anchor (e.g. p90/p95) before full-scale ranking."
+                    "saturates `s_sharp` at 100.0. Consider raising the upper normalization anchor if needed."
                 ),
             }
         )
@@ -433,7 +432,7 @@ def render_svg_metric_distributions(
     parts.append('<text x="20" y="34" font-size="17" font-weight="700" fill="#0f172a">Metric Distribution Shift: Scored Pool (gray) vs Curated (' + _esc(curated_name) + ', blue)</text>')
 
     guides = {
-        "sharpness": (50.0, "Q_VFI sat=50", "#dc2626"),
+        "sharpness": (100.0, "Q_VFI sat=100", "#dc2626"),
         "blur_ratio": (0.78, "gate=0.78", "#dc2626"),
         "flow_p95_480p": (20.0, "hard>=20", "#f59e0b"),
         "vfi_info_gain": (0.0, "gate=0dB", "#dc2626"),
@@ -650,7 +649,7 @@ def render_svg_diversity_and_quality(
         ("Pool Unique Videos", f"{pool['unique_source_videos']:,} / {pool['num_windows']:,}", f"{pool['source_diversity_ratio']*100:.1f}%"),
         (f"{curated_name} Unique", f"{prim['unique_source_videos']:,} / {prim['num_windows']:,}", f"{prim['source_diversity_ratio']*100:.1f}%"),
         ("HFR Stride>1 (Pool)", f"{pool['hfr_stride2_count']:,}", f"{pool['hfr_stride2_count']/max(pool['num_windows'],1)*100:.1f}%"),
-        (f"Sharpness >=50 (Pool)", f"{pool['sharpness_saturation_pct']:.1f}%", "Q_VFI sat"),
+        (f"Sharpness >=100 (Pool)", f"{pool['sharpness_saturation_pct']:.1f}%", "Q_VFI sat"),
     ]
     for i, (t, big, sub) in enumerate(cards):
         cx = 656 + (i % 2) * 290

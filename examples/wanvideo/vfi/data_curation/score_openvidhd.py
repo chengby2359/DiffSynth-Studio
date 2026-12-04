@@ -29,11 +29,12 @@ from examples.wanvideo.vfi.data_curation.quality_metrics import (
     VFIMotionComplexityScorer,
     _to_tchw_float255,
     compute_composite_vfi_score,
-    compute_linear_interp_gain,
-    compute_spatial_cleanliness_metrics,
+    compute_linear_interp_psnr_tensor,
     compute_temporal_integrity_from_signals,
     compute_temporal_integrity_metrics,
+    compute_window_overlay_and_blockiness_tensors,
     passes_hard_quality_gates,
+    precompute_video_stage1_maps,
     segment_single_shots,
 )
 from examples.wanvideo.vfi.data_curation.schema import (
@@ -257,6 +258,26 @@ def extract_stage1_candidates_on_device(
     l1_all = sigs["l1_diff"]
     hd_all = sigs["hist_dist"]
 
+    # Precompute video-level spatial maps ONCE (eliminating redundant Sobel & letterbox across overlapping windows)
+    vmaps = precompute_video_stage1_maps(x_dev)
+    letterbox_ratio = vmaps["letterbox_ratio"]
+    if letterbox_ratio > gates.max_letterbox_ratio:
+        return [], {"letterbox_bars": 1}
+
+    active_luma = vmaps["active_luma"]
+    grad_mag = vmaps["grad_mag"]
+    per_frame_sharp = vmaps["per_frame_sharp"]
+    luma_diff = vmaps["luma_diff"]
+    dh_all = vmaps["dh_all"]
+    dw_all = vmaps["dw_all"]
+    h_b_mask = vmaps["h_b_mask"]
+    w_b_mask = vmaps["w_b_mask"]
+
+    key_mask = torch.zeros(num_frames, dtype=torch.bool, device=x_dev.device)
+    key_mask[::vfi_stride] = True
+    inter_mask = ~key_mask
+    has_inter = bool(inter_mask.any().item())
+
     strides_to_try = [1]
     if enable_hfr_stride2 and fps >= 48.0:
         strides_to_try.append(2)
@@ -300,19 +321,64 @@ def extract_stage1_candidates_on_device(
                     reject_counts["duplicate_frames"] = reject_counts.get("duplicate_frames", 0) + 1
                     continue
 
-                # 2. Spatial cleanliness & sharpness on GPU
-                m_spat = compute_spatial_cleanliness_metrics(
-                    win, vfi_stride=vfi_stride, device=device, assume_255=True
+                # 2. Fast pre-sliced sharpness, blur ratio & linear interpolation PSNR (single GPU->CPU sync)
+                sharp_win = per_frame_sharp[w_start : w_start + span : sample_stride]
+                if grad_mag.numel() > 0 and sharp_win.shape[0] == num_frames and num_frames > vfi_stride:
+                    sharpness_t = sharp_win.mean()
+                    key_sharp_t = sharp_win[key_mask].mean()
+                    inter_sharp_t = sharp_win[inter_mask].mean() if has_inter else key_sharp_t
+                elif grad_mag.numel() > 0:
+                    sharpness_t = sharp_win.mean()
+                    key_sharp_t = sharpness_t
+                    inter_sharp_t = sharpness_t
+                else:
+                    sharpness_t = x_dev.new_zeros(())
+                    key_sharp_t = x_dev.new_ones(())
+                    inter_sharp_t = x_dev.new_ones(())
+
+                linear_psnr_t = compute_linear_interp_psnr_tensor(win, vfi_stride=vfi_stride)
+                sharpness, key_sharp, inter_sharp, linear_psnr = (
+                    torch.stack([sharpness_t, key_sharp_t, inter_sharp_t, linear_psnr_t]).cpu().tolist()
                 )
-                # 3. Linear interpolation information gain on GPU
-                m_gain = compute_linear_interp_gain(
-                    win, vfi_stride=vfi_stride, device=device, assume_255=True
+                blur_ratio = (inter_sharp / max(key_sharp, 1e-3)) if (grad_mag.numel() > 0 and sharp_win.shape[0] > vfi_stride) else 1.0
+                vfi_info_gain = float(np.clip(36.0 - linear_psnr, 0.0, 20.0))
+
+                if sharpness < gates.min_sharpness:
+                    reject_counts["low_sharpness"] = reject_counts.get("low_sharpness", 0) + 1
+                    continue
+                if blur_ratio < gates.min_blur_ratio:
+                    reject_counts["midframe_motion_blur"] = reject_counts.get("midframe_motion_blur", 0) + 1
+                    continue
+                if linear_psnr > gates.max_linear_psnr:
+                    reject_counts["trivial_static"] = reject_counts.get("trivial_static", 0) + 1
+                    continue
+
+                # 3. Remaining spatial cleanliness gates (overlay & blockiness) in ONE GPU->CPU sync
+                active_luma_win = active_luma[w_start : w_start + span : sample_stride]
+                grad_mag_win = grad_mag[w_start : w_start + span : sample_stride]
+                luma_diff_win = luma_diff[w_start : w_start + span - 1] if sample_stride == 1 else None
+                dh_win = dh_all[w_start : w_start + span : sample_stride] if dh_all is not None else None
+                dw_win = dw_all[w_start : w_start + span : sample_stride] if dw_all is not None else None
+                overlay_t, blockiness_t = compute_window_overlay_and_blockiness_tensors(
+                    active_luma_win=active_luma_win,
+                    grad_mag_win=grad_mag_win,
+                    luma_diff_win=luma_diff_win,
+                    dh_win=dh_win,
+                    dw_win=dw_win,
+                    h_b_mask=h_b_mask,
+                    w_b_mask=w_b_mask,
                 )
+                overlay_ratio, blockiness = torch.stack([overlay_t, blockiness_t]).cpu().tolist()
 
                 stage1_metrics = {
                     **m_temp,
-                    **m_spat,
-                    **m_gain,
+                    "sharpness": float(sharpness),
+                    "blur_ratio": float(blur_ratio),
+                    "letterbox_ratio": float(letterbox_ratio),
+                    "overlay_ratio": float(overlay_ratio),
+                    "blockiness": float(blockiness),
+                    "linear_psnr": float(linear_psnr),
+                    "vfi_info_gain": float(vfi_info_gain),
                     "aesthetic_score": aesthetic_score,
                     "temporal_consistency": temporal_consistency,
                 }
@@ -321,7 +387,10 @@ def extract_stage1_candidates_on_device(
                     reject_counts[reason or "gate_failed"] = reject_counts.get(reason or "gate_failed", 0) + 1
                     continue
 
-                pre_rank = 0.4 * min(stage1_metrics["sharpness"] / 40.0, 1.0) + 0.6 * min(stage1_metrics["vfi_info_gain"] / 16.0, 1.0)
+                pre_rank = (
+                    0.4 * min(max((stage1_metrics["sharpness"] - 20.0) / 80.0, 0.0), 1.0)
+                    + 0.6 * min(stage1_metrics["vfi_info_gain"] / 16.0, 1.0)
+                )
                 if sample_stride > 1:
                     pre_rank += 0.08
                 scored_candidates.append(
@@ -416,7 +485,7 @@ def parse_args():
     p.add_argument("--window_step", type=int, default=32, help="Sliding window step inside each single-shot segment.")
     p.add_argument("--max_windows_per_video", type=int, default=4, help="Max non-overlapping candidate windows scored per video in Stage 1/2 (Stage 3 controls final diversity quota).")
     p.add_argument("--min_aesthetic_score", type=float, default=4.0)
-    p.add_argument("--min_sharpness", type=float, default=8.0)
+    p.add_argument("--min_sharpness", type=float, default=15.0)
     p.add_argument("--min_blur_ratio", type=float, default=0.78)
     p.add_argument("--max_dup_ratio", type=float, default=0.02)
     p.add_argument("--max_overlay_ratio", type=float, default=0.12)
@@ -436,7 +505,8 @@ def parse_args():
     # Parallelism & resume
     p.add_argument("--num_workers", type=int, default=4, help="Isolated zero-PyTorch CPU decode workers per GPU rank.")
     p.add_argument("--decord_num_threads", type=int, default=1)
-    p.add_argument("--decode_timeout_sec", type=int, default=30, help="Hard wall-clock decode timeout per video in seconds (default: 30s).")
+    p.add_argument("--max_decode_frames", type=int, default=600, help="Max frames decoded per source video (default: 600).")
+    p.add_argument("--decode_timeout_sec", type=int, default=60, help="Hard wall-clock decode timeout per video in seconds (default: 60s).")
     p.add_argument("--max_video_size_mb", type=float, default=500.0, help="Skip oversized/raw video files larger than this MB threshold (0 disables).")
     p.add_argument("--dist_timeout_hours", type=float, default=24.0, help="Max wait hours for all ranks to finish before Rank 0 merges.")
     p.add_argument("--run_id", type=str, default=None, help="Shared launch token across ranks for lock-free file synchronization.")
@@ -800,6 +870,7 @@ def main():
                 num_frames=args.num_frames,
                 num_workers=args.num_workers,
                 decord_num_threads=args.decord_num_threads,
+                max_decode_frames=args.max_decode_frames,
                 decode_timeout_sec=args.decode_timeout_sec,
                 max_video_size_mb=args.max_video_size_mb,
                 allow_walk_fallback=(basename_cache_path is not None),
