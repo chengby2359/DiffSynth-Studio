@@ -62,6 +62,7 @@ flowchart TD
 | [`build_curated_manifest.py`](build_curated_manifest.py) | Stage 3 精选构建器：去重、预设门槛复筛、来源×分桶双层分层抽样、嵌套子半集 `subsample_nested_half`、等大随机基线导出与审计报告生成 |
 | [`ingest_external_datasets.py`](ingest_external_datasets.py) | 外部高帧率（`video` / `frame_dir`）多步长接入器，内置路径黑名单 + 64-bit dHash 防泄漏检查 |
 | [`synthesize_parallax_vfi.py`](synthesize_parallax_vfi.py) | 2.5D 多层视差遮挡合成器，生成含二阶加速度、旋转缩放、薄遮挡物与可选线性光快门积分的 65 帧 PNG 序列 |
+| [`visualize_curation.py`](visualize_curation.py) | 零依赖向量 SVG/PNG 统计图表、自动诊断引擎、分桶帧序列/误差热图拼图、`2×2` MP4 预览及单文件 HTML 报告生成器 |
 | [`../scripts/curate_openvidhd_8xa100.sh`](../scripts/curate_openvidhd_8xa100.sh) | 一键启动脚本，支持 `MODE=pilot` / `full` / `synth` / `curriculum` |
 | [`../dataset.py`](../dataset.py) | `OpenVidHDVFIDataset`：基于紧凑 NumPy 数组加载窗口锁定清单与多源 `key=dir` 映射，消除 8 卡 `fork` CoW 内存膨胀 |
 
@@ -226,6 +227,7 @@ outputs/vfi_curation/
 │       ├── random_baseline_2000.jsonl      # 同池等大未过滤随机基线清单
 │       ├── curation_summary.md             # 人类可读的质量与分布对比 Markdown 汇总表
 │       └── curation_audit_report.json      # 机器可读完整审计报告（mean / p50 / p90 / 香农熵 / 拒绝数）
+└── visuals/                                # visualize_curation.py 输出（01~04 SVG 图表、05~06 样本拼图、curation_report.html、diagnostics.json）
 ```
 
 ### 5.2 `CuratedWindowRecord` 核心字段说明

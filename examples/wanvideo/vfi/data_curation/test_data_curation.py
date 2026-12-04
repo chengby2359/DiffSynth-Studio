@@ -704,8 +704,170 @@ def test_fault_tolerant_decode_pool_and_gpu_stage1():
         assert done_set == {"valid_135.mp4", "missing_in_csv.mp4"}, f"Unexpected done_set={done_set}"
         assert os.path.isfile(os.path.join(score_out, "scoring_funnel_summary.json"))
 
-        # Re-run on same output_dir -> Remaining=0 clean exit
+        # Re-run on same output_dir -> Remaining=0 clean exit & preserve cumulative funnel_rank00.json
+        with open(os.path.join(score_out, "funnel_rank00.json"), "r", encoding="utf-8") as ff:
+            prev_funnel = json.load(ff)
         subprocess.run(cmd_base, check=True)
+        with open(os.path.join(score_out, "funnel_rank00.json"), "r", encoding="utf-8") as ff:
+            after_funnel = json.load(ff)
+        assert after_funnel == prev_funnel and after_funnel["scored_windows"] >= 1, (
+            f"Expected resume to preserve funnel counts: prev={prev_funnel}, after={after_funnel}"
+        )
+    print("  -> Passed!")
+
+
+def test_visualize_curation_and_resume_funnel():
+    print("[Test 7] Verifying visualize_curation.py SVG/PNG/MP4/HTML report generation & diagnostics...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pilot_dir = os.path.join(tmpdir, "pilot_5000")
+        scores_dir = os.path.join(pilot_dir, "scores")
+        man_dir = os.path.join(pilot_dir, "manifests")
+        vdir = os.path.join(tmpdir, "videos")
+        os.makedirs(scores_dir, exist_ok=True)
+        os.makedirs(man_dir, exist_ok=True)
+        os.makedirs(vdir, exist_ok=True)
+
+        clip_135 = _make_textured_moving_clip(135, h=240, w=416, mode="clean_fg_accel")
+        imageio.mimwrite(os.path.join(vdir, "sample_clip.mp4"), clip_135, fps=60)
+
+        pool_recs = [
+            CuratedWindowRecord(
+                clip_id="openvidhd/sample_easy",
+                source_dataset="openvidhd",
+                path="sample_clip.mp4",
+                start_frame=0,
+                end_frame=64,
+                sample_stride=1,
+                sharpness=58.0,
+                blur_ratio=0.95,
+                flow_p95_480p=5.0,
+                flow_residual_p95=4.0,
+                flow_nonlinearity=0.18,
+                occlusion_ratio=0.04,
+                linear_psnr=31.0,
+                vfi_info_gain=5.0,
+                vfi_quality_score=0.48,
+                motion_bucket="easy",
+            ),
+            CuratedWindowRecord(
+                clip_id="openvidhd/sample_med",
+                source_dataset="openvidhd",
+                path="sample_clip.mp4",
+                start_frame=16,
+                end_frame=80,
+                sample_stride=1,
+                sharpness=64.0,
+                blur_ratio=0.96,
+                flow_p95_480p=15.0,
+                flow_residual_p95=12.0,
+                flow_nonlinearity=0.28,
+                occlusion_ratio=0.08,
+                linear_psnr=26.5,
+                vfi_info_gain=9.5,
+                vfi_quality_score=0.66,
+                motion_bucket="medium",
+            ),
+            CuratedWindowRecord(
+                clip_id="openvidhd/sample_hard",
+                source_dataset="openvidhd",
+                path="sample_clip.mp4",
+                start_frame=32,
+                end_frame=96,
+                sample_stride=1,
+                sharpness=70.0,
+                blur_ratio=0.97,
+                flow_p95_480p=28.0,
+                flow_residual_p95=24.0,
+                flow_nonlinearity=0.42,
+                occlusion_ratio=0.12,
+                linear_psnr=22.5,
+                vfi_info_gain=13.5,
+                vfi_quality_score=0.81,
+                motion_bucket="hard",
+            ),
+            CuratedWindowRecord(
+                clip_id="openvidhd/sample_ext",
+                source_dataset="openvidhd",
+                path="sample_clip.mp4",
+                start_frame=0,
+                end_frame=128,
+                sample_stride=2,
+                sharpness=72.0,
+                blur_ratio=0.98,
+                flow_p95_480p=48.0,
+                flow_residual_p95=40.0,
+                flow_nonlinearity=0.55,
+                occlusion_ratio=0.16,
+                linear_psnr=19.5,
+                vfi_info_gain=16.5,
+                vfi_quality_score=0.91,
+                motion_bucket="extreme",
+            ),
+            CuratedWindowRecord(
+                clip_id="openvidhd/sample_pan_drop",
+                source_dataset="openvidhd",
+                path="sample_clip.mp4",
+                start_frame=64,
+                end_frame=128,
+                sample_stride=1,
+                sharpness=22.0,
+                blur_ratio=0.82,
+                flow_p95_480p=30.0,
+                flow_residual_p95=2.0,
+                flow_nonlinearity=0.05,
+                occlusion_ratio=0.01,
+                linear_psnr=34.0,
+                vfi_info_gain=2.0,
+                vfi_quality_score=0.21,
+                motion_bucket="hard",
+            ),
+        ]
+        save_window_records_jsonl(pool_recs, os.path.join(scores_dir, "window_scores.jsonl"))
+        save_window_records_jsonl(pool_recs[:4], os.path.join(man_dir, "curated_custom_4.jsonl"))
+        with open(os.path.join(scores_dir, "scoring_funnel_summary.json"), "w", encoding="utf-8") as ff:
+            json.dump(
+                {
+                    "stage0_stats": {"raw_total": 1000, "pilot_sampled_pool": 100, "stage0_kept": 95},
+                    "stage1_window_reject_counts": {"duplicate_frames": 10, "static_overlay": 8},
+                    "total_scored_clean_windows": len(pool_recs),
+                },
+                ff,
+            )
+
+        cmd_vis = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "visualize_curation.py"),
+            "--pilot_dir", pilot_dir,
+            "--videos_dir", vdir,
+            "--samples_per_bucket", "1",
+            "--export_preview_videos",
+        ]
+        subprocess.run(cmd_vis, check=True)
+
+        vis_dir = os.path.join(pilot_dir, "visuals")
+        for expected in (
+            "01_funnel_and_buckets.svg",
+            "02_metric_distributions.svg",
+            "03_camera_decoupling_scatter.svg",
+            "04_diversity_and_quality.svg",
+            "05_samples_by_bucket.png",
+            "06_top_vs_dropped_samples.png",
+            "07_preview_buckets_2x2.mp4",
+            "08_preview_top_vs_dropped.mp4",
+            "diagnostics.json",
+            "curation_report.html",
+        ):
+            fp = os.path.join(vis_dir, expected)
+            assert os.path.isfile(fp) and os.path.getsize(fp) > 0, f"Missing or empty visualization output: {fp}"
+
+        with open(os.path.join(vis_dir, "diagnostics.json"), "r", encoding="utf-8") as df:
+            diag = json.load(df)
+        assert diag["pool"]["num_windows"] == 5 and "custom_4" in diag["curated_splits"]
+        assert len(diag["alerts"]) >= 1
+
+        with open(os.path.join(vis_dir, "curation_report.html"), "r", encoding="utf-8") as hf:
+            html_txt = hf.read()
+        assert "<svg" in html_txt and "data:image/png;base64," in html_txt
     print("  -> Passed!")
 
 
@@ -716,4 +878,5 @@ if __name__ == "__main__":
     test_presets_nesting_and_end_to_end_cli()
     test_parallax_synth_hfr_ingest_and_multisource_dataset()
     test_fault_tolerant_decode_pool_and_gpu_stage1()
+    test_visualize_curation_and_resume_funnel()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

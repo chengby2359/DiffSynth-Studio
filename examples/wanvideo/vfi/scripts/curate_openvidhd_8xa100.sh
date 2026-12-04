@@ -49,6 +49,7 @@ SEA_RAFT_CKPT="${SEA_RAFT_CKPT:-/DATA/dgg/models/SEA-RAFT/Tartan-C-T-TSKH-spring
 SEA_RAFT_ITERS="${SEA_RAFT_ITERS:-4}"
 NUM_WORKERS="${NUM_WORKERS:-6}"
 DECODE_TIMEOUT_SEC="${DECODE_TIMEOUT_SEC:-30}"
+ENABLE_VISUALIZE="${ENABLE_VISUALIZE:-1}"
 
 FLOW_ARGS=(--flow_backend "${FLOW_BACKEND}")
 if [[ "${FLOW_BACKEND}" == "sea_raft" ]]; then
@@ -93,6 +94,12 @@ if [[ "${MODE}" == "pilot" ]]; then
     --pilot_pool_jsonl "${PILOT_DIR}/scores/pilot_candidate_pool.jsonl" \
     "${EXCLUDE_ARGS[@]}"
 
+  if [[ "${ENABLE_VISUALIZE}" == "1" ]]; then
+    python examples/wanvideo/vfi/data_curation/visualize_curation.py \
+      --pilot_dir "${PILOT_DIR}" \
+      --videos_dir "${VIDEOS_DIR}"
+  fi
+
 elif [[ "${MODE}" == "full" ]]; then
   FULL_SCORE_DIR="${CURATION_OUT_DIR}/openvidhd_full_scores"
   MANIFEST_DIR="${CURATION_OUT_DIR}/manifests"
@@ -118,6 +125,16 @@ elif [[ "${MODE}" == "full" ]]; then
     --videos_dir "${VIDEOS_DIR}" \
     --raw_metadata_path "${METADATA_CSV}" \
     "${EXCLUDE_ARGS[@]}"
+
+  if [[ "${ENABLE_VISUALIZE}" == "1" ]]; then
+    python examples/wanvideo/vfi/data_curation/visualize_curation.py \
+      --score_jsonl "${SCORE_JSONLS}" \
+      --curated_jsonl "${MANIFEST_DIR}/curated_main_100k.jsonl,${MANIFEST_DIR}/curated_ablation_50k.jsonl,${MANIFEST_DIR}/curated_anneal_20k.jsonl" \
+      --funnel_json "${FULL_SCORE_DIR}/scoring_funnel_summary.json" \
+      --audit_json "${MANIFEST_DIR}/curation_audit_report.json" \
+      --output_dir "${CURATION_OUT_DIR}/visuals" \
+      --videos_dir "${VIDEOS_DIR}"
+  fi
 
 elif [[ "${MODE}" == "synth" ]]; then
   SYNTH_DIR="${CURATION_OUT_DIR}/synth_parallax"

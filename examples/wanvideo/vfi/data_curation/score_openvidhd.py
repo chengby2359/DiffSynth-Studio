@@ -962,9 +962,20 @@ def main():
                     idx += 1
 
     rank_funnel_path = os.path.join(args.output_dir, f"funnel_rank{rank:02d}.json")
+    total_rank_scored = scored_cnt
+    merged_reject = Counter(reject_agg)
+    if len(done_paths) > 0 and os.path.isfile(rank_funnel_path):
+        try:
+            with open(rank_funnel_path, "r", encoding="utf-8") as prev_f:
+                prev_d = json.load(prev_f)
+            total_rank_scored += int(prev_d.get("scored_windows", 0))
+            for k, v in (prev_d.get("stage1_reject_counts") or {}).items():
+                merged_reject[k] += int(v)
+        except Exception:
+            pass
     tmp_funnel = f"{rank_funnel_path}.{os.getpid()}.tmp"
     with open(tmp_funnel, "w", encoding="utf-8") as rf:
-        json.dump({"scored_windows": scored_cnt, "stage1_reject_counts": dict(reject_agg)}, rf, indent=2)
+        json.dump({"scored_windows": total_rank_scored, "stage1_reject_counts": dict(merged_reject)}, rf, indent=2)
     os.replace(tmp_funnel, rank_funnel_path)
 
     if is_dist:

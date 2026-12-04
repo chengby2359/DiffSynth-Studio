@@ -43,7 +43,7 @@
 | `diffsynth/pipelines/wan_video.py` | `WanVideoUnit_VFIShapeInitializer`、`WanVideoUnit_VFIEmbedder`（支持三种 `vfi_cond_mode` 与 36/32ch）及 `timing_stats` 分阶段 CUDA 同步计时 |
 | `examples/wanvideo/vfi/dataset.py` | `OpenVidHDVFIDataset`（480p 中心裁剪缩放、窗口锁定 `[start_frame, end_frame]` 与多步长 `sample_stride`、多源 `video`/`frame_dir` 混合加载、防泄漏黑名单校验、8 卡 CoW 紧凑数组优化） |
 | `examples/wanvideo/vfi/train_vfi.py` | `WanVFITrainingModule`、Rank-0 Prompt 预缓存、`--exclude_videos_txt` 防泄漏、`--use_manifest_weights` 加权采样、Full / LoRA 训练入口 |
-| `examples/wanvideo/vfi/data_curation/` | **科研级 VFI 数据量化、精选、多源接入与物理合成套件**（六维指标 + 离线安全 `SEA-RAFT`/`PWC-Net` 算子、全量 OpenVidHD 单遍流式打分与 Pilot 小样本验证、三档嵌套预设 `50k/100k/20k` 导出、开源 HFR 多步长接入与 64-bit dHash 去重、2.5D 多层视差遮挡合成器及 `test_data_curation.py` 单元测试） |
+| `examples/wanvideo/vfi/data_curation/` | **科研级 VFI 数据量化、精选、多源接入与物理合成套件**（六维指标 + 离线安全 `SEA-RAFT`/`PWC-Net` 算子、全量 OpenVidHD 单遍流式打分与 Pilot 小样本验证、三档嵌套预设 `50k/100k/20k` 导出、开源 HFR 多步长接入与 64-bit dHash 去重、2.5D 多层视差遮挡合成器、零依赖可视化审计套件 `visualize_curation.py` 及 `test_data_curation.py` 单元测试） |
 | `examples/wanvideo/vfi/data_curation/DATA_CURATION_GUIDE.md` | **数据精选系统详细技术文档与论文参考手册**（四阶段漏斗、六维数学公式、多源接入与 2.5D 合成、Schema/输出目录、8× A100 工程架构、Pilot 实测基准与后续调优方向） |
 | `examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh` | 8× A100 一键数据 Pilot 试跑、全量 `SEA-RAFT` 扫描、三档预设构建及两阶段课程退火训练（`main_100k -> anneal_20k`）启动脚本 |
 | `examples/wanvideo/vfi/infer_vfi.py` | 单视频/文件夹多卡并行推理、长视频滑窗、`--first_clip_only`、PSNR/SSIM 评测与分阶段时延统计 |
