@@ -6,6 +6,8 @@ import sys
 import traceback
 from typing import Optional
 
+os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
+
 import imageio
 import numpy as np
 import torch
@@ -72,14 +74,13 @@ def init_distributed(args) -> tuple[bool, int, int, int]:
         if torch.cuda.is_available() and str(args.device).startswith("cuda"):
             torch.cuda.set_device(local_rank)
             args.device = f"cuda:{local_rank}"
-            backend = "nccl"
-        else:
-            backend = "gloo"
+        # Pure CPU-side `barrier` / `all_gather_object` only: use `gloo` to avoid NCCL's 480s watchdog abort.
+        backend = "gloo"
         if not dist.is_initialized():
             dist.init_process_group(
                 backend=backend,
                 init_method="env://",
-                timeout=datetime.timedelta(hours=4),
+                timeout=datetime.timedelta(hours=12),
             )
         return True, rank, world_size, local_rank
     return False, 0, 1, 0

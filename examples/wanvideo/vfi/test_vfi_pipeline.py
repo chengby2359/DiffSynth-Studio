@@ -67,13 +67,16 @@ from infer_vfi import (
     WanVideoUnit_CachedPromptEmbedder,
     build_output_paths,
     build_side_by_side_frames,
+    compute_num_vfi_chunks,
     discover_video_tasks,
     evaluate_vfi_predictions,
     extract_ckpt_step_tag,
     format_latency_brief,
+    is_video_task_complete,
     pad_frames_to_divisor,
     pad_frames_to_multiple_of_16,
     resolve_max_input_frames,
+    save_video_silent,
     summarize_dataset_metrics,
     summarize_latency_records,
     unpad_frames,
@@ -852,6 +855,47 @@ def test_wan22_ti2v_5b_100ch_and_96ch_vfi():
     print("  -> Passed!")
 
 
+def test_atomic_save_skip_existing_and_chunk_count():
+    print("[Test 8] Verifying atomic save_video_silent, complete skip_existing checks, and chunk calculation...")
+    from types import SimpleNamespace
+
+    assert os.environ.get("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT") == "1"
+    assert compute_num_vfi_chunks(17, 17) == 1
+    assert compute_num_vfi_chunks(18, 17) == 2
+    assert compute_num_vfi_chunks(33, 17) == 2
+    assert compute_num_vfi_chunks(34, 17) == 3
+    assert compute_num_vfi_chunks(100, 0) == 1
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        frames = [Image.fromarray(np.full((64, 64, 3), fill_value=i * 20, dtype=np.uint8)) for i in range(5)]
+        paths = build_output_paths(tmpdir, "clip_07", "step-15000")
+        save_video_silent(frames, paths["vfi"], fps=24.0, quality=7)
+        assert os.path.isfile(paths["vfi"]) and os.path.getsize(paths["vfi"]) > 0
+        # Ensure no leftover `.tmp.` files remain in output directory
+        assert not any(".tmp." in f for f in os.listdir(os.path.dirname(paths["vfi"])))
+
+        # With save_inputs=True & save_side_by_side=True, having only `vfi` must NOT be treated as complete
+        args_low = SimpleNamespace(gt_video=None, save_inputs=True, save_side_by_side=True)
+        assert not is_video_task_complete(tmpdir, "clip_07", "step-15000", args_low)
+
+        save_video_silent(frames, paths["input_low"], fps=6.0, quality=7)
+        assert not is_video_task_complete(tmpdir, "clip_07", "step-15000", args_low)
+
+        # Empty (0-byte) compare file must also not be considered complete
+        os.makedirs(os.path.dirname(paths["compare"]), exist_ok=True)
+        open(paths["compare"], "wb").close()
+        assert not is_video_task_complete(tmpdir, "clip_07", "step-15000", args_low)
+
+        save_video_silent(frames, paths["compare"], fps=24.0, quality=7)
+        assert is_video_task_complete(tmpdir, "clip_07", "step-15000", args_low)
+
+        # Without save_side_by_side, missing compare is fine
+        args_no_cmp = SimpleNamespace(gt_video=None, save_inputs=True, save_side_by_side=False)
+        os.remove(paths["compare"])
+        assert is_video_task_complete(tmpdir, "clip_07", "step-15000", args_no_cmp)
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -860,4 +904,5 @@ if __name__ == "__main__":
     test_folder_discovery_sharding_and_comparison_export()
     test_pre_interp_framewise_32ch_and_config_autoresolve()
     test_wan22_ti2v_5b_100ch_and_96ch_vfi()
+    test_atomic_save_skip_existing_and_chunk_count()
     print("\nAll VFI 480p (Wan2.1 36/32ch & Wan2.2-TI2V-5B 100/96ch), condition modes & multi-GPU tests passed!")

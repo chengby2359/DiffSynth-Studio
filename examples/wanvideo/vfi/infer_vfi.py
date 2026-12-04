@@ -9,6 +9,10 @@ import time
 import traceback
 from typing import Optional
 
+# Avoid `preexec_fn=os.setpgrp` inside imageio-ffmpeg (`fork()` inside multi-threaded CUDA/dist
+# processes can deadlock on Linux; setting this env var lets Python 3.12 use safe `posix_spawn`).
+os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
+
 import imageio
 import numpy as np
 import torch
@@ -125,13 +129,15 @@ def init_distributed_context(args) -> tuple[bool, int, int, int]:
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
             args.device = f"cuda:{local_rank}"
-            backend = "nccl"
-        else:
-            backend = "gloo"
+        # Use `gloo` (CPU) rather than `nccl` because multi-GPU inference performs zero GPU tensor
+        # collectives (only `barrier` and `all_gather_object` on tiny Python dicts). With `nccl`,
+        # fast/skipping ranks waiting >480s for a slower rank on a long video trip PyTorch's
+        # `ProcessGroupNCCL` heartbeat watchdog regardless of `timeout`.
+        backend = "gloo"
         if not dist.is_initialized():
             dist.init_process_group(
                 backend=backend,
-                timeout=datetime.timedelta(hours=4),
+                timeout=datetime.timedelta(hours=12),
             )
         return True, rank, world_size, local_rank
     return False, 0, 1, 0
@@ -201,15 +207,38 @@ def resolve_output_dir_and_override_stem(args, is_single_file: bool) -> tuple[st
     return args.output_dir, None
 
 
+def _is_nonempty_file(path: str) -> bool:
+    return os.path.isfile(path) and os.path.getsize(path) > 0
+
+
 def save_video_silent(frames: list[Image.Image], save_path: str, fps: float, quality: int = 7):
-    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
-    safe_fps = max(float(fps), 0.5)
-    writer = imageio.get_writer(save_path, fps=safe_fps, quality=quality)
+    abs_path = os.path.abspath(save_path)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    fps_val = float(fps) if (fps is not None and math.isfinite(float(fps))) else 16.0
+    safe_fps = max(fps_val, 0.5)
+    root, ext = os.path.splitext(abs_path)
+    tmp_path = f"{root}.tmp.{os.getpid()}{ext or '.mp4'}"
+    writer = imageio.get_writer(tmp_path, fps=safe_fps, quality=quality)
     try:
         for frame in frames:
             writer.append_data(np.asarray(frame))
-    finally:
         writer.close()
+        writer = None
+        if not _is_nonempty_file(tmp_path):
+            raise RuntimeError(f"FFmpeg produced an empty video file at `{tmp_path}`.")
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def build_side_by_side_frames(
@@ -614,6 +643,13 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
     return pipe
 
 
+def compute_num_vfi_chunks(num_low_frames: int, chunk_low_frames: Optional[int]) -> int:
+    if num_low_frames <= 1 or chunk_low_frames is None or chunk_low_frames <= 0 or num_low_frames <= chunk_low_frames:
+        return 1
+    step = max(1, int(chunk_low_frames) - 1)
+    return int(math.ceil((num_low_frames - 1) / step))
+
+
 def run_vfi_inference_preprocessed(
     pipe: WanVideoPipeline,
     proc_frames: list[Image.Image],
@@ -621,6 +657,7 @@ def run_vfi_inference_preprocessed(
     args,
     show_progress: bool = True,
     timing_stats: Optional[dict] = None,
+    log_prefix: str = "",
 ) -> list[Image.Image]:
     """
     Run VFI denoising & decoding on spatially preprocessed low-FPS frames `proc_frames`,
@@ -662,12 +699,15 @@ def run_vfi_inference_preprocessed(
     if chunk_size < 2:
         raise ValueError(f"--chunk_low_frames must be >= 2, got {chunk_size}.")
     step = chunk_size - 1
+    total_chunks = compute_num_vfi_chunks(len(proc_frames), chunk_size)
     merged_frames: list[Image.Image] = []
     start = 0
     chunk_idx = 0
+    t_all_start = time.perf_counter()
     while start < len(proc_frames) - 1:
         end = min(start + chunk_size, len(proc_frames))
         sub_low = proc_frames[start:end]
+        t_chunk_start = time.perf_counter()
         sub_out = pipe(
             prompt=args.prompt,
             negative_prompt=args.negative_prompt,
@@ -694,6 +734,16 @@ def run_vfi_inference_preprocessed(
             merged_frames.extend(sub_out)
         else:
             merged_frames.extend(sub_out[1:])
+        chunk_s = time.perf_counter() - t_chunk_start
+        elapsed_s = time.perf_counter() - t_all_start
+        done_chunks = chunk_idx + 1
+        eta_s = (elapsed_s / done_chunks) * max(0, total_chunks - done_chunks)
+        if log_prefix:
+            print(
+                f"{log_prefix} Chunk {done_chunks}/{total_chunks} (low frames {start}..{end - 1}) "
+                f"done in {chunk_s:.1f}s (elapsed {elapsed_s:.1f}s, ETA {eta_s:.1f}s)",
+                flush=True,
+            )
         if end == len(proc_frames):
             break
         start += step
@@ -857,6 +907,27 @@ def build_output_paths(out_dir: str, rel_stem: str, ckpt_tag: str) -> dict[str, 
     }
 
 
+def is_video_task_complete(out_dir: str, rel_stem: str, ckpt_tag: str, args) -> bool:
+    """
+    Check whether all requested outputs for a video task already exist and are non-empty,
+    so `--skip_existing` does not falsely skip partially interrupted runs (e.g. missing `compare` or `input_low`).
+    """
+    paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
+    if not _is_nonempty_file(paths["vfi"]):
+        return False
+    is_gt_mode = getattr(args, "gt_video", None) is not None
+    if getattr(args, "save_inputs", True):
+        if not _is_nonempty_file(paths["input_low"]):
+            return False
+        if is_gt_mode and not _is_nonempty_file(paths["gt"]):
+            return False
+    if getattr(args, "save_side_by_side", False) and not _is_nonempty_file(paths["compare"]):
+        return False
+    if is_gt_mode and not _is_nonempty_file(paths["metrics"]):
+        return False
+    return True
+
+
 def process_single_low_fps_video(
     pipe: WanVideoPipeline,
     video_path: str,
@@ -872,14 +943,21 @@ def process_single_low_fps_video(
     vfi_out_path = paths["vfi"]
     low_out_path = paths["input_low"]
 
-    if args.skip_existing and os.path.isfile(vfi_out_path) and os.path.getsize(vfi_out_path) > 0:
-        print(f"{rank_tag} Skipping existing `{vfi_out_path}`.")
+    if args.skip_existing and is_video_task_complete(out_dir, rel_stem, ckpt_tag, args):
+        print(f"{rank_tag} Skipping existing `{vfi_out_path}`.", flush=True)
         return None
 
     max_low_f = resolve_max_input_frames(args, is_gt_mode=False)
     raw_low_frames, in_fps = read_video_frames(video_path, max_frames=max_low_f)
     if len(raw_low_frames) < 2:
         raise ValueError(f"Video `{video_path}` has {len(raw_low_frames)} frames (< 2).")
+
+    num_chunks = 1 if args.first_clip_only else compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
+    print(
+        f"{rank_tag} Start `{os.path.basename(video_path)}`: {len(raw_low_frames)} low-fps frames "
+        f"@ {in_fps:.2f}fps -> {num_chunks} chunk(s) (chunk_low_frames={args.chunk_low_frames})",
+        flush=True,
+    )
 
     latency_record = None
     if args.first_clip_only:
@@ -896,7 +974,12 @@ def process_single_low_fps_video(
         proc_low_frames, pads = preprocess_spatial_frames(raw_low_frames, args)
         effective_low_frames = unpad_frames(proc_low_frames, pads)
         pred_frames = run_vfi_inference_preprocessed(
-            pipe, proc_low_frames, pads, args, show_progress=show_progress
+            pipe,
+            proc_low_frames,
+            pads,
+            args,
+            show_progress=show_progress,
+            log_prefix=rank_tag,
         )
         if args.replace_keyframes:
             for k_idx, src_frame in enumerate(effective_low_frames):
@@ -907,8 +990,14 @@ def process_single_low_fps_video(
     out_fps = args.output_fps if args.output_fps is not None else in_fps * args.vfi_stride
     low_save_fps = out_fps / args.vfi_stride
 
+    print(
+        f"{rank_tag} Saving `{os.path.basename(video_path)}` "
+        f"(vfi={len(pred_frames)}f@{out_fps:.2f}fps, input_low={len(effective_low_frames)}f@{low_save_fps:.2f}fps"
+        f"{', compare' if args.save_side_by_side else ''})...",
+        flush=True,
+    )
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
-    if args.save_inputs and not os.path.isfile(low_out_path):
+    if args.save_inputs and not _is_nonempty_file(low_out_path):
         save_video_silent(effective_low_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
     if args.save_side_by_side:
         cmp_frames = build_side_by_side_frames(effective_low_frames, pred_frames, vfi_stride=args.vfi_stride)
@@ -918,7 +1007,8 @@ def process_single_low_fps_video(
     print(
         f"{rank_tag} Done `{os.path.basename(video_path)}` [{ckpt_tag}] -> "
         f"vfi: {len(pred_frames)}f@{out_fps:.2f}fps, input_low: {len(effective_low_frames)}f@{low_save_fps:.2f}fps, "
-        f"size={pred_frames[0].size}{lat_suffix}"
+        f"size={pred_frames[0].size}{lat_suffix}",
+        flush=True,
     )
     return latency_record
 
@@ -940,10 +1030,13 @@ def process_single_gt_video(
     gt_out_path = paths["gt"]
     per_video_metric_path = paths["metrics"]
 
-    if args.skip_existing and os.path.isfile(vfi_out_path) and os.path.isfile(per_video_metric_path):
+    if args.skip_existing and is_video_task_complete(out_dir, rel_stem, ckpt_tag, args):
         with open(per_video_metric_path, "r", encoding="utf-8") as f:
             cached_m = json.load(f)
-        print(f"{rank_tag} Loaded existing metrics for `{rel_stem}` [{ckpt_tag}] (PSNR={cached_m['psnr_all']:.2f} dB).")
+        print(
+            f"{rank_tag} Loaded existing metrics for `{rel_stem}` [{ckpt_tag}] (PSNR={cached_m['psnr_all']:.2f} dB).",
+            flush=True,
+        )
         return cached_m, None
 
     max_f = resolve_max_input_frames(args, is_gt_mode=True)
@@ -956,6 +1049,13 @@ def process_single_gt_video(
     valid_gt_len = ((len(raw_gt_frames) - 1) // args.vfi_stride) * args.vfi_stride + 1
     raw_gt_frames = raw_gt_frames[:valid_gt_len]
     raw_low_frames = raw_gt_frames[::args.vfi_stride]
+
+    num_chunks = 1 if args.first_clip_only else compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
+    print(
+        f"{rank_tag} Start GT `{rel_stem}`: {len(raw_gt_frames)} GT frames ({len(raw_low_frames)} low-fps) "
+        f"@ {gt_fps:.2f}fps -> {num_chunks} chunk(s)",
+        flush=True,
+    )
 
     # Spatially convert GT to target resolution (for PSNR/SSIM evaluation & `_gt.mp4` saving)
     spatial_divisor = int(getattr(args, "vfi_spatial_divisor", 16))
@@ -990,7 +1090,12 @@ def process_single_gt_video(
             else (low_fps_frames, (0, 0, 0, 0))
         )
         pred_frames = run_vfi_inference_preprocessed(
-            pipe, proc_low_frames, pads, args, show_progress=show_progress
+            pipe,
+            proc_low_frames,
+            pads,
+            args,
+            show_progress=show_progress,
+            log_prefix=rank_tag,
         )
         if args.replace_keyframes:
             for k_idx, src_frame in enumerate(low_fps_frames):
@@ -1012,9 +1117,9 @@ def process_single_gt_video(
 
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_inputs:
-        if not os.path.isfile(low_out_path):
+        if not _is_nonempty_file(low_out_path):
             save_video_silent(low_fps_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
-        if not os.path.isfile(gt_out_path):
+        if not _is_nonempty_file(gt_out_path):
             save_video_silent(gt_frames, gt_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_side_by_side:
         cmp_frames = build_side_by_side_frames(
@@ -1030,7 +1135,8 @@ def process_single_gt_video(
     print(
         f"{rank_tag} Done `{rel_stem}` [{ckpt_tag}] ({gt_frames[0].size[0]}x{gt_frames[0].size[1]}) | "
         f"PSNR(all/inter/key): {metrics['psnr_all']:.2f} / {metrics['psnr_interpolated']:.2f} / {metrics['psnr_keyframes']:.2f} dB | "
-        f"SSIM(all/inter): {metrics['ssim_all']:.4f} / {metrics['ssim_interpolated']:.4f}{lat_suffix}"
+        f"SSIM(all/inter): {metrics['ssim_all']:.4f} / {metrics['ssim_interpolated']:.4f}{lat_suffix}",
+        flush=True,
     )
     return metrics, latency_record
 
@@ -1181,22 +1287,39 @@ def main():
     if stem_override is not None and len(all_tasks) == 1:
         all_tasks = [(all_tasks[0][0], stem_override)]
 
-    my_tasks = all_tasks[rank::world_size]
+    if args.skip_existing:
+        completed_tasks = [t for t in all_tasks if is_video_task_complete(out_dir, t[1], ckpt_tag, args)]
+        pending_tasks = [t for t in all_tasks if not is_video_task_complete(out_dir, t[1], ckpt_tag, args)]
+        my_pending_tasks = pending_tasks[rank::world_size]
+        my_tasks = (completed_tasks if rank == 0 else []) + my_pending_tasks
+    else:
+        completed_tasks = []
+        pending_tasks = all_tasks
+        my_pending_tasks = all_tasks[rank::world_size]
+        my_tasks = my_pending_tasks
+
     if rank == 0:
         is_gt_mode = args.gt_video is not None
         mode_str = "GT Subsampling & Evaluation" if is_gt_mode else "Low-FPS Interpolation"
         max_f_info = resolve_max_input_frames(args, is_gt_mode=is_gt_mode)
         limit_str = f"first {max_f_info} frames" if max_f_info is not None else "full video"
         pre_str = f" ({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
+        skip_str = (
+            f" (skipping {len(completed_tasks)} done, {len(pending_tasks)} pending)"
+            if args.skip_existing
+            else ""
+        )
         print(
             f"[VFI] Mode: {mode_str} | Ckpt tag: {ckpt_tag} | Cond: {args.vfi_cond_mode}{pre_str} "
             f"(in_dim={args.vfi_in_dim}, mask={args.vfi_use_mask}) | Frame limit: {limit_str} | "
-            f"Total videos: {len(all_tasks)} | World size: {world_size} GPUs | Output dir: `{out_dir}`"
+            f"Total videos: {len(all_tasks)}{skip_str} | World size: {world_size} GPUs | Output dir: `{out_dir}`",
+            flush=True,
         )
 
-    predownload_on_main_rank_if_distributed(args, is_distributed=is_distributed, rank=rank)
+    if len(pending_tasks) > 0:
+        predownload_on_main_rank_if_distributed(args, is_distributed=is_distributed, rank=rank)
 
-    pipe = build_vfi_pipeline(args, rank=rank) if len(my_tasks) > 0 else None
+    pipe = build_vfi_pipeline(args, rank=rank) if len(my_pending_tasks) > 0 else None
     show_pbar = (rank == 0)
 
     local_metrics: list[dict] = []
