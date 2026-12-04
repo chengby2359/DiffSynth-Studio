@@ -142,7 +142,7 @@ bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 
 ## 5. 科研级训练数据精选、多源高帧率接入与物理合成（`data_curation/`）
 
-针对原始 `OpenVidHD` 随机抽取 65 帧存在的跨镜头硬切、3:2 重复卡顿帧、匀速镜头平移低信息增益及 24fps 快门模糊问题，`examples/wanvideo/vfi/data_curation/` 提供完整的离线数据量化与精选流水线（推荐搭配离线 [`princeton-vl/SEA-RAFT`](https://github.com/princeton-vl/SEA-RAFT) `spring-S/M` `iters=4` 极速光流后端）：
+针对原始 `OpenVidHD` 随机抽取 65 帧存在的跨镜头硬切、3:2 重复卡顿帧、匀速镜头平移低信息增益及 24fps 快门模糊问题，`examples/wanvideo/vfi/data_curation/` 提供完整的离线数据量化与精选流水线（方法原理、数学定义、输出 Schema 与调优方向详见 [`data_curation/DATA_CURATION_GUIDE.md`](data_curation/DATA_CURATION_GUIDE.md)，推荐搭配离线 [`princeton-vl/SEA-RAFT`](https://github.com/princeton-vl/SEA-RAFT) `spring-S/M` `iters=4` 极速光流后端）：
 
 ```bash
 # 1) 小样本快速测试 (Pilot Mode, 8× A100 约 2 分钟)：抽样 5,000 条视频打分并导出 2k 精选集 vs 同池 2k 随机对照集
