@@ -81,6 +81,11 @@ from infer_vfi import (
     summarize_latency_records,
     unpad_frames,
 )
+from train_vfi import (
+    resolve_wan_vfi_model_configs,
+    resolve_wan_vfi_tokenizer_config,
+    summarize_vfi_step_budget,
+)
 
 
 def test_latent_alignment_and_phase_mask_480p():
@@ -896,6 +901,92 @@ def test_atomic_save_skip_existing_and_chunk_count():
     print("  -> Passed!")
 
 
+def test_offline_wan_asset_resolution_and_step_budget_check():
+    print("[Test 9] Verifying offline Wan2.2-5B asset resolution and step/epoch budget guardrails...")
+    from diffsynth.pipelines.wan_video import ModelConfig
+
+    old_skip = os.environ.get("DIFFSYNTH_SKIP_DOWNLOAD")
+    old_base = os.environ.get("DIFFSYNTH_MODEL_BASE_PATH")
+    try:
+        # 1) Offline server has ONLY original Wan-AI/Wan2.2-TI2V-5B/*.pth & shards (no Converted-Safetensors repo)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wan5b_dir = os.path.join(tmpdir, "Wan-AI", "Wan2.2-TI2V-5B")
+            tok_dir = os.path.join(wan5b_dir, "google", "umt5-xxl")
+            os.makedirs(tok_dir, exist_ok=True)
+            dit_1 = os.path.join(wan5b_dir, "diffusion_pytorch_model-00001-of-00002.safetensors")
+            dit_2 = os.path.join(wan5b_dir, "diffusion_pytorch_model-00002-of-00002.safetensors")
+            vae_pth = os.path.join(wan5b_dir, "Wan2.2_VAE.pth")
+            t5_pth = os.path.join(wan5b_dir, "models_t5_umt5-xxl-enc-bf16.pth")
+            for fpath in (dit_1, dit_2, vae_pth, t5_pth):
+                with open(fpath, "wb") as f:
+                    f.write(b"stub")
+
+            os.environ["DIFFSYNTH_SKIP_DOWNLOAD"] = "true"
+            os.environ["DIFFSYNTH_MODEL_BASE_PATH"] = tmpdir
+            cfgs = [
+                ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="diffusion_pytorch_model*.safetensors"),
+                ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth"),
+                ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="Wan2.2_VAE.pth"),
+            ]
+            resolve_wan_vfi_model_configs(cfgs, model_base_path=tmpdir)
+            assert cfgs[0].path == [dit_1, dit_2], f"Expected sharded 5B DiT paths, got {cfgs[0].path}"
+            assert cfgs[1].path == t5_pth, f"Expected direct local T5 .pth, got {cfgs[1].path}"
+            assert cfgs[2].path == vae_pth, f"Expected direct local Wan2.2_VAE.pth, got {cfgs[2].path}"
+
+            tok_cfg = resolve_wan_vfi_tokenizer_config(model_base_path=tmpdir)
+            assert tok_cfg.path == tok_dir, f"Expected local 5B tokenizer dir, got {tok_cfg.path}"
+
+        # 2) Converted safetensors repo present locally -> hits redirected safetensors cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conv_dir = os.path.join(tmpdir, "DiffSynth-Studio", "Wan-Series-Converted-Safetensors")
+            os.makedirs(conv_dir, exist_ok=True)
+            vae_safe = os.path.join(conv_dir, "Wan2.2_VAE.safetensors")
+            with open(vae_safe, "wb") as f:
+                f.write(b"stub")
+            os.environ["DIFFSYNTH_SKIP_DOWNLOAD"] = "true"
+            os.environ["DIFFSYNTH_MODEL_BASE_PATH"] = tmpdir
+            cfgs_conv = [ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="Wan2.2_VAE.pth")]
+            resolve_wan_vfi_model_configs(cfgs_conv, model_base_path=tmpdir)
+            assert cfgs_conv[0].path == vae_safe
+
+        # 3) Online & neither local file exists -> preserves standard redirection for smaller download
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["DIFFSYNTH_SKIP_DOWNLOAD"] = "false"
+            os.environ["DIFFSYNTH_MODEL_BASE_PATH"] = tmpdir
+            cfgs_online = [ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="Wan2.2_VAE.pth")]
+            resolve_wan_vfi_model_configs(cfgs_online, model_base_path=tmpdir)
+            assert cfgs_online[0].path is None
+            assert cfgs_online[0].model_id == "DiffSynth-Studio/Wan-Series-Converted-Safetensors"
+            assert cfgs_online[0].origin_file_pattern == "Wan2.2_VAE.safetensors"
+    finally:
+        if old_skip is None:
+            os.environ.pop("DIFFSYNTH_SKIP_DOWNLOAD", None)
+        else:
+            os.environ["DIFFSYNTH_SKIP_DOWNLOAD"] = old_skip
+        if old_base is None:
+            os.environ.pop("DIFFSYNTH_MODEL_BASE_PATH", None)
+        else:
+            os.environ["DIFFSYNTH_MODEL_BASE_PATH"] = old_base
+
+    # 4) Step / epoch budget truncation detection on curated_ablation_50k (8 GPUs, grad_accum=4, EBS=32)
+    b_trunc = summarize_vfi_step_budget(
+        dataset_len=50000, num_epochs=1, max_train_steps=2000, grad_accum=4, world_size=8
+    )
+    assert b_trunc["truncated"] is True
+    assert b_trunc["max_possible_updates"] == 1562
+    assert b_trunc["expected_logger_step"] == 6250
+
+    b_ok = summarize_vfi_step_budget(
+        dataset_len=50000, num_epochs=5, max_train_steps=2000, grad_accum=4, world_size=8
+    )
+    assert b_ok["truncated"] is False
+    assert b_ok["actual_updates"] == 2000
+    assert b_ok["expected_logger_step"] == 8000
+    assert b_ok["total_clip_exposures"] == 64000
+    assert abs(b_ok["effective_epochs"] - 1.28) < 1e-6
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -905,4 +996,5 @@ if __name__ == "__main__":
     test_pre_interp_framewise_32ch_and_config_autoresolve()
     test_wan22_ti2v_5b_100ch_and_96ch_vfi()
     test_atomic_save_skip_existing_and_chunk_count()
+    test_offline_wan_asset_resolution_and_step_budget_check()
     print("\nAll VFI 480p (Wan2.1 36/32ch & Wan2.2-TI2V-5B 100/96ch), condition modes & multi-GPU tests passed!")

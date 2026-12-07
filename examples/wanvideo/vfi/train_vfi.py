@@ -1,6 +1,8 @@
 import argparse
 import gc
+import glob
 import json
+import math
 import os
 import sys
 import warnings
@@ -40,6 +42,7 @@ from diffsynth.models.wan_video_vfi import (
     VFI_PRE_INTERP_MODES,
     VFI_RIFEPreInterpolator,
     compute_vfi_in_dim,
+    discover_local_wan_asset,
     encode_wan_prompt_context,
     expand_wan_dit_for_vfi,
     extract_patch_embedding_state_dict,
@@ -47,6 +50,7 @@ from diffsynth.models.wan_video_vfi import (
     load_cached_prompt_context,
     save_cached_prompt_context,
     save_vfi_model_config,
+    validate_vfi_vae_compatibility,
 )
 from diffsynth.pipelines.wan_video import (
     ModelConfig,
@@ -64,28 +68,165 @@ def _is_t5_entry(spec: str) -> bool:
     return ("umt5" in s) or ("models_t5" in s) or ("text_encoder" in s)
 
 
-def _apply_wan_common_redirection(model_configs: list[ModelConfig]):
-    redirect_dict = {
-        "models_t5_umt5-xxl-enc-bf16.pth": (
-            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
-            "models_t5_umt5-xxl-enc-bf16.safetensors",
-        ),
-        "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth": (
-            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
-            "models_clip_open-clip-xlm-roberta-large-vit-huge-14.safetensors",
-        ),
-        "Wan2.1_VAE.pth": (
-            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
-            "Wan2.1_VAE.safetensors",
-        ),
-        "Wan2.2_VAE.pth": (
-            "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
-            "Wan2.2_VAE.safetensors",
-        ),
-    }
+WAN_COMMON_REDIRECT_DICT = {
+    "models_t5_umt5-xxl-enc-bf16.pth": (
+        "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+        "models_t5_umt5-xxl-enc-bf16.safetensors",
+    ),
+    "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth": (
+        "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+        "models_clip_open-clip-xlm-roberta-large-vit-huge-14.safetensors",
+    ),
+    "Wan2.1_VAE.pth": (
+        "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+        "Wan2.1_VAE.safetensors",
+    ),
+    "Wan2.2_VAE.pth": (
+        "DiffSynth-Studio/Wan-Series-Converted-Safetensors",
+        "Wan2.2_VAE.safetensors",
+    ),
+}
+
+
+def _infer_base_in_dim_from_configs(model_configs: list[ModelConfig], default: int = 16) -> int:
     for cfg in model_configs:
-        if cfg.origin_file_pattern in redirect_dict and cfg.model_id != redirect_dict[cfg.origin_file_pattern][0]:
-            cfg.model_id, cfg.origin_file_pattern = redirect_dict[cfg.origin_file_pattern]
+        spec = f"{cfg.model_id or ''} {cfg.origin_file_pattern or ''} {cfg.path or ''}".lower()
+        if "ti2v-5b" in spec or "wan2.2_vae" in spec or "wan2.2-ti2v" in spec:
+            return 48
+    return int(default)
+
+
+def _match_local_model_files(base_root: str, model_id: Optional[str], pattern: Optional[str]) -> list[str]:
+    if not base_root or not model_id:
+        return []
+    target_dir = os.path.normpath(os.path.join(base_root, model_id))
+    if pattern in (None, "", "./"):
+        return [target_dir] if os.path.exists(target_dir) else []
+    matches = sorted(glob.glob(os.path.join(target_dir, pattern)))
+    return [os.path.normpath(p) for p in matches if os.path.exists(p)]
+
+
+def resolve_wan_vfi_model_configs(
+    model_configs: list[ModelConfig],
+    base_in_dim: Optional[int] = None,
+    model_base_path: Optional[str] = None,
+) -> list[ModelConfig]:
+    """
+    Offline-safe model resolution for Wan2.1 (1.3B) & Wan2.2 (TI2V-5B) training:
+      1. If `cfg.path` is already set, keep as-is.
+      2. If the original `(local_model_path, model_id, origin_file_pattern)` already exists locally
+         (e.g. `/DATA/dgg/models/Wan-AI/Wan2.2-TI2V-5B/Wan2.2_VAE.pth`), bind `cfg.path` directly
+         so DiffSynth does NOT redirect it to a missing `Wan-Series-Converted-Safetensors` file.
+      3. Otherwise, if `origin_file_pattern` is in `WAN_COMMON_REDIRECT_DICT`, prefer an existing
+         local redirected safetensors file if present; if offline (`DIFFSYNTH_SKIP_DOWNLOAD=true`),
+         fall back to `discover_local_wan_asset`; if online and absent locally, redirect as usual.
+    """
+    inferred_base = _infer_base_in_dim_from_configs(model_configs) if base_in_dim is None else int(base_in_dim)
+    for cfg in model_configs:
+        if cfg.path is not None:
+            continue
+        if model_base_path is not None:
+            cfg.local_model_path = model_base_path
+        else:
+            cfg.reset_local_model_path()
+        base_root = cfg.local_model_path
+
+        orig_matches = _match_local_model_files(base_root, cfg.model_id, cfg.origin_file_pattern)
+        if orig_matches:
+            cfg.path = orig_matches[0] if len(orig_matches) == 1 else orig_matches
+            continue
+
+        pat_str = str(cfg.origin_file_pattern or "")
+        is_offline = bool(cfg.parse_skip_download())
+        if pat_str in WAN_COMMON_REDIRECT_DICT:
+            redir_id, redir_pat = WAN_COMMON_REDIRECT_DICT[pat_str]
+            redir_matches = _match_local_model_files(base_root, redir_id, redir_pat)
+            if redir_matches:
+                cfg.path = redir_matches[0] if len(redir_matches) == 1 else redir_matches
+                continue
+            if is_offline:
+                asset_kind = "t5" if _is_t5_entry(pat_str) else ("vae" if "vae" in pat_str.lower() else None)
+                if asset_kind is not None:
+                    asset_dim = 48 if ("wan2.2" in pat_str.lower() or inferred_base == 48) else 16
+                    discovered = discover_local_wan_asset(
+                        asset_kind, base_in_dim=asset_dim, model_base_path=base_root
+                    )
+                    if discovered is not None:
+                        cfg.path = discovered
+                        continue
+            elif cfg.model_id != redir_id:
+                cfg.model_id, cfg.origin_file_pattern = redir_id, redir_pat
+        elif is_offline and ("diffusion_pytorch_model" in pat_str.lower() or "dit" in pat_str.lower()):
+            discovered = discover_local_wan_asset("base_dit", base_in_dim=inferred_base, model_base_path=base_root)
+            if discovered is not None:
+                cfg.path = discovered
+    return model_configs
+
+
+def resolve_wan_vfi_tokenizer_config(
+    tokenizer_path: Optional[str] = None,
+    model_base_path: Optional[str] = None,
+) -> ModelConfig:
+    if tokenizer_path is not None:
+        return ModelConfig(tokenizer_path)
+    local_tok = discover_local_wan_asset("tokenizer", model_base_path=model_base_path)
+    if local_tok is not None:
+        return ModelConfig(path=local_tok)
+    return ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
+
+
+def _apply_wan_common_redirection(model_configs: list[ModelConfig]):
+    """Backward-compatible alias delegating to offline-safe `resolve_wan_vfi_model_configs`."""
+    return resolve_wan_vfi_model_configs(model_configs)
+
+
+def summarize_vfi_step_budget(
+    dataset_len: int,
+    num_epochs: int,
+    max_train_steps: Optional[int],
+    grad_accum: int,
+    world_size: int,
+) -> dict:
+    """
+    Compute exact optimizer-update vs ModelLogger micro-step vs clip-exposure budget.
+    Note: `train_vfi.py --max_train_steps` counts optimizer updates (1 per `grad_accum` micro-steps),
+    whereas `ModelLogger` checkpoint tags `step-N.safetensors` count per-rank micro-steps (`N = updates * grad_accum`).
+    """
+    ws = max(1, int(world_size))
+    ga = max(1, int(grad_accum))
+    epochs = max(1, int(num_epochs))
+    ds_len = max(0, int(dataset_len))
+    ebs = ws * ga
+    micro_per_epoch = math.ceil(ds_len / ws) if ds_len > 0 else 0
+    max_total_micro = micro_per_epoch * epochs
+    max_possible_updates = max_total_micro // ga
+    if max_train_steps is not None:
+        target_updates = max(0, int(max_train_steps))
+        truncated = max_possible_updates < target_updates
+        actual_updates = min(target_updates, max_possible_updates)
+        expected_logger_step = min(target_updates * ga, max_total_micro)
+    else:
+        target_updates = max_possible_updates
+        truncated = False
+        actual_updates = max_possible_updates
+        expected_logger_step = max_total_micro
+    total_exposures = actual_updates * ebs
+    effective_epochs = (float(total_exposures) / float(ds_len)) if ds_len > 0 else 0.0
+    return {
+        "dataset_len": ds_len,
+        "num_epochs": epochs,
+        "world_size": ws,
+        "grad_accum": ga,
+        "effective_batch_size": ebs,
+        "micro_steps_per_epoch": micro_per_epoch,
+        "max_possible_updates": max_possible_updates,
+        "target_updates": target_updates,
+        "actual_updates": actual_updates,
+        "expected_logger_step": expected_logger_step,
+        "total_clip_exposures": total_exposures,
+        "effective_epochs": effective_epochs,
+        "truncated": truncated,
+    }
 
 
 def prepare_fixed_prompt_cache_distributed(
@@ -107,14 +248,10 @@ def prepare_fixed_prompt_cache_distributed(
         with accelerator.main_process_first():
             tmp_helper = DiffusionTrainingModule()
             cfgs = tmp_helper.parse_model_configs(args.model_paths, args.model_id_with_origin_paths, device="cpu")
-            _apply_wan_common_redirection(cfgs)
+            resolve_wan_vfi_model_configs(cfgs)
             for c in cfgs:
                 c.download_if_necessary()
-            tok_cfg = (
-                ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
-                if args.tokenizer_path is None
-                else ModelConfig(args.tokenizer_path)
-            )
+            tok_cfg = resolve_wan_vfi_tokenizer_config(args.tokenizer_path)
             tok_cfg.download_if_necessary()
         return None, args.model_paths, args.model_id_with_origin_paths
 
@@ -127,7 +264,7 @@ def prepare_fixed_prompt_cache_distributed(
     if accelerator.is_main_process:
         tmp_helper = DiffusionTrainingModule()
         all_cfgs = tmp_helper.parse_model_configs(args.model_paths, args.model_id_with_origin_paths, device="cpu")
-        _apply_wan_common_redirection(all_cfgs)
+        resolve_wan_vfi_model_configs(all_cfgs)
 
         need_encode = True
         if os.path.isfile(cache_path):
@@ -155,11 +292,7 @@ def prepare_fixed_prompt_cache_distributed(
                     "`--model_id_with_origin_paths` or `--model_paths`, and `--cached_prompt_emb_path` does not exist."
                 )
 
-            tok_cfg = (
-                ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
-                if args.tokenizer_path is None
-                else ModelConfig(args.tokenizer_path)
-            )
+            tok_cfg = resolve_wan_vfi_tokenizer_config(args.tokenizer_path)
             tok_cfg.download_if_necessary()
             tokenizer = HuggingfaceTokenizer(name=tok_cfg.path, seq_len=512, clean="whitespace")
 
@@ -264,21 +397,19 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             quant_options=quant_options,
             device=device,
         )
+        resolve_wan_vfi_model_configs(model_configs)
         # Skip loading tokenizer when fixed prompt context is already pre-cached
         if use_fixed_prompt and cached_prompt_context is not None:
             tokenizer_config = None
         else:
-            tokenizer_config = (
-                ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/")
-                if tokenizer_path is None
-                else ModelConfig(tokenizer_path)
-            )
+            tokenizer_config = resolve_wan_vfi_tokenizer_config(tokenizer_path)
 
         self.pipe = WanVideoPipeline.from_pretrained(
             torch_dtype=torch.bfloat16,
             device=device,
             model_configs=model_configs,
             tokenizer_config=tokenizer_config,
+            redirect_common_files=False,
         )
 
         # 1. Expand Wan DiT patch_embedding from base_in_dim (16 for Wan2.1, 48 for Wan2.2-TI2V-5B)
@@ -291,6 +422,15 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         else:
             self.vfi_base_in_dim = 16
         self.vfi_in_dim = compute_vfi_in_dim(base_in_dim=self.vfi_base_in_dim, use_mask=self.vfi_use_mask)
+        if not task.endswith(":train"):
+            if self.pipe.vae is None:
+                raise RuntimeError(
+                    "Failed to load Wan VAE for VFI training (`pipe.vae is None`). "
+                    "Check `--model_id_with_origin_paths` / `--model_paths` and `DIFFSYNTH_MODEL_BASE_PATH`."
+                )
+            validate_vfi_vae_compatibility(
+                self.pipe.vae, expected_base_in_dim=self.vfi_base_in_dim, vfi_in_dim=self.vfi_in_dim
+            )
         if self.pipe.dit is not None:
             expand_wan_dit_for_vfi(self.pipe.dit, in_dim=self.vfi_in_dim, base_in_dim=self.vfi_base_in_dim)
 
@@ -467,6 +607,30 @@ class WanVFITrainingModule(DiffusionTrainingModule):
 
 
 def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
+    if accelerator.is_main_process:
+        budget = summarize_vfi_step_budget(
+            dataset_len=len(dataset),
+            num_epochs=args.num_epochs,
+            max_train_steps=args.max_train_steps,
+            grad_accum=args.gradient_accumulation_steps,
+            world_size=accelerator.num_processes,
+        )
+        print(
+            f"[VFI Step Budget] dataset={budget['dataset_len']} | GPUs={budget['world_size']} | "
+            f"grad_accum={budget['grad_accum']} | EBS={budget['effective_batch_size']} | "
+            f"num_epochs={budget['num_epochs']} | target_updates={budget['target_updates']} -> "
+            f"final_ckpt=step-{budget['expected_logger_step']}.safetensors "
+            f"(~{budget['total_clip_exposures']} clips / {budget['effective_epochs']:.2f} epochs)"
+        )
+        if budget["truncated"]:
+            warnings.warn(
+                f"[VFI Step Budget WARNING] `--max_train_steps {args.max_train_steps}` requires more samples than "
+                f"`dataset_len={budget['dataset_len']} x num_epochs={budget['num_epochs']}` provides on "
+                f"{budget['world_size']} GPUs (max_possible_updates={budget['max_possible_updates']}, "
+                f"stopping early at step-{budget['expected_logger_step']}.safetensors). "
+                "Increase `--num_epochs` to avoid premature truncation!"
+            )
+
     use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
     if args.max_train_steps is None and not use_weights:
         return launch_training_task(accelerator, dataset, model, model_logger, args=args)

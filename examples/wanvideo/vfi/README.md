@@ -1,7 +1,9 @@
-# Wan2.1-T2V-1.3B 视频插帧 (4x VFI, 480p, 8× A100) 训练与推理指南
+# Wan2.1-T2V-1.3B / Wan2.2-TI2V-5B 视频插帧 (4x VFI, 480p, 8× A100) 训练与推理指南
 
-本目录基于 **Wan2.1-T2V-1.3B** 实现视频片段尺度的统一时空插帧（Video Frame Interpolation）：
-- **训推分辨率（480p）**：默认 `height=480, width=832`（Wan2.1 原生 480p 分辨率，16 整除，潜在空间尺寸 `60×104`，65 帧对应 DiT 序列长度仅 `26,520` tokens）。
+本目录基于 **Wan2.1-T2V-1.3B（36/32ch）** 与 **Wan2.2-TI2V-5B（100/96ch，主推）** 实现视频片段尺度的统一时空插帧（Video Frame Interpolation）：
+- **训推分辨率（480p）**：默认 `height=480, width=832`（同时满足 `16` 与 `32` 整除）：
+  - `Wan2.1-T2V-1.3B`（`Wan2.1_VAE` $4\times 8\times 8$, 16ch）：潜在空间 `60×104`，65 帧 DiT 序列长度 `26,520` tokens；
+  - `Wan2.2-TI2V-5B`（`Wan2.2_VAE` $4\times 16\times 16$, 48ch）：潜在空间 `30×52`，65 帧 DiT 序列长度仅 **`6,630` tokens（缩短 4×）**，感知/关键帧重建上限更高且训推速度更快。
 - **三种条件注入模式（`--vfi_cond_mode`）与 36/32 通道支持**：
   - `repeat`（默认基线）：17 帧经 3D VAE 编码为 `T=5` 后，第 0 时间步不动、后 4 个时间步 `repeat_interleave(4)` 复制对齐至 `T=17`。
   - `pre_interp`（方法 1：预插帧 + 3D VAE 编码，免复制）：17 帧先在像素/张量空间预插帧至 65 帧（`--vfi_pre_interp_mode {linear,nearest,zero,rife}`，默认 `linear`），再经 3D VAE 直接编码为 `T=17` 拼接。
@@ -26,30 +28,53 @@
 > - `DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"`（支持外部传参覆盖）
 > - 在 Conda 环境中自动 `export CUDA_HOME="${CONDA_PREFIX}"`
 
-### 方式 A：`dit` 全量微调（推荐，DeepSpeed ZeRO-2，8× A100 单卡显存约 12–15 GB）
+### 方式 A：`dit` 全量微调（推荐，DeepSpeed ZeRO-2；支持 `BACKBONE=5b` 与 `BACKBONE=1.3b`）
+> **步数口径提示**：8 卡 `GRADIENT_ACCUMULATION_STEPS=4`（`EBS=32`）下，`MAX_TRAIN_STEPS=2000` 为 2,000 次优化器更新，对应 `ModelLogger` 最终保存文件 `step-8000.safetensors`（曝光 64,000 条样本）；设置 `MAX_TRAIN_STEPS` 时脚本自动把 `NUM_EPOCHS` 默认提至 `20` 防止在 `ablation_50k` 上于 1 epoch 处提前截断。
+
 ```bash
-# 1) 基线模式 (repeat: 17f 3D VAE -> repeat_interleave 对齐, 36ch)
+# 0) 推荐：一键 8× A100-80GB 串行完成 Wan2.2-TI2V-5B (100ch) 三方法基线选型
+#    (repeat -> pre_interp(rife) -> framewise, curated_ablation_50k.jsonl, 2000 updates = step-8000, ~25-34h)
+#    自动复用共享 Prompt 缓存、支持断点跳过，并自动评测 DAVIS-480p (4k & 8k) + CROSS_MANIFEST_JSON (8k)
+STAGE=run_all \
+BACKBONE=5b \
+VIDEOS_DIR=/path/to/OpenVidHD/videos \
+CURATED_MANIFEST=./outputs/vfi_curation/manifests/curated_ablation_50k.jsonl \
+VFI_RIFE_REPO_DIR=/path/to/Practical-RIFE \
+MANIFEST_JSON=./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+CROSS_MANIFEST_JSON=./outputs/vfi_manifests/snufilm_hard_extreme.json \
+bash examples/wanvideo/vfi/scripts/run_baseline_selection_8xa100.sh
+
+# 1) 单次启动基线模式 (BACKBONE=5b 切换 Wan2.2-TI2V-5B 100ch；默认 1.3b 36ch；纯离线可加 OFFLINE=1)
+BACKBONE=5b \
+OFFLINE=1 \
 DATASET_BASE_PATH=/path/to/OpenVidHD/videos \
-DATASET_METADATA_PATH=/path/to/OpenVidHD/OpenVidHD.csv \
-OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_full_repeat \
+DATASET_METADATA_PATH=./outputs/vfi_curation/manifests/curated_ablation_50k.jsonl \
+MAX_TRAIN_STEPS=2000 \
+OUTPUT_PATH=./models/train/Wan2.2-VFI-TI2V-5B_480p_full_repeat \
 bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
 
 # 2) 方法 1：像素预插帧 (17->65) + 3D VAE 直接拼接（VFI_PRE_INTERP_MODE 可选 linear / nearest / zero / rife）
+BACKBONE=5b \
+OFFLINE=1 \
 VFI_COND_MODE=pre_interp \
-VFI_PRE_INTERP_MODE=linear \
+VFI_PRE_INTERP_MODE=rife \
+VFI_RIFE_REPO_DIR=/path/to/Practical-RIFE \
 DATASET_BASE_PATH=/path/to/OpenVidHD/videos \
-DATASET_METADATA_PATH=/path/to/OpenVidHD/OpenVidHD.csv \
-OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_full_preinterp_linear \
+DATASET_METADATA_PATH=./outputs/vfi_curation/manifests/curated_ablation_50k.jsonl \
+MAX_TRAIN_STEPS=2000 \
+OUTPUT_PATH=./models/train/Wan2.2-VFI-TI2V-5B_480p_full_preinterp_rife \
 bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
 
-# （可选 RIFE 光流预插帧：附加 VFI_PRE_INTERP_MODE=rife VFI_RIFE_REPO_DIR=/path/to/Practical-RIFE）
-# （可选无掩码 32 通道模式：附加 VFI_USE_MASK=0）
+# （可选无掩码 32/96 通道模式：附加 VFI_USE_MASK=0）
 
 # 3) 方法 2：17 帧并行逐帧 VAE 编码直接拼接 (framewise)
+BACKBONE=5b \
+OFFLINE=1 \
 VFI_COND_MODE=framewise \
 DATASET_BASE_PATH=/path/to/OpenVidHD/videos \
-DATASET_METADATA_PATH=/path/to/OpenVidHD/OpenVidHD.csv \
-OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_full_framewise \
+DATASET_METADATA_PATH=./outputs/vfi_curation/manifests/curated_ablation_50k.jsonl \
+MAX_TRAIN_STEPS=2000 \
+OUTPUT_PATH=./models/train/Wan2.2-VFI-TI2V-5B_480p_full_framewise \
 bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
 ```
 
