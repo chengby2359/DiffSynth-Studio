@@ -5,8 +5,6 @@ import random
 import sys
 from typing import Optional
 
-import imageio
-
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -18,6 +16,7 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     BenchmarkManifest,
     build_uniform_positions,
 )
+from examples.wanvideo.vfi.video_io import probe_video_min_frames_passthrough
 
 
 def _parse_int_list(spec: str) -> list[int]:
@@ -389,20 +388,7 @@ def build_xtest_manifests(
 # 5. OpenVidHD Held-Out Validation (`openvidhd-val`: source-isolated MP4 split)
 # ======================================================================================
 def _probe_video_min_frames_and_fps(video_path: str, required_frames: int) -> tuple[bool, float]:
-    reader = imageio.get_reader(video_path)
-    try:
-        meta = reader.get_meta_data()
-        fps = float(meta.get("fps", 24.0))
-        count = 0
-        for _ in reader:
-            count += 1
-            if count >= required_frames:
-                return True, fps
-        return False, fps
-    except Exception:
-        return False, 0.0
-    finally:
-        reader.close()
+    return probe_video_min_frames_passthrough(video_path, required_frames=required_frames, default_fps=24.0)
 
 
 def build_openvidhd_val_manifests(

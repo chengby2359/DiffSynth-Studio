@@ -50,6 +50,10 @@ from diffsynth.pipelines.wan_video import (
     _sync_device_perf_counter,
 )
 from diffsynth.utils.data import save_video
+from examples.wanvideo.vfi.video_io import (
+    count_consecutive_near_duplicate_frames,
+    read_video_frames_passthrough,
+)
 
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv")
 GENERATED_SUFFIXES = ("_vfi", "_input_low", "_gt", "_compare")
@@ -263,18 +267,7 @@ def build_side_by_side_frames(
 
 
 def read_video_frames(video_path: str, max_frames: Optional[int] = None) -> tuple[list[Image.Image], float]:
-    reader = imageio.get_reader(video_path)
-    try:
-        meta = reader.get_meta_data()
-        fps = float(meta.get("fps", 16.0))
-        frames = []
-        for idx, raw in enumerate(reader):
-            if max_frames is not None and idx >= max_frames:
-                break
-            frames.append(Image.fromarray(raw).convert("RGB"))
-        return frames, fps
-    finally:
-        reader.close()
+    return read_video_frames_passthrough(video_path, max_frames=max_frames, default_fps=16.0)
 
 
 def pad_frames_to_divisor(
@@ -952,6 +945,15 @@ def process_single_low_fps_video(
     if len(raw_low_frames) < 2:
         raise ValueError(f"Video `{video_path}` has {len(raw_low_frames)} frames (< 2).")
 
+    dup_pairs = count_consecutive_near_duplicate_frames(raw_low_frames)
+    if dup_pairs > 0:
+        print(
+            f"{rank_tag} [Warn] `{os.path.basename(video_path)}` has {dup_pairs}/{len(raw_low_frames) - 1} "
+            f"consecutive near-duplicate frame pairs in its raw bitstream (physically encoded duplicates, "
+            f"not FFmpeg CFR padding).",
+            flush=True,
+        )
+
     num_chunks = 1 if args.first_clip_only else compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
     print(
         f"{rank_tag} Start `{os.path.basename(video_path)}`: {len(raw_low_frames)} low-fps frames "
@@ -1049,6 +1051,14 @@ def process_single_gt_video(
     valid_gt_len = ((len(raw_gt_frames) - 1) // args.vfi_stride) * args.vfi_stride + 1
     raw_gt_frames = raw_gt_frames[:valid_gt_len]
     raw_low_frames = raw_gt_frames[::args.vfi_stride]
+
+    dup_pairs = count_consecutive_near_duplicate_frames(raw_low_frames)
+    if dup_pairs > 0:
+        print(
+            f"{rank_tag} [Warn] GT `{rel_stem}` has {dup_pairs}/{len(raw_low_frames) - 1} "
+            f"consecutive near-duplicate subsampled keyframe pairs in its raw bitstream.",
+            flush=True,
+        )
 
     num_chunks = 1 if args.first_clip_only else compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
     print(

@@ -36,6 +36,7 @@ from examples.wanvideo.vfi.data_curation.schema import (
     CuratedWindowRecord,
     load_window_records_jsonl,
 )
+from examples.wanvideo.vfi.video_io import open_ffmpeg_passthrough_reader
 
 BUCKET_COLORS = {
     "easy": "#64748b",
@@ -791,9 +792,7 @@ def _load_window_frames_rgb(
         }
     except Exception:
         try:
-            import imageio
-
-            reader = imageio.get_reader(abs_path)
+            reader = open_ffmpeg_passthrough_reader(abs_path)
             try:
                 need_set = set(abs_indices)
                 max_need = max(need_set)

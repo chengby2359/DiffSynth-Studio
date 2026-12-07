@@ -26,6 +26,7 @@ from examples.wanvideo.vfi.data_curation.schema import (
     CurationGateConfig,
     save_window_records_jsonl,
 )
+from examples.wanvideo.vfi.video_io import open_ffmpeg_passthrough_reader, resolve_video_fps
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
@@ -180,17 +181,19 @@ def _load_proxy_sequence(
                 arrs.append(np.asarray(resizer(im.convert("RGB")), dtype=np.uint8))
         return np.stack(arrs, axis=0), default_fps
 
-    import imageio
-
-    reader = imageio.get_reader(abs_path)
+    reader = open_ffmpeg_passthrough_reader(abs_path)
     try:
         meta = reader.get_meta_data()
-        fps = float(meta.get("fps", default_fps) or default_fps)
         arrs = []
-        for idx, frame in enumerate(reader):
-            if idx >= max_frames:
-                break
+        reached_eof = True
+        for frame in reader:
             arrs.append(np.asarray(resizer(Image.fromarray(frame).convert("RGB")), dtype=np.uint8))
+            if len(arrs) >= max_frames:
+                reached_eof = False
+                break
+        fps = resolve_video_fps(
+            meta, default_fps=default_fps, num_frames=len(arrs), reached_eof=reached_eof
+        )
         return np.stack(arrs, axis=0), fps
     finally:
         reader.close()

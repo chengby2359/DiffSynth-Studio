@@ -10,6 +10,17 @@ from PIL import Image
 from diffsynth.core.data.operators import ImageCropAndResize, LoadTorchPickle
 from diffsynth.models.wan_video_vfi import DEFAULT_VFI_FIXED_PROMPT
 
+try:
+    from examples.wanvideo.vfi.video_io import (
+        count_video_frames_passthrough,
+        open_ffmpeg_passthrough_reader,
+    )
+except ImportError:
+    from video_io import (
+        count_video_frames_passthrough,
+        open_ffmpeg_passthrough_reader,
+    )
+
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 
@@ -430,20 +441,29 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
             raw_frames = vr.get_batch(frame_indices).asnumpy()  # (T, H, W, 3) uint8
             return [self.frame_processor(Image.fromarray(raw_frames[i]).convert("RGB")) for i in range(self.num_frames)]
 
-        import imageio
+        total_frames = count_video_frames_passthrough(video_path)
+        start_idx = self._choose_window_start(total_frames, required_span, idx)
+        frame_indices = [start_idx + i * sample_stride for i in range(self.num_frames)]
+        wanted = set(frame_indices)
+        max_needed = frame_indices[-1]
+        collected: dict[int, Image.Image] = {}
 
-        reader = imageio.get_reader(video_path)
+        reader = open_ffmpeg_passthrough_reader(video_path)
         try:
-            total_frames = reader.count_frames()
-            start_idx = self._choose_window_start(total_frames, required_span, idx)
-            frames = []
-            for i in range(self.num_frames):
-                fid = start_idx + i * sample_stride
-                frame = Image.fromarray(reader.get_data(fid)).convert("RGB")
-                frames.append(self.frame_processor(frame))
-            return frames
+            for fid, raw in enumerate(reader):
+                if fid in wanted:
+                    collected[fid] = self.frame_processor(Image.fromarray(raw).convert("RGB"))
+                if fid >= max_needed:
+                    break
         finally:
             reader.close()
+
+        if len(collected) < len(wanted):
+            missing = [fid for fid in frame_indices if fid not in collected]
+            raise ValueError(
+                f"Video `{video_path}` ended early during passthrough decode; missing frame indices {missing[:5]}."
+            )
+        return [collected[fid] for fid in frame_indices]
 
     def __len__(self) -> int:
         if self.max_data_items is not None:

@@ -39,6 +39,12 @@ from typing import Iterator, Optional
 import numpy as np
 from PIL import Image
 
+_VFI_PARENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _VFI_PARENT_DIR not in sys.path:
+    sys.path.insert(0, _VFI_PARENT_DIR)
+
+from video_io import open_ffmpeg_passthrough_reader, resolve_video_fps
+
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 MP4_LIKE_EXTS = (".mp4", ".mov", ".m4v")
 
@@ -259,20 +265,22 @@ class SingleProcessVideoDecoder:
         return (out if count == total else np.ascontiguousarray(out[:count])), fps
 
     def _decode_with_imageio(self, abs_path: str) -> tuple[np.ndarray, float]:
-        import imageio
-
         th, tw = self.proxy_h, self.proxy_w
-        reader = imageio.get_reader(abs_path)
+        reader = open_ffmpeg_passthrough_reader(abs_path)
         try:
             meta = reader.get_meta_data()
-            fps = float(meta.get("fps", 24.0) or 24.0)
             out = np.empty((self.max_decode_frames, th, tw, 3), dtype=np.uint8)
             count = 0
-            for idx, frame in zip(range(self.max_decode_frames), reader):
+            reached_eof = True
+            for idx, frame in enumerate(reader):
                 out[idx] = fast_crop_and_resize_frame(np.asarray(frame), th, tw, self._has_cv2)
                 count = idx + 1
+                if count >= self.max_decode_frames:
+                    reached_eof = False
+                    break
             if count < self.num_frames:
                 raise ValueError(f"Short video ({count} < {self.num_frames})")
+            fps = resolve_video_fps(meta, default_fps=24.0, num_frames=count, reached_eof=reached_eof)
             return np.ascontiguousarray(out[:count]), fps
         finally:
             reader.close()

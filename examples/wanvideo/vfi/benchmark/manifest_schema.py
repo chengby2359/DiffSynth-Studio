@@ -16,6 +16,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", 
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from examples.wanvideo.vfi.video_io import read_video_indices_passthrough
+
 SPATIAL_PROTOCOLS = ("resize_crop_480p", "native_pad")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv")
@@ -205,30 +207,16 @@ def load_task_raw_gt_frames(task: BenchmarkClipTask) -> tuple[list[Image.Image],
     if not task.source_video_path or not os.path.isfile(task.source_video_path):
         raise FileNotFoundError(f"Missing source video `{task.source_video_path}` for clip `{task.clip_id}`.")
 
-    import imageio
-
-    max_needed = max(task.gt_frame_indices) + 1
-    wanted = set(task.gt_frame_indices)
-    loaded_by_idx: dict[int, Image.Image] = {}
-    reader = imageio.get_reader(task.source_video_path)
     try:
-        meta = reader.get_meta_data()
-        fps = float(meta.get("fps", task.fps or 30.0))
-        for idx, raw in enumerate(reader):
-            if idx >= max_needed:
-                break
-            if idx in wanted:
-                loaded_by_idx[idx] = Image.fromarray(raw).convert("RGB")
-    finally:
-        reader.close()
-
-    missing = [idx for idx in task.gt_frame_indices if idx not in loaded_by_idx]
-    if missing:
-        raise ValueError(
-            f"Source video `{task.source_video_path}` ended early for clip `{task.clip_id}`; missing indices {missing[:5]}."
+        return read_video_indices_passthrough(
+            task.source_video_path,
+            task.gt_frame_indices,
+            default_fps=float(task.fps or 30.0),
         )
-    frames = [loaded_by_idx[idx] for idx in task.gt_frame_indices]
-    return frames, fps
+    except ValueError as err:
+        raise ValueError(
+            f"Source video `{task.source_video_path}` ended early for clip `{task.clip_id}`: {err}"
+        ) from err
 
 
 def _crop_and_resize_pil(image: Image.Image, target_height: int, target_width: int) -> Image.Image:

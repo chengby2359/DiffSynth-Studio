@@ -987,6 +987,160 @@ def test_offline_wan_asset_resolution_and_step_budget_check():
     print("  -> Passed!")
 
 
+def test_passthrough_video_io_no_cfr_duplicates():
+    print("[Test 10] Verifying passthrough video reading eliminates FFmpeg CFR duplicate frames across train/infer/eval...")
+    import json
+    import subprocess
+    import imageio_ffmpeg
+
+    from examples.wanvideo.vfi.benchmark.manifest_schema import BenchmarkClipTask, load_task_raw_gt_frames
+    from examples.wanvideo.vfi.benchmark.prepare_manifests import _probe_video_min_frames_and_fps
+    from examples.wanvideo.vfi.infer_vfi import read_video_frames
+    from examples.wanvideo.vfi.video_io import (
+        count_consecutive_near_duplicate_frames,
+        count_video_frames_passthrough,
+        get_ffmpeg_passthrough_output_params,
+        resolve_video_fps,
+    )
+
+    params = get_ffmpeg_passthrough_output_params()
+    assert params in (("-fps_mode", "passthrough"), ("-vsync", "0")), f"Unexpected passthrough params: {params}"
+
+    # Verify safe FPS fallback when container metadata omits/zeros fps
+    assert abs(resolve_video_fps({"fps": 0, "duration": 2.0}, default_fps=16.0, num_frames=20, reached_eof=True) - 10.0) < 1e-6
+    assert abs(resolve_video_fps({"fps": 0, "duration": 2.0}, default_fps=16.0, num_frames=5, reached_eof=False) - 16.0) < 1e-6
+    assert abs(resolve_video_fps({"fps": float("nan"), "duration": 0.0}, default_fps=24.0) - 24.0) < 1e-6
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 24 visually distinct frames (R channel = 10 + i * 10, unique per frame)
+        n_unique = 24
+        frames_np = [np.full((64, 64, 3), [10 + i * 10, 20, 30], dtype=np.uint8) for i in range(n_unique)]
+        cfr_mp4 = os.path.join(tmpdir, "cfr.mp4")
+        imageio.mimwrite(cfr_mp4, frames_np, fps=10, quality=10)
+
+        # Fixture A: Video delayed by 0.5s with audio starting at 0.0s (triggers 5x Frame-0 duplication in default imageio)
+        av_delay_mp4 = os.path.join(tmpdir, "av_delay.mp4")
+        rc_av = subprocess.run(
+            [
+                ffmpeg_exe, "-y",
+                "-itsoffset", "0.5", "-i", cfr_mp4,
+                "-f", "lavfi", "-t", "2.9", "-i", "anullsrc=r=44100:cl=mono",
+                "-c:v", "copy", "-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0",
+                av_delay_mp4,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert rc_av.returncode == 0, f"Failed to create av_delay fixture: {rc_av.stderr.decode(errors='ignore')}"
+
+        # Fixture B: VFR MP4 with irregular frame durations (triggers heavy CFR upsampling duplicates in default imageio)
+        img_dir = os.path.join(tmpdir, "vfr_imgs")
+        os.makedirs(img_dir, exist_ok=True)
+        concat_txt = os.path.join(tmpdir, "vfr_concat.txt")
+        with open(concat_txt, "w", encoding="utf-8") as f:
+            for i, arr in enumerate(frames_np):
+                png_p = os.path.join(img_dir, f"{i:03d}.png")
+                imageio.imwrite(png_p, arr)
+                f.write(f"file '{png_p.replace(chr(92), '/')}'\n")
+                if i < n_unique - 1:
+                    f.write(f"duration {0.04 if i % 2 == 0 else 0.16}\n")
+        vfr_mp4 = os.path.join(tmpdir, "vfr.mp4")
+        vfr_mode_args = ["-fps_mode", "vfr"] if params[0] == "-fps_mode" else ["-vsync", "vfr"]
+        rc_vfr = subprocess.run(
+            [
+                ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
+                *vfr_mode_args, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "1",
+                vfr_mp4,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert rc_vfr.returncode == 0, f"Failed to create vfr fixture: {rc_vfr.stderr.decode(errors='ignore')}"
+
+        def _decode_r_ids(pil_frames):
+            return [int(round((float(np.asarray(im)[..., 0].mean()) - 10.0) / 10.0)) for im in pil_frames]
+
+        # 1) Confirm default imageio.get_reader (no passthrough) DOES inject duplicate frames on both fixtures
+        for bad_path in (av_delay_mp4, vfr_mp4):
+            raw_rdr = imageio.get_reader(bad_path)
+            try:
+                raw_default = [Image.fromarray(fr).convert("RGB") for fr in raw_rdr]
+            finally:
+                raw_rdr.close()
+            assert len(raw_default) > n_unique, f"Expected default imageio CFR duplication on {bad_path}, got {len(raw_default)}"
+            assert count_consecutive_near_duplicate_frames(raw_default) > 0
+
+        # 2) Verify infer_vfi.read_video_frames eliminates ALL CFR duplicate frames
+        for path in (av_delay_mp4, vfr_mp4):
+            frames_read, fps_read = read_video_frames(path)
+            assert len(frames_read) == n_unique, f"Expected {n_unique} passthrough frames for {path}, got {len(frames_read)}"
+            assert _decode_r_ids(frames_read) == list(range(n_unique)), f"Frame order mismatch on {path}: {_decode_r_ids(frames_read)}"
+            assert count_consecutive_near_duplicate_frames(frames_read) == 0
+            assert fps_read > 0.0
+            assert count_video_frames_passthrough(path) == n_unique
+
+            # Also check max_frames truncation
+            frames_17, _ = read_video_frames(path, max_frames=17)
+            assert len(frames_17) == 17 and _decode_r_ids(frames_17) == list(range(17))
+
+        # 3) Verify benchmark manifest_schema.load_task_raw_gt_frames & prepare_manifests probe
+        task = BenchmarkClipTask(
+            clip_id="vfr_test",
+            dataset="openvidhd_val",
+            subset="17f_4x",
+            interp_factor=4,
+            num_frames=17,
+            keyframe_positions=[0, 4, 8, 12, 16],
+            interp_positions=[i for i in range(17) if i % 4 != 0],
+            source_video_path=vfr_mp4,
+            gt_frame_indices=list(range(17)),
+            fps=10.0,
+        )
+        gt_bench, _ = load_task_raw_gt_frames(task)
+        assert len(gt_bench) == 17 and _decode_r_ids(gt_bench) == list(range(17))
+
+        ok_24, _ = _probe_video_min_frames_and_fps(vfr_mp4, required_frames=24)
+        ok_25, _ = _probe_video_min_frames_and_fps(vfr_mp4, required_frames=25)
+        assert ok_24 is True and ok_25 is False, (
+            f"Passthrough probe should accept 24f and reject 25f on 24-frame VFR video, got ({ok_24}, {ok_25})"
+        )
+
+        # 4) Verify OpenVidHDVFIDataset imageio fallback decodes exact non-zero window indices without duplicates
+        manifest_jsonl = os.path.join(tmpdir, "curated.jsonl")
+        with open(manifest_jsonl, "w", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "path": "av_delay.mp4",
+                        "start_frame": 5,
+                        "end_frame": 23,
+                        "sample_stride": 1,
+                        "media_type": "video",
+                    }
+                )
+                + "\n"
+            )
+        ds = OpenVidHDVFIDataset(
+            base_path=tmpdir,
+            metadata_path=manifest_jsonl,
+            num_frames=17,
+            vfi_stride=4,
+            height=64,
+            width=64,
+            max_pixels=64 * 64,
+            random_temporal_crop=False,
+        )
+        ds._has_decord = False  # Force imageio passthrough fallback
+        sample = ds[0]
+        assert len(sample["video"]) == 17
+        assert len(sample["vfi_video"]) == 5
+        assert _decode_r_ids(sample["video"]) == list(range(5, 22))
+        assert _decode_r_ids(sample["vfi_video"]) == [5, 9, 13, 17, 21]
+        assert count_consecutive_near_duplicate_frames(sample["vfi_video"]) == 0
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -997,4 +1151,5 @@ if __name__ == "__main__":
     test_wan22_ti2v_5b_100ch_and_96ch_vfi()
     test_atomic_save_skip_existing_and_chunk_count()
     test_offline_wan_asset_resolution_and_step_budget_check()
+    test_passthrough_video_io_no_cfr_duplicates()
     print("\nAll VFI 480p (Wan2.1 36/32ch & Wan2.2-TI2V-5B 100/96ch), condition modes & multi-GPU tests passed!")
