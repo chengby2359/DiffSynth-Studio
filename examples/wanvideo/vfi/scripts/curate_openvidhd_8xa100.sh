@@ -174,12 +174,43 @@ elif [[ "${MODE}" == "curriculum" ]]; then
     --num_epochs 20 \
     "${TRAIN_EXCLUDE[@]}"
 
+  STAGE1_FINAL_CKPT="$(python - "${STAGE1_OUT}" <<'PY'
+import json, os, sys
+out_dir = os.path.abspath(sys.argv[1])
+meta_path = os.path.join(out_dir, "final_checkpoint.json")
+if not os.path.isfile(meta_path):
+    sys.stderr.write(f"[Error] Missing Stage-1 final checkpoint metadata: {meta_path}\n")
+    sys.exit(1)
+with open(meta_path, "r", encoding="utf-8") as f:
+    meta = json.load(f)
+cands = []
+if meta.get("final_checkpoint_name"):
+    cands.append(os.path.join(out_dir, str(meta["final_checkpoint_name"])))
+if meta.get("final_checkpoint_path"):
+    cands.append(os.path.abspath(str(meta["final_checkpoint_path"])))
+resolved = next((p for p in cands if os.path.isfile(p) and os.path.getsize(p) > 0), None)
+if resolved is None:
+    sys.stderr.write(f"[Error] Stage-1 final checkpoint recorded in {meta_path} does not exist on disk.\n")
+    sys.exit(1)
+sys.stderr.write(
+    f"[Curriculum] Resolved Stage-1 final checkpoint: {resolved} "
+    f"(updates={meta.get('completed_updates')}, micro_steps={meta.get('logger_micro_steps')})\n"
+)
+print(resolved)
+PY
+)"
+
+  if [[ -z "${STAGE1_FINAL_CKPT}" || ! -f "${STAGE1_FINAL_CKPT}" ]]; then
+    echo "[Error] Unable to locate Stage-1 final checkpoint under '${STAGE1_OUT}'." >&2
+    exit 1
+  fi
+
   echo "[Curriculum Stage 2] High-Sharpness Hard/Extreme Annealing 20K (${STAGE2_STEPS} steps, lr=2e-6)..."
   DATASET_BASE_PATH="${MULTI_BASE_PATH}" \
   DATASET_METADATA_PATH="${MANIFEST_DIR}/curated_anneal_20k.jsonl" \
   OUTPUT_PATH="${STAGE2_OUT}" \
   bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh \
-    --resume_from_checkpoint "${STAGE1_OUT}/step-${STAGE1_STEPS}.safetensors" \
+    --resume_from_checkpoint "${STAGE1_FINAL_CKPT}" \
     --learning_rate 2e-6 \
     --warm_up_steps 100 \
     --max_train_steps "${STAGE2_STEPS}" \

@@ -747,13 +747,12 @@ class VFIMotionComplexityScorer:
         model = PurePyTorchPWCNet()
         ckpt_path = None
         if metric_weights_dir is not None:
-            cand = resolve_metric_weight_paths(metric_weights_dir).get("pwc_net")
+            cand = resolve_metric_weight_paths(metric_weights_dir).get("flolpips_pwc")
             if cand and os.path.isfile(cand):
                 ckpt_path = cand
         if ckpt_path is not None:
-            from diffsynth.core import load_state_dict
-
-            model.load_state_dict(load_state_dict(ckpt_path), strict=True)
+            sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            model.load_compatible_state_dict(sd)
         elif not allow_random_init:
             raise FileNotFoundError(
                 "Offline PWC-Net weight `flolpips/pwc_net.pth` not found. Pass `--metric_weights_dir` "

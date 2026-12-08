@@ -26,7 +26,11 @@ from examples.wanvideo.vfi.data_curation.schema import (
     CurationGateConfig,
     save_window_records_jsonl,
 )
-from examples.wanvideo.vfi.video_io import open_ffmpeg_passthrough_reader, resolve_video_fps
+from examples.wanvideo.vfi.video_io import (
+    open_ffmpeg_passthrough_reader,
+    read_video_indices_passthrough,
+    resolve_video_fps,
+)
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
@@ -89,7 +93,9 @@ def hamming_distance64(a: int, b: int) -> int:
 def build_benchmark_dhash_set(manifest_dir: Optional[str]) -> set[int]:
     """
     Scan benchmark manifest JSON files (`outputs/vfi_manifests/*.json`) and compute 64-bit dHashes
-    of start/mid/end frames of every benchmark clip to guarantee zero near-duplicate data leakage.
+    of start/mid/end frames of every benchmark clip (supporting both `gt_frame_paths` and
+    video-backed manifests using `source_video_path` + `gt_frame_indices`, e.g. OpenVidHD-Val)
+    to guarantee zero near-duplicate data leakage.
     """
     hashes: set[int] = set()
     if not manifest_dir or not os.path.isdir(manifest_dir):
@@ -101,14 +107,44 @@ def build_benchmark_dhash_set(manifest_dir: Optional[str]) -> set[int]:
         try:
             with open(fpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            for clip in data.get("clips", []):
-                gpaths = clip.get("gt_frame_paths") or []
-                for idx in (0, len(gpaths) // 2, len(gpaths) - 1):
-                    if 0 <= idx < len(gpaths) and os.path.isfile(gpaths[idx]):
-                        with Image.open(gpaths[idx]) as im:
-                            hashes.add(compute_image_dhash64(im))
         except Exception:
             continue
+        if not isinstance(data, dict):
+            continue
+        for clip in data.get("clips", []):
+            if not isinstance(clip, dict):
+                continue
+            try:
+                gpaths = clip.get("gt_frame_paths") or []
+                if gpaths:
+                    sample_idxs = sorted({0, len(gpaths) // 2, len(gpaths) - 1})
+                    for idx in sample_idxs:
+                        if 0 <= idx < len(gpaths) and os.path.isfile(gpaths[idx]):
+                            with Image.open(gpaths[idx]) as im:
+                                hashes.add(compute_image_dhash64(im))
+                    continue
+
+                src_video = clip.get("source_video_path")
+                if src_video and os.path.isfile(src_video):
+                    raw_indices = clip.get("gt_frame_indices") or []
+                    if not raw_indices:
+                        nf = int(clip.get("num_frames") or 0)
+                        raw_indices = list(range(nf)) if nf > 0 else []
+                    if raw_indices:
+                        pick_pos = sorted({0, len(raw_indices) // 2, len(raw_indices) - 1})
+                        wanted_indices = sorted(
+                            {int(raw_indices[p]) for p in pick_pos if 0 <= p < len(raw_indices)}
+                        )
+                        if wanted_indices:
+                            frames, _ = read_video_indices_passthrough(
+                                src_video,
+                                wanted_indices,
+                                default_fps=float(clip.get("fps") or 24.0),
+                            )
+                            for im in frames:
+                                hashes.add(compute_image_dhash64(im))
+            except Exception:
+                continue
     return hashes
 
 

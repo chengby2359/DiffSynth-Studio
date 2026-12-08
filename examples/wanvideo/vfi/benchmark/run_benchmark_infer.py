@@ -48,6 +48,7 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     BenchmarkClipTask,
     BenchmarkManifest,
     apply_eval_spatial_protocol,
+    build_path_fingerprint,
     enable_offline_environment,
     extract_input_keyframes,
     has_complete_prediction_pngs,
@@ -56,6 +57,8 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     pad_frames_for_divisor,
     save_prediction_frames_png,
     unpad_frames,
+    validate_skip_existing_run_meta,
+    write_json_atomic,
 )
 from examples.wanvideo.vfi.infer_vfi import (
     WanVideoUnit_CachedPromptEmbedder,
@@ -742,6 +745,116 @@ def parse_args():
     return parser.parse_args()
 
 
+def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
+    """
+    Build the canonical inference configuration snapshot used both for `run_meta.json`
+    and for fail-fast `--skip_existing` compatibility checks.
+    """
+    is_wan_vfi = args.method == "wan_vfi"
+    is_oracle = args.method in ("wan_vae_oracle", "wan2.2_vae_oracle")
+    is_inp = args.method == "wan_fun_inp"
+    uses_diffusion = is_wan_vfi or is_inp
+    uses_vae = is_wan_vfi or is_oracle or is_inp
+
+    cfg = {
+        "method": args.method,
+        "manifest_hash": manifest.manifest_hash,
+        "spatial_protocol": args.spatial_protocol,
+        "target_480p_size": f"{args.width}x{args.height}" if args.spatial_protocol == "resize_crop_480p" else "native",
+        "dit_checkpoint": os.path.abspath(args.dit_checkpoint) if (is_wan_vfi and args.dit_checkpoint) else None,
+        "dit_checkpoint_fp": build_path_fingerprint(args.dit_checkpoint) if is_wan_vfi else None,
+        "lora_checkpoint": os.path.abspath(args.lora_checkpoint) if (is_wan_vfi and args.lora_checkpoint) else None,
+        "lora_checkpoint_fp": build_path_fingerprint(args.lora_checkpoint) if is_wan_vfi else None,
+        "base_dit_path": os.path.abspath(args.base_dit_path) if (is_wan_vfi and args.base_dit_path) else None,
+        "vae_path": os.path.abspath(args.vae_path) if (uses_vae and args.vae_path) else None,
+        "vfi_base_in_dim": getattr(args, "vfi_base_in_dim", None) if is_wan_vfi else None,
+        "vfi_in_dim": getattr(args, "vfi_in_dim", None) if is_wan_vfi else None,
+        "vfi_cond_mode": getattr(args, "vfi_cond_mode", None) if is_wan_vfi else None,
+        "vfi_pre_interp_mode": (
+            args.vfi_pre_interp_mode
+            if (is_wan_vfi and getattr(args, "vfi_cond_mode", None) == "pre_interp")
+            else None
+        ),
+        "vfi_use_mask": getattr(args, "vfi_use_mask", None) if is_wan_vfi else None,
+        "vfi_channel_order": getattr(args, "vfi_channel_order", None) if is_wan_vfi else None,
+        "vfi_rife_scale": (
+            float(args.vfi_rife_scale)
+            if (is_wan_vfi and getattr(args, "vfi_cond_mode", None) == "pre_interp" and args.vfi_pre_interp_mode == "rife")
+            else None
+        ),
+        "chunk_low_frames": int(args.chunk_low_frames) if is_wan_vfi else None,
+        "prompt": args.prompt if is_wan_vfi else (args.inp_prompt if is_inp else None),
+        "negative_prompt": args.negative_prompt if (uses_diffusion and float(args.cfg_scale) != 1.0) else None,
+        "cfg_scale": float(args.cfg_scale) if uses_diffusion else None,
+        "num_inference_steps": int(args.num_inference_steps) if uses_diffusion else None,
+        "sigma_shift": float(args.sigma_shift) if uses_diffusion else None,
+        "seed": int(args.seed) if uses_diffusion else None,
+        "tiled": bool(args.tiled) if uses_vae else False,
+        "tile_size": [int(args.tile_size_h), int(args.tile_size_w)] if (uses_vae and args.tiled) else None,
+        "tile_stride": [int(args.tile_stride_h), int(args.tile_stride_w)] if (uses_vae and args.tiled) else None,
+        "replace_keyframes": bool(args.replace_keyframes) if uses_vae else False,
+        "low_vram": bool(args.low_vram) if uses_vae else False,
+        "fp8_offload": bool(args.fp8_offload) if uses_vae else False,
+        "vram_limit": float(args.vram_limit) if (uses_vae and args.vram_limit is not None) else None,
+    }
+    return cfg
+
+
+def _build_run_meta_payload(
+    args,
+    manifest: BenchmarkManifest,
+    method_tag: str,
+    resolved_vfi_cfg: Optional[dict],
+    infer_config: dict,
+    pipe: Optional[WanVideoPipeline],
+    num_total_clips: int,
+    all_fails: list[dict],
+    status: str,
+) -> dict:
+    return {
+        "status": status,
+        "method": args.method,
+        "method_tag": method_tag,
+        "manifest_name": manifest.name,
+        "manifest_hash": manifest.manifest_hash,
+        "dataset": manifest.dataset,
+        "subset": manifest.subset,
+        "interp_factor": manifest.interp_factor,
+        "spatial_protocol": args.spatial_protocol,
+        "target_480p_size": f"{args.width}x{args.height}" if args.spatial_protocol == "resize_crop_480p" else "native",
+        "offline": is_offline_mode(args.offline),
+        "dit_checkpoint": args.dit_checkpoint,
+        "lora_checkpoint": args.lora_checkpoint,
+        "vfi_base_in_dim": getattr(args, "vfi_base_in_dim", None) if args.method == "wan_vfi" else None,
+        "vfi_in_dim": getattr(args, "vfi_in_dim", None) if args.method == "wan_vfi" else None,
+        "vae_z_dim": (
+            int(getattr(pipe.vae, "z_dim", 16))
+            if (pipe is not None and getattr(pipe, "vae", None) is not None)
+            else (48 if args.method == "wan2.2_vae_oracle" else (16 if args.method == "wan_vae_oracle" else getattr(args, "vfi_base_in_dim", None)))
+        ),
+        "vfi_cond_mode": getattr(args, "vfi_cond_mode", None) if args.method == "wan_vfi" else None,
+        "vfi_pre_interp_mode": (
+            args.vfi_pre_interp_mode
+            if (args.method == "wan_vfi" and getattr(args, "vfi_cond_mode", None) == "pre_interp")
+            else None
+        ),
+        "vfi_use_mask": getattr(args, "vfi_use_mask", None) if args.method == "wan_vfi" else None,
+        "vfi_channel_order": getattr(args, "vfi_channel_order", None) if args.method == "wan_vfi" else None,
+        "vfi_config_source": resolved_vfi_cfg.get("metadata_source") if resolved_vfi_cfg else None,
+        "cfg_scale": args.cfg_scale,
+        "num_inference_steps": args.num_inference_steps,
+        "sigma_shift": args.sigma_shift,
+        "seed": args.seed,
+        "tiled": args.tiled,
+        "replace_keyframes": args.replace_keyframes,
+        "infer_config": infer_config,
+        "num_total_clips": num_total_clips,
+        "num_failed_clips": len(all_fails),
+        "failed_clips": all_fails,
+        "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+
 def main():
     args = parse_args()
     if args.offline:
@@ -756,10 +869,30 @@ def main():
 
     method_tag = args.method_tag or args.method
     abs_out = os.path.abspath(args.output_dir)
+    infer_config = build_benchmark_infer_config(args, manifest)
+
+    # Fail-fast configuration compatibility check before skipping or mutating outputs
+    if args.skip_existing:
+        validate_skip_existing_run_meta(abs_out, infer_config)
+
     if rank == 0:
         os.makedirs(abs_out, exist_ok=True)
         if args.save_preview_videos != 0:
             os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
+        run_meta_path = os.path.join(abs_out, "run_meta.json")
+        if (not args.skip_existing) or (not os.path.isfile(run_meta_path)):
+            init_meta = _build_run_meta_payload(
+                args=args,
+                manifest=manifest,
+                method_tag=method_tag,
+                resolved_vfi_cfg=resolved_vfi_cfg,
+                infer_config=infer_config,
+                pipe=None,
+                num_total_clips=len(all_clips),
+                all_fails=[],
+                status="running",
+            )
+            write_json_atomic(run_meta_path, init_meta)
         vfi_desc = ""
         if args.method == "wan_vfi":
             pre_desc = f"({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
@@ -888,48 +1021,18 @@ def main():
             measured_task_tflops=profiler.measured_task_tflops,
             merge_existing=args.skip_existing,
         )
-        run_meta = {
-            "method": args.method,
-            "method_tag": method_tag,
-            "manifest_name": manifest.name,
-            "manifest_hash": manifest.manifest_hash,
-            "dataset": manifest.dataset,
-            "subset": manifest.subset,
-            "interp_factor": manifest.interp_factor,
-            "spatial_protocol": args.spatial_protocol,
-            "target_480p_size": f"{args.width}x{args.height}" if args.spatial_protocol == "resize_crop_480p" else "native",
-            "offline": is_offline_mode(args.offline),
-            "dit_checkpoint": args.dit_checkpoint,
-            "lora_checkpoint": args.lora_checkpoint,
-            "vfi_base_in_dim": getattr(args, "vfi_base_in_dim", None) if args.method == "wan_vfi" else None,
-            "vfi_in_dim": getattr(args, "vfi_in_dim", None) if args.method == "wan_vfi" else None,
-            "vae_z_dim": (
-                int(getattr(pipe.vae, "z_dim", 16))
-                if (pipe is not None and getattr(pipe, "vae", None) is not None)
-                else (48 if args.method == "wan2.2_vae_oracle" else (16 if args.method == "wan_vae_oracle" else getattr(args, "vfi_base_in_dim", None)))
-            ),
-            "vfi_cond_mode": getattr(args, "vfi_cond_mode", None) if args.method == "wan_vfi" else None,
-            "vfi_pre_interp_mode": (
-                args.vfi_pre_interp_mode
-                if (args.method == "wan_vfi" and getattr(args, "vfi_cond_mode", None) == "pre_interp")
-                else None
-            ),
-            "vfi_use_mask": getattr(args, "vfi_use_mask", None) if args.method == "wan_vfi" else None,
-            "vfi_channel_order": getattr(args, "vfi_channel_order", None) if args.method == "wan_vfi" else None,
-            "vfi_config_source": resolved_vfi_cfg.get("metadata_source") if resolved_vfi_cfg else None,
-            "cfg_scale": args.cfg_scale,
-            "num_inference_steps": args.num_inference_steps,
-            "sigma_shift": args.sigma_shift,
-            "seed": args.seed,
-            "tiled": args.tiled,
-            "replace_keyframes": args.replace_keyframes,
-            "num_total_clips": len(all_clips),
-            "num_failed_clips": len(all_fails),
-            "failed_clips": all_fails,
-            "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-        with open(os.path.join(abs_out, "run_meta.json"), "w", encoding="utf-8") as f:
-            json.dump(run_meta, f, indent=2, ensure_ascii=False)
+        run_meta = _build_run_meta_payload(
+            args=args,
+            manifest=manifest,
+            method_tag=method_tag,
+            resolved_vfi_cfg=resolved_vfi_cfg,
+            infer_config=infer_config,
+            pipe=pipe,
+            num_total_clips=len(all_clips),
+            all_fails=all_fails,
+            status="completed" if len(all_fails) == 0 else "completed_with_failures",
+        )
+        write_json_atomic(os.path.join(abs_out, "run_meta.json"), run_meta)
         if args.skip_existing and not all_recs and had_existing_eff:
             print(
                 f"[BenchInfer] Preserved existing `efficiency_summary.json` (no new clips run) and updated `run_meta.json` under `{abs_out}`."

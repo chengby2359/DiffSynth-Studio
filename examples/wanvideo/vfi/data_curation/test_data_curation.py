@@ -39,6 +39,7 @@ from examples.wanvideo.vfi.data_curation.build_curated_manifest import (
     subsample_nested_half,
 )
 from examples.wanvideo.vfi.data_curation.ingest_external_datasets import (
+    build_benchmark_dhash_set,
     compute_image_dhash64,
     hamming_distance64,
     ingest_and_score_external_dataset,
@@ -288,12 +289,28 @@ def test_offline_sea_raft_and_pwcnet_backends():
                 assert np.isfinite(v), f"Non-finite SEA-RAFT stat: {flow_stats}"
             print(f"  -> Verified real SEA-RAFT (`{DEFAULT_LOCAL_SEA_RAFT_REPO}`) offline init, `module.` ckpt reload & forward!")
 
-    # Also verify built-in PurePyTorchPWCNet scorer path
+    # Also verify built-in PurePyTorchPWCNet scorer path (both random-init and offline `flolpips/pwc_net.pth` discovery)
     pwc_scorer = VFIMotionComplexityScorer(
         backend="pwcnet", device="cpu", proxy_size=(128, 192), allow_random_init_for_test=True
     )
     pwc_stats = pwc_scorer.score_window(_make_textured_moving_clip(17, h=128, w=192), vfi_stride=4)
     assert all(np.isfinite(v) for v in pwc_stats.values())
+
+    # P2-7: Verify offline discovery of `flolpips/pwc_net.pth` via `metric_weights_dir` (including `module.` prefix)
+    with tempfile.TemporaryDirectory() as pwc_tmp:
+        pwc_path = os.path.join(pwc_tmp, "flolpips", "pwc_net.pth")
+        os.makedirs(os.path.dirname(pwc_path), exist_ok=True)
+        dp_pwc_sd = {f"module.{k}": v for k, v in pwc_scorer.model.state_dict().items()}
+        torch.save(dp_pwc_sd, pwc_path)
+        pwc_offline = VFIMotionComplexityScorer(
+            backend="pwcnet",
+            device="cpu",
+            proxy_size=(128, 192),
+            metric_weights_dir=pwc_tmp,
+            allow_random_init_for_test=False,
+        )
+        pwc_off_stats = pwc_offline.score_window(_make_textured_moving_clip(17, h=128, w=192), vfi_stride=4)
+        assert all(np.isfinite(v) for v in pwc_off_stats.values())
     print("  -> Passed!")
 
 
@@ -465,6 +482,42 @@ def test_parallax_synth_hfr_ingest_and_multisource_dataset():
         os.makedirs(vid_root, exist_ok=True)
         mp4_path = os.path.join(vid_root, "clip60.mp4")
         imageio.mimwrite(mp4_path, clip_arr, fps=60)
+
+        # P2-6: Verify video-backed benchmark manifests (OpenVidHD-Val style: `source_video_path` + `gt_frame_indices`)
+        # produce non-empty perceptual dHashes and block renamed external duplicates from ingestion.
+        val_manifest_dir = os.path.join(tmpdir, "val_manifests")
+        os.makedirs(val_manifest_dir, exist_ok=True)
+        with open(os.path.join(val_manifest_dir, "openvidhd_val_65f_4x.json"), "w", encoding="utf-8") as vf:
+            json.dump(
+                {
+                    "name": "openvidhd_val_65f_4x",
+                    "clips": [
+                        {
+                            "clip_id": "clip60_65f_4x",
+                            "source_video_path": mp4_path,
+                            "gt_frame_indices": list(range(65)),
+                            "num_frames": 65,
+                            "fps": 60.0,
+                        }
+                    ],
+                },
+                vf,
+            )
+        vid_hashes = build_benchmark_dhash_set(val_manifest_dir)
+        assert len(vid_hashes) >= 1, "Expected non-empty dHash set for video-backed OpenVidHD-Val manifest!"
+
+        ext_dup_root = os.path.join(tmpdir, "ext_renamed_dup")
+        os.makedirs(ext_dup_root, exist_ok=True)
+        imageio.mimwrite(os.path.join(ext_dup_root, "totally_different_name.mp4"), clip_arr, fps=60)
+        dup_recs = ingest_and_score_external_dataset(
+            data_root=ext_dup_root,
+            dataset_name="custom_hfr",
+            output_jsonl=os.path.join(tmpdir, "dup_check.jsonl"),
+            motion_scorer=scorer,
+            sample_strides=[1],
+            benchmark_manifest_dir=val_manifest_dir,
+        )
+        assert len(dup_recs) == 0, f"Expected video-backed dHash dedup to block renamed duplicate, got {len(dup_recs)}"
         mp4_rec = CuratedWindowRecord(
             clip_id="openvidhd/clip60_s00001_e00129_st2",
             source_dataset="openvidhd",

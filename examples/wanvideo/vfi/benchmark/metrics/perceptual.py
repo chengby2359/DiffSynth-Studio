@@ -102,13 +102,19 @@ def _pwc_backwarp(ten_input: torch.Tensor, ten_flow: torch.Tensor) -> torch.Tens
     grid_x = xx.unsqueeze(0).expand(b, -1, -1) + ten_flow[:, 0, :, :] / max((w - 1.0) / 2.0, 1e-6)
     grid_y = yy.unsqueeze(0).expand(b, -1, -1) + ten_flow[:, 1, :, :] / max((h - 1.0) / 2.0, 1e-6)
     grid = torch.stack([grid_x, grid_y], dim=-1)
-    return F.grid_sample(
-        input=ten_input,
+    # Match upstream `sniklaus/pytorch-pwc` `backwarp`: append an all-ones channel and
+    # zero out any pixel whose bilinear sample falls even partially outside the image boundary.
+    ones = torch.ones((b, 1, h, w), device=ten_input.device, dtype=ten_input.dtype)
+    ten_cat = torch.cat([ten_input, ones], dim=1)
+    ten_out = F.grid_sample(
+        input=ten_cat,
         grid=grid,
         mode="bilinear",
         padding_mode="zeros",
         align_corners=True,
     )
+    ten_mask = (ten_out[:, -1:, :, :] > 0.999).to(dtype=ten_out.dtype)
+    return ten_out[:, :-1, :, :] * ten_mask
 
 
 def _pwc_correlation_pure_torch(ten_first: torch.Tensor, ten_second: torch.Tensor, max_disp: int = 4) -> torch.Tensor:
@@ -249,8 +255,6 @@ class _PWCDecoder(nn.Module):
         ten_feat = torch.cat([self.moduleFou(ten_feat), ten_feat], dim=1)
         ten_feat = torch.cat([self.moduleFiv(ten_feat), ten_feat], dim=1)
         ten_flow = self.moduleSix(ten_feat)
-        if obj_previous is not None:
-            ten_flow = ten_flow + ten_upflow
         return {"tenFlow": ten_flow, "tenFeat": ten_feat}
 
 

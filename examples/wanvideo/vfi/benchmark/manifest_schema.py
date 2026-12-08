@@ -366,3 +366,134 @@ def load_prediction_frames_png(
         with Image.open(fpath) as im:
             frames.append(im.convert("RGB"))
     return frames
+
+
+def write_json_atomic(path: str, payload: dict) -> None:
+    abs_path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, abs_path)
+
+
+def build_path_fingerprint(path: Optional[str]) -> Optional[dict]:
+    """
+    Build a normalized fingerprint for a local checkpoint/file path so `--skip_existing`
+    detects both path switches and in-place file overwrites.
+    """
+    if not path:
+        return None
+    abs_p = os.path.abspath(str(path))
+    if os.path.isfile(abs_p):
+        st = os.stat(abs_p)
+        return {
+            "path": abs_p,
+            "size_bytes": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+        }
+    return {"path": abs_p}
+
+
+def has_any_prediction_pngs(method_out_dir: str) -> bool:
+    pred_root = os.path.join(os.path.abspath(method_out_dir), "predictions")
+    if not os.path.isdir(pred_root):
+        return False
+    for _, _, files in os.walk(pred_root):
+        for fn in files:
+            if fn.lower().endswith(".png"):
+                return True
+    return False
+
+
+_PATH_CONFIG_KEYS = frozenset(
+    {
+        "dit_checkpoint",
+        "lora_checkpoint",
+        "base_dit_path",
+        "vae_path",
+        "ckpt_path",
+        "repo_dir",
+    }
+)
+
+
+def _normalize_compat_value(key: str, val):
+    if key in _PATH_CONFIG_KEYS and isinstance(val, str) and val:
+        return os.path.abspath(val)
+    if isinstance(val, tuple):
+        return list(val)
+    return val
+
+
+def _compat_values_equal(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) <= 1e-9
+    return a == b
+
+
+def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: dict) -> None:
+    """
+    Fail-fast compatibility guard for `--skip_existing`: verifies that existing outputs under
+    `method_out_dir` were generated with an identical inference configuration (checkpoint,
+    sampling parameters, spatial protocol, manifest hash, etc.). Raises `RuntimeError` with
+    the exact list of mismatched fields instead of silently reusing stale predictions/timings.
+    """
+    abs_out = os.path.abspath(method_out_dir)
+    meta_path = os.path.join(abs_out, "run_meta.json")
+    eff_path = os.path.join(abs_out, "efficiency_summary.json")
+
+    if not os.path.isfile(meta_path):
+        if has_any_prediction_pngs(abs_out) or os.path.isfile(eff_path):
+            raise RuntimeError(
+                f"Cannot use `--skip_existing` on `{abs_out}`: existing prediction PNGs or "
+                f"`efficiency_summary.json` were found without `run_meta.json`, so configuration "
+                f"provenance cannot be verified. Use a distinct `--output_dir` / `--method_tag`, "
+                f"or re-run without `--skip_existing` to overwrite cleanly."
+            )
+        return
+
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            existing_meta = json.load(f)
+    except Exception as err:
+        raise RuntimeError(
+            f"Cannot use `--skip_existing` on `{abs_out}`: failed to parse existing `run_meta.json` ({err}). "
+            f"Re-run without `--skip_existing` to overwrite cleanly."
+        ) from err
+
+    if not isinstance(existing_meta, dict):
+        raise RuntimeError(
+            f"Cannot use `--skip_existing` on `{abs_out}`: invalid `run_meta.json` format."
+        )
+
+    existing_cfg = existing_meta.get("infer_config")
+    is_legacy = not isinstance(existing_cfg, dict)
+
+    diffs: list[str] = []
+    if not is_legacy:
+        all_keys = sorted(set(current_infer_config.keys()) | set(existing_cfg.keys()))
+        for key in all_keys:
+            old_v = _normalize_compat_value(key, existing_cfg.get(key))
+            new_v = _normalize_compat_value(key, current_infer_config.get(key))
+            if not _compat_values_equal(old_v, new_v):
+                diffs.append(f"{key}: {old_v!r} -> {new_v!r}")
+    else:
+        # Backward-compatible check against legacy `run_meta.json` files that predate `infer_config`
+        for key, new_raw in sorted(current_infer_config.items()):
+            if key not in existing_meta:
+                continue
+            old_v = _normalize_compat_value(key, existing_meta.get(key))
+            new_v = _normalize_compat_value(key, new_raw)
+            if not _compat_values_equal(old_v, new_v):
+                diffs.append(f"{key}: {old_v!r} -> {new_v!r}")
+
+    if diffs:
+        diff_str = "; ".join(diffs)
+        raise RuntimeError(
+            f"Cannot reuse existing outputs under `{abs_out}` with `--skip_existing` because the "
+            f"inference configuration changed ({diff_str}). Use a distinct `--output_dir` / "
+            f"`--method_tag`, or re-run without `--skip_existing` to overwrite cleanly."
+        )

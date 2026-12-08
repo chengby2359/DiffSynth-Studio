@@ -265,6 +265,37 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
         self.assertTrue(torch.isfinite(s1).all())
         self.assertTrue(torch.equal(s1, s2))
 
+        # P1-4: Verify `_PWCDecoder` returns `moduleSix(ten_feat)` directly (NO `+ ten_upflow`)
+        # and `_pwc_backwarp` applies the upstream `(tenMask > 0.999)` boundary validity mask.
+        from examples.wanvideo.vfi.benchmark.metrics.perceptual import _PWCDecoder, _pwc_backwarp
+
+        dec5 = _PWCDecoder(5).eval()
+        with torch.no_grad():
+            for p in dec5.moduleSix.parameters():
+                p.zero_()
+            ten1 = torch.zeros((1, 128, 4, 4), dtype=torch.float32)
+            ten2 = torch.zeros((1, 128, 4, 4), dtype=torch.float32)
+            prev = {
+                "tenFlow": torch.ones((1, 2, 2, 2), dtype=torch.float32),
+                "tenFeat": torch.zeros((1, 81 + 128 + 128 + 96 + 64 + 32, 2, 2), dtype=torch.float32),
+            }
+            out_dec5 = dec5(ten1, ten2, prev)
+            self.assertTrue(
+                torch.allclose(out_dec5["tenFlow"], torch.zeros_like(out_dec5["tenFlow"]), atol=1e-7),
+                f"Expected zero flow when moduleSix=0 (no residual + ten_upflow), got {out_dec5['tenFlow'].abs().max().item()}",
+            )
+
+            # Backwarp boundary validity mask: flow=(0.5, 0) pushes the rightmost column partially OOB (mask=0.5 <= 0.999 -> 0)
+            feat = torch.ones((1, 3, 4, 4), dtype=torch.float32) * 5.0
+            flow_shift = torch.zeros((1, 2, 4, 4), dtype=torch.float32)
+            flow_shift[:, 0, :, :] = 0.5
+            warped = _pwc_backwarp(feat, flow_shift)
+            self.assertTrue(torch.allclose(warped[:, :, :, :-1], torch.full((1, 3, 4, 3), 5.0), atol=1e-5))
+            self.assertTrue(
+                torch.allclose(warped[:, :, :, -1], torch.zeros((1, 3, 4)), atol=1e-7),
+                f"Expected partially out-of-bounds rightmost column to be masked to 0, got {warped[:, :, :, -1]}",
+            )
+
     def test_06_keyframe_separation_and_boundary_jump_detection(self):
         gt_frames = _make_moving_square_frames(17, width=128, height=80)  # 4 intervals of 4x
         key_pos = [0, 4, 8, 12, 16]
@@ -940,6 +971,205 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
                 self.assertEqual(frames_cmp[0].shape[:2], (192, 192))
             finally:
                 rdr_cmp.close()
+
+    def test_12_skip_existing_fail_fast_on_config_mismatch(self):
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            validate_skip_existing_run_meta,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seq_root = os.path.join(tmp, "xtest_mock", "test")
+            sdir = os.path.join(seq_root, "TEST01")
+            os.makedirs(sdir, exist_ok=True)
+            for idx, im in enumerate(_make_moving_square_frames(17, width=96, height=64)):
+                im.save(os.path.join(sdir, f"{idx:04d}.png"))
+
+            manifest_json = build_xtest_manifests(
+                os.path.join(tmp, "xtest_mock"),
+                os.path.join(tmp, "manifests"),
+                interp_factors=[4],
+                clip_length=17,
+            )[0]
+            infer_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "run_benchmark_infer.py")
+            out_dir = os.path.join(tmp, "bench_linear")
+
+            base_cmd = [
+                sys.executable,
+                infer_py,
+                "--offline",
+                "--manifest",
+                manifest_json,
+                "--output_dir",
+                out_dir,
+                "--method",
+                "linear",
+                "--method_tag",
+                "linear",
+                "--spatial_protocol",
+                "native_pad",
+                "--save_preview_videos",
+                "0",
+                "--device",
+                "cpu",
+            ]
+            subprocess.run(base_cmd, check=True)
+            meta_path = os.path.join(out_dir, "run_meta.json")
+            eff_path = os.path.join(out_dir, "efficiency_summary.json")
+            with open(meta_path, "r", encoding="utf-8") as f:
+                orig_meta = json.load(f)
+            with open(eff_path, "r", encoding="utf-8") as f:
+                orig_eff = json.load(f)
+
+            # 1) Mismatched spatial_protocol with `--skip_existing` MUST fail-fast and keep old metadata intact
+            rc_mismatch = subprocess.run(
+                [
+                    sys.executable,
+                    infer_py,
+                    "--offline",
+                    "--manifest",
+                    manifest_json,
+                    "--output_dir",
+                    out_dir,
+                    "--method",
+                    "linear",
+                    "--method_tag",
+                    "linear",
+                    "--spatial_protocol",
+                    "resize_crop_480p",
+                    "--height",
+                    "64",
+                    "--width",
+                    "96",
+                    "--save_preview_videos",
+                    "0",
+                    "--skip_existing",
+                    "--device",
+                    "cpu",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(rc_mismatch.returncode, 0, "Expected fail-fast exit on config mismatch!")
+            self.assertIn("spatial_protocol", rc_mismatch.stderr + rc_mismatch.stdout)
+            with open(meta_path, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), orig_meta)
+            with open(eff_path, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), orig_eff)
+
+            # 2) Direct check for `wan_vfi` 50-step -> 8-step change on legacy & modern `run_meta.json`
+            wan_dir = os.path.join(tmp, "wan_50_vs_8")
+            os.makedirs(wan_dir, exist_ok=True)
+            with open(os.path.join(wan_dir, "run_meta.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "method": "wan_vfi",
+                        "manifest_hash": "abc123",
+                        "spatial_protocol": "resize_crop_480p",
+                        "num_inference_steps": 50,
+                        "cfg_scale": 1.0,
+                    },
+                    f,
+                )
+            # Identical config passes against legacy run_meta.json
+            validate_skip_existing_run_meta(
+                wan_dir,
+                {
+                    "method": "wan_vfi",
+                    "manifest_hash": "abc123",
+                    "spatial_protocol": "resize_crop_480p",
+                    "num_inference_steps": 50,
+                    "cfg_scale": 1.0,
+                },
+            )
+            # Changing 50 -> 8 steps raises RuntimeError naming `num_inference_steps`
+            with self.assertRaises(RuntimeError) as ctx_err:
+                validate_skip_existing_run_meta(
+                    wan_dir,
+                    {
+                        "method": "wan_vfi",
+                        "manifest_hash": "abc123",
+                        "spatial_protocol": "resize_crop_480p",
+                        "num_inference_steps": 8,
+                        "cfg_scale": 1.0,
+                    },
+                )
+            self.assertIn("num_inference_steps", str(ctx_err.exception))
+
+            # 3) Orphan prediction PNGs without `run_meta.json` also fail-fast under `--skip_existing`
+            orphan_dir = os.path.join(tmp, "orphan_preds")
+            os.makedirs(os.path.join(orphan_dir, "predictions", "clip0"), exist_ok=True)
+            Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(
+                os.path.join(orphan_dir, "predictions", "clip0", "0000.png")
+            )
+            with self.assertRaises(RuntimeError):
+                validate_skip_existing_run_meta(orphan_dir, {"method": "wan_vfi"})
+
+            # 4) ExternalVFIAdapter also fails fast when `--skip_existing` config changes (e.g. spatial_protocol)
+            class _GuardAdapter(ExternalVFIAdapter):
+                method_name = "mock_guard"
+
+                def setup_model(self) -> None:
+                    pass
+
+                def interpolate_clip(self, keyframes, task):
+                    from examples.wanvideo.vfi.benchmark.run_benchmark_infer import interpolate_naive_sequence
+
+                    return interpolate_naive_sequence(keyframes, task.keyframe_positions, task.num_frames, mode="linear"), 4
+
+            mock_repo = os.path.join(tmp, "mock_repo")
+            os.makedirs(mock_repo, exist_ok=True)
+            ext_out = os.path.join(tmp, "ext_guard")
+            parser = _GuardAdapter.build_arg_parser()
+            _GuardAdapter(
+                parser.parse_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        manifest_json,
+                        "--output_dir",
+                        ext_out,
+                        "--repo_dir",
+                        mock_repo,
+                        "--spatial_protocol",
+                        "native_pad",
+                        "--save_preview_videos",
+                        "0",
+                        "--warmup_runs",
+                        "0",
+                        "--device",
+                        "cpu",
+                    ]
+                )
+            ).run()
+            with self.assertRaises(RuntimeError) as ext_err:
+                _GuardAdapter(
+                    parser.parse_args(
+                        [
+                            "--offline",
+                            "--manifest",
+                            manifest_json,
+                            "--output_dir",
+                            ext_out,
+                            "--repo_dir",
+                            mock_repo,
+                            "--spatial_protocol",
+                            "resize_crop_480p",
+                            "--height",
+                            "64",
+                            "--width",
+                            "96",
+                            "--save_preview_videos",
+                            "0",
+                            "--warmup_runs",
+                            "0",
+                            "--skip_existing",
+                            "--device",
+                            "cpu",
+                        ]
+                    )
+                ).run()
+            self.assertIn("spatial_protocol", str(ext_err.exception))
 
 
 if __name__ == "__main__":

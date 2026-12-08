@@ -234,8 +234,9 @@ def probe_video_min_frames_passthrough(
     Check whether `video_path` contains at least `required_frames` real decoded frames
     (without CFR frame duplication). Returns `(has_enough_frames, fps)`.
     """
-    reader = open_ffmpeg_passthrough_reader(video_path)
+    reader = None
     try:
+        reader = open_ffmpeg_passthrough_reader(video_path)
         meta = reader.get_meta_data()
         count = 0
         reached_eof = True
@@ -254,7 +255,11 @@ def probe_video_min_frames_passthrough(
     except Exception:
         return False, 0.0
     finally:
-        reader.close()
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
 
 
 def count_consecutive_near_duplicate_frames(

@@ -1,4 +1,5 @@
 import argparse
+import datetime
 import gc
 import glob
 import json
@@ -180,6 +181,92 @@ def _apply_wan_common_redirection(model_configs: list[ModelConfig]):
     return resolve_wan_vfi_model_configs(model_configs)
 
 
+FINAL_CHECKPOINT_META_FILENAME = "final_checkpoint.json"
+
+
+def write_final_checkpoint_metadata(
+    output_path: str,
+    final_checkpoint_name: str,
+    completed_updates: Optional[int],
+    logger_micro_steps: int,
+    max_train_steps: Optional[int],
+    gradient_accumulation_steps: int,
+    save_steps: Optional[int],
+    num_epochs: int,
+    stopped_early: bool = False,
+) -> str:
+    """
+    Atomically record the authoritative final checkpoint path & counters under
+    `<output_path>/final_checkpoint.json` so downstream evaluation and curriculum stage-2
+    scripts never guess `step-N.safetensors` from `max_train_steps * grad_accum`.
+    """
+    abs_out = os.path.abspath(output_path)
+    ckpt_path = os.path.join(abs_out, final_checkpoint_name)
+    if not os.path.isfile(ckpt_path) or os.path.getsize(ckpt_path) <= 0:
+        raise FileNotFoundError(
+            f"Cannot record final checkpoint metadata: `{ckpt_path}` is missing or empty."
+        )
+    payload = {
+        "final_checkpoint_name": final_checkpoint_name,
+        "final_checkpoint_path": ckpt_path,
+        "checkpoint_tag": os.path.splitext(final_checkpoint_name)[0],
+        "completed_updates": int(completed_updates) if completed_updates is not None else None,
+        "logger_micro_steps": int(logger_micro_steps),
+        "max_train_steps": int(max_train_steps) if max_train_steps is not None else None,
+        "gradient_accumulation_steps": int(gradient_accumulation_steps),
+        "save_steps": int(save_steps) if save_steps is not None else None,
+        "num_epochs": int(num_epochs),
+        "stopped_early": bool(stopped_early),
+        "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    meta_path = os.path.join(abs_out, FINAL_CHECKPOINT_META_FILENAME)
+    tmp_path = f"{meta_path}.tmp.{os.getpid()}"
+    os.makedirs(abs_out, exist_ok=True)
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, meta_path)
+    return meta_path
+
+
+def read_final_checkpoint_metadata(output_path: str) -> Optional[dict]:
+    meta_path = os.path.join(os.path.abspath(output_path), FINAL_CHECKPOINT_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        return None
+    with open(meta_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, dict) else None
+
+
+def resolve_final_checkpoint_path(
+    output_path: str,
+    expected_max_train_steps: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Resolve the authoritative final checkpoint `.safetensors` path from `final_checkpoint.json`.
+    Returns `None` if metadata or checkpoint file is missing, or if `expected_max_train_steps`
+    exceeds the recorded completed updates (and configured `max_train_steps`).
+    """
+    meta = read_final_checkpoint_metadata(output_path)
+    if meta is None:
+        return None
+    abs_out = os.path.abspath(output_path)
+    candidates: list[str] = []
+    if meta.get("final_checkpoint_name"):
+        candidates.append(os.path.join(abs_out, str(meta["final_checkpoint_name"])))
+    if meta.get("final_checkpoint_path"):
+        candidates.append(os.path.abspath(str(meta["final_checkpoint_path"])))
+    resolved = next((p for p in candidates if os.path.isfile(p) and os.path.getsize(p) > 0), None)
+    if resolved is None:
+        return None
+    if expected_max_train_steps is not None:
+        rec_updates = meta.get("completed_updates")
+        rec_max = meta.get("max_train_steps")
+        if rec_updates is not None and int(rec_updates) < int(expected_max_train_steps):
+            if rec_max is None or int(rec_max) < int(expected_max_train_steps):
+                return None
+    return resolved
+
+
 def summarize_vfi_step_budget(
     dataset_len: int,
     num_epochs: int,
@@ -189,8 +276,9 @@ def summarize_vfi_step_budget(
 ) -> dict:
     """
     Compute exact optimizer-update vs ModelLogger micro-step vs clip-exposure budget.
-    Note: `train_vfi.py --max_train_steps` counts optimizer updates (1 per `grad_accum` micro-steps),
-    whereas `ModelLogger` checkpoint tags `step-N.safetensors` count per-rank micro-steps (`N = updates * grad_accum`).
+    Note: `train_vfi.py --max_train_steps` counts optimizer updates, whereas `ModelLogger`
+    checkpoint tags `step-N.safetensors` count per-rank micro-steps. Accounts for Accelerate's
+    end-of-epoch gradient sync (`sync_with_dataloader=True`) when `micro_per_epoch % grad_accum != 0`.
     """
     ws = max(1, int(world_size))
     ga = max(1, int(grad_accum))
@@ -198,19 +286,26 @@ def summarize_vfi_step_budget(
     ds_len = max(0, int(dataset_len))
     ebs = ws * ga
     micro_per_epoch = math.ceil(ds_len / ws) if ds_len > 0 else 0
+    updates_per_epoch = math.ceil(micro_per_epoch / ga) if micro_per_epoch > 0 else 0
     max_total_micro = micro_per_epoch * epochs
-    max_possible_updates = max_total_micro // ga
+    max_possible_updates = updates_per_epoch * epochs
     if max_train_steps is not None:
         target_updates = max(0, int(max_train_steps))
         truncated = max_possible_updates < target_updates
         actual_updates = min(target_updates, max_possible_updates)
-        expected_logger_step = min(target_updates * ga, max_total_micro)
     else:
         target_updates = max_possible_updates
         truncated = False
         actual_updates = max_possible_updates
-        expected_logger_step = max_total_micro
-    total_exposures = actual_updates * ebs
+
+    if actual_updates <= 0 or updates_per_epoch <= 0:
+        expected_logger_step = 0
+    else:
+        full_epochs = (actual_updates - 1) // updates_per_epoch
+        rem_updates = actual_updates - full_epochs * updates_per_epoch
+        expected_logger_step = full_epochs * micro_per_epoch + min(rem_updates * ga, micro_per_epoch)
+
+    total_exposures = expected_logger_step * ws
     effective_epochs = (float(total_exposures) / float(ds_len)) if ds_len > 0 else 0.0
     return {
         "dataset_len": ds_len,
@@ -219,6 +314,7 @@ def summarize_vfi_step_budget(
         "grad_accum": ga,
         "effective_batch_size": ebs,
         "micro_steps_per_epoch": micro_per_epoch,
+        "updates_per_epoch": updates_per_epoch,
         "max_possible_updates": max_possible_updates,
         "target_updates": target_updates,
         "actual_updates": actual_updates,
@@ -633,7 +729,27 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
 
     use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
     if args.max_train_steps is None and not use_weights:
-        return launch_training_task(accelerator, dataset, model, model_logger, args=args)
+        res = launch_training_task(accelerator, dataset, model, model_logger, args=args)
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process and model_logger.num_steps > 0:
+            final_name = (
+                f"step-{model_logger.num_steps}.safetensors"
+                if args.save_steps is not None
+                else f"epoch-{args.num_epochs - 1}.safetensors"
+            )
+            meta_path = write_final_checkpoint_metadata(
+                output_path=args.output_path,
+                final_checkpoint_name=final_name,
+                completed_updates=None,
+                logger_micro_steps=model_logger.num_steps,
+                max_train_steps=args.max_train_steps,
+                gradient_accumulation_steps=args.gradient_accumulation_steps,
+                save_steps=args.save_steps,
+                num_epochs=args.num_epochs,
+                stopped_early=False,
+            )
+            print(f"[VFI Checkpoint] Recorded final checkpoint `{final_name}` in `{meta_path}`.")
+        return res
 
     if accelerator.is_main_process:
         save_training_args(args)
@@ -680,6 +796,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     initialize_deepspeed_gradient_checkpointing(accelerator)
     completed_updates = 0
     stopped_early = False
+    last_saved_name: Optional[str] = None
     for epoch_id in range(args.num_epochs):
         for data in tqdm(dataloader, desc=f"Epoch {epoch_id}", disable=not accelerator.is_local_main_process):
             with accelerator.accumulate(model):
@@ -693,6 +810,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                     completed_updates += 1
                 optimizer.zero_grad()
                 model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
+                if args.save_steps is not None and model_logger.num_steps % args.save_steps == 0:
+                    last_saved_name = f"step-{model_logger.num_steps}.safetensors"
             if args.max_train_steps is not None and completed_updates >= args.max_train_steps:
                 stopped_early = True
                 break
@@ -700,10 +819,38 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             break
         if args.save_steps is None:
             model_logger.on_epoch_end(accelerator, model, epoch_id)
+            last_saved_name = f"epoch-{epoch_id}.safetensors"
 
-    if stopped_early and (args.save_steps is None or model_logger.num_steps % args.save_steps != 0):
-        model_logger.save_model(accelerator, model, f"step-{model_logger.num_steps}.safetensors")
-    model_logger.on_training_end(accelerator, model, args.save_steps)
+    if args.save_steps is None:
+        if model_logger.num_steps > 0 and (stopped_early or last_saved_name is None):
+            final_name = f"step-{model_logger.num_steps}.safetensors"
+            model_logger.save_model(accelerator, model, final_name)
+            last_saved_name = final_name
+        model_logger.on_training_end(accelerator, model, args.save_steps)
+    else:
+        # `ModelLogger.on_training_end` saves `step-{num_steps}.safetensors` once when
+        # `num_steps % save_steps != 0`, avoiding duplicate saves on early stop.
+        model_logger.on_training_end(accelerator, model, args.save_steps)
+        if model_logger.num_steps > 0:
+            last_saved_name = f"step-{model_logger.num_steps}.safetensors"
+
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process and last_saved_name is not None:
+        meta_path = write_final_checkpoint_metadata(
+            output_path=args.output_path,
+            final_checkpoint_name=last_saved_name,
+            completed_updates=completed_updates,
+            logger_micro_steps=model_logger.num_steps,
+            max_train_steps=args.max_train_steps,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            save_steps=args.save_steps,
+            num_epochs=args.num_epochs,
+            stopped_early=stopped_early,
+        )
+        print(
+            f"[VFI Checkpoint] Recorded final checkpoint `{last_saved_name}` "
+            f"(updates={completed_updates}, micro_steps={model_logger.num_steps}) in `{meta_path}`."
+        )
 
 
 def wan_vfi_parser():

@@ -999,7 +999,7 @@ def process_single_low_fps_video(
         flush=True,
     )
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
-    if args.save_inputs and not _is_nonempty_file(low_out_path):
+    if args.save_inputs and (not args.skip_existing or not _is_nonempty_file(low_out_path)):
         save_video_silent(effective_low_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
     if args.save_side_by_side:
         cmp_frames = build_side_by_side_frames(effective_low_frames, pred_frames, vfi_stride=args.vfi_stride)
@@ -1127,9 +1127,9 @@ def process_single_gt_video(
 
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_inputs:
-        if not _is_nonempty_file(low_out_path):
+        if not args.skip_existing or not _is_nonempty_file(low_out_path):
             save_video_silent(low_fps_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
-        if not _is_nonempty_file(gt_out_path):
+        if not args.skip_existing or not _is_nonempty_file(gt_out_path):
             save_video_silent(gt_frames, gt_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_side_by_side:
         cmp_frames = build_side_by_side_frames(

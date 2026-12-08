@@ -8,11 +8,11 @@ set -euo pipefail
 #   - Backbone: Wan2.2-TI2V-5B (100ch, use_mask=True, latent_first, Wan2.2_VAE 4x16x16)
 #               [also supports BACKBONE=1.3b for optional cross-backbone checks]
 #   - Dataset:  curated_ablation_50k.jsonl (50k window-pinned, shot-cut-free, 60% Hard+Ext)
-#   - Budget:   MAX_TRAIN_STEPS=2000 optimizer updates (EBS=32 -> 64k clips / 1.28 epochs)
-#               -> ModelLogger final checkpoint: step-8000.safetensors (save_steps=2000)
+#   - Budget:   MAX_TRAIN_STEPS=2000 optimizer updates (EBS=32 -> ~64k clips / ~1.28 epochs)
+#               -> Authoritative final checkpoint recorded in `<out_dir>/final_checkpoint.json`
 #   - Methods:  1) repeat   2) pre_interp(rife)   3) framewise  (8x A100 sequential, ~25-34h)
-#   - Eval:     DAVIS-480p @ step-4000 & step-8000 + optional CROSS_MANIFEST_JSON (e.g.
-#               SNU-FILM Hard/Extreme or X-Test) @ step-8000, merged into unified leaderboards.
+#   - Eval:     DAVIS-480p @ step-4000 & final + optional CROSS_MANIFEST_JSON (e.g.
+#               SNU-FILM Hard/Extreme or X-Test) @ final, merged into unified leaderboards.
 #
 # Supported STAGE values:
 #   - STAGE=run_all          (default) Run repeat -> pre_interp(rife) -> framewise + eval all
@@ -65,11 +65,12 @@ NUM_STEPS="${NUM_STEPS:-50}"
 CFG_SCALE="${CFG_SCALE:-1.0}"
 SKIP_EXISTING_EVAL="${SKIP_EXISTING_EVAL:-1}"
 ENABLE_EVAL="${ENABLE_EVAL:-1}"
+ALLOW_MISSING_CKPT="${ALLOW_MISSING_CKPT:-0}"
 
 FINAL_LOGGER_STEP=$((MAX_TRAIN_STEPS * GRADIENT_ACCUMULATION_STEPS))
 MID_LOGGER_STEP=$((FINAL_LOGGER_STEP / 2))
-EVAL_STEPS="${EVAL_STEPS:-${MID_LOGGER_STEP},${FINAL_LOGGER_STEP}}"
-CROSS_EVAL_STEPS="${CROSS_EVAL_STEPS:-${FINAL_LOGGER_STEP}}"
+EVAL_STEPS="${EVAL_STEPS:-${MID_LOGGER_STEP},final}"
+CROSS_EVAL_STEPS="${CROSS_EVAL_STEPS:-final}"
 
 case "${BACKBONE,,}" in
   5b|wan2.2|wan2.2-5b|ti2v-5b|wan2.2-ti2v-5b)
@@ -91,6 +92,53 @@ log_timing() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S')"
   echo "[${ts}] ${msg}" | tee -a "${TIMING_LOG}"
+}
+
+resolve_method_final_ckpt() {
+  local out_dir="$1"
+  python -c "
+import json, os, sys
+out_dir = os.path.abspath(sys.argv[1])
+expected_updates = int(sys.argv[2]) if sys.argv[2] else None
+legacy_step = sys.argv[3]
+meta_path = os.path.join(out_dir, 'final_checkpoint.json')
+if os.path.isfile(meta_path):
+    try:
+        with open(meta_path, 'r', encoding='utf-8') as f:
+            meta = json.load(f)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(meta, dict):
+        sys.exit(1)
+    cands = []
+    if meta.get('final_checkpoint_name'):
+        cands.append(os.path.join(out_dir, str(meta['final_checkpoint_name'])))
+    if meta.get('final_checkpoint_path'):
+        cands.append(os.path.abspath(str(meta['final_checkpoint_path'])))
+    resolved = next((p for p in cands if os.path.isfile(p) and os.path.getsize(p) > 0), None)
+    if resolved is None:
+        sys.exit(1)
+    if expected_updates is not None:
+        rec_u = meta.get('completed_updates')
+        rec_m = meta.get('max_train_steps')
+        if rec_u is not None and int(rec_u) < expected_updates:
+            if rec_m is None or int(rec_m) < expected_updates:
+                sys.exit(1)
+    print(resolved)
+    sys.exit(0)
+legacy_path = os.path.join(out_dir, f'step-{legacy_step}.safetensors')
+if os.path.isfile(legacy_path) and os.path.getsize(legacy_path) > 0:
+    print(legacy_path)
+    sys.exit(0)
+sys.exit(1)
+" "${out_dir}" "${MAX_TRAIN_STEPS}" "${FINAL_LOGGER_STEP}"
+}
+
+ckpt_tag_from_path() {
+  local ckpt_path="$1"
+  local stem
+  stem="$(basename "${ckpt_path}" .safetensors)"
+  echo "${stem//-/}"
 }
 
 preflight_check() {
@@ -122,8 +170,12 @@ eval_checkpoint_on_manifest() {
   local pre_mode="$5"
 
   if [[ ! -f "${ckpt_path}" ]]; then
-    echo "[Eval] Skipping missing checkpoint: ${ckpt_path}"
-    return 0
+    if [[ "${ALLOW_MISSING_CKPT}" == "1" ]]; then
+      echo "[Eval] Skipping missing checkpoint (ALLOW_MISSING_CKPT=1): ${ckpt_path}"
+      return 0
+    fi
+    echo "[Error] Required checkpoint missing for evaluation: ${ckpt_path}" >&2
+    return 1
   fi
   if [[ -z "${manifest}" || ! -f "${manifest}" ]]; then
     echo "[Eval] Skipping unavailable manifest: '${manifest}'"
@@ -163,6 +215,16 @@ eval_checkpoint_on_manifest() {
   log_timing "EVAL DONE  | tag=${method_tag} | manifest=$(basename "${manifest}") | elapsed=${dt}s"
 }
 
+resolve_eval_step_ckpt() {
+  local out_dir="$1"
+  local token="$2"
+  if [[ "${token,,}" == "final" ]]; then
+    resolve_method_final_ckpt "${out_dir}"
+  else
+    echo "${out_dir}/step-${token}.safetensors"
+  fi
+}
+
 eval_method_checkpoints() {
   local method_key="$1"
   local cond_mode="$2"
@@ -173,13 +235,24 @@ eval_method_checkpoints() {
     return 0
   fi
 
+  local ckpt_path ckpt_tag
   IFS=',' read -r -a PRIMARY_STEPS <<< "${EVAL_STEPS}"
   for st in "${PRIMARY_STEPS[@]}"; do
     st="$(echo "${st}" | xargs)"
     [[ -z "${st}" ]] && continue
+    ckpt_path="$(resolve_eval_step_ckpt "${out_dir}" "${st}" || true)"
+    if [[ -z "${ckpt_path}" ]]; then
+      if [[ "${ALLOW_MISSING_CKPT}" == "1" ]]; then
+        echo "[Eval] Skipping missing '${st}' checkpoint under ${out_dir} (ALLOW_MISSING_CKPT=1)."
+        continue
+      fi
+      echo "[Error] Failed to resolve required '${st}' checkpoint under ${out_dir} (check final_checkpoint.json)." >&2
+      return 1
+    fi
+    ckpt_tag="$(ckpt_tag_from_path "${ckpt_path}")"
     eval_checkpoint_on_manifest \
-      "${out_dir}/step-${st}.safetensors" \
-      "${TAG_PREFIX}_${method_key}_step${st}" \
+      "${ckpt_path}" \
+      "${TAG_PREFIX}_${method_key}_${ckpt_tag}" \
       "${MANIFEST_JSON}" \
       "${cond_mode}" \
       "${pre_mode}"
@@ -190,9 +263,19 @@ eval_method_checkpoints() {
     for st in "${CROSS_STEPS[@]}"; do
       st="$(echo "${st}" | xargs)"
       [[ -z "${st}" ]] && continue
+      ckpt_path="$(resolve_eval_step_ckpt "${out_dir}" "${st}" || true)"
+      if [[ -z "${ckpt_path}" ]]; then
+        if [[ "${ALLOW_MISSING_CKPT}" == "1" ]]; then
+          echo "[Eval] Skipping missing '${st}' checkpoint under ${out_dir} for cross-manifest (ALLOW_MISSING_CKPT=1)."
+          continue
+        fi
+        echo "[Error] Failed to resolve required '${st}' checkpoint under ${out_dir} for cross-manifest." >&2
+        return 1
+      fi
+      ckpt_tag="$(ckpt_tag_from_path "${ckpt_path}")"
       eval_checkpoint_on_manifest \
-        "${out_dir}/step-${st}.safetensors" \
-        "${TAG_PREFIX}_${method_key}_step${st}" \
+        "${ckpt_path}" \
+        "${TAG_PREFIX}_${method_key}_${ckpt_tag}" \
         "${CROSS_MANIFEST_JSON}" \
         "${cond_mode}" \
         "${pre_mode}"
@@ -205,20 +288,21 @@ run_one_method() {
   local cond_mode="$2"
   local pre_mode="$3"
   local out_dir="${EXP_ROOT}/${method_key}"
-  local final_ckpt="${out_dir}/step-${FINAL_LOGGER_STEP}.safetensors"
+  local final_ckpt
+  final_ckpt="$(resolve_method_final_ckpt "${out_dir}" || true)"
 
   echo "======================================================================"
   echo "[BaselineSel] Method=${method_key} | Backbone=${BACKBONE} | Cond=${cond_mode} (${pre_mode})"
-  echo "              Budget: ${MAX_TRAIN_STEPS} updates -> step-${FINAL_LOGGER_STEP}.safetensors"
+  echo "              Budget: ${MAX_TRAIN_STEPS} updates (nominal ~step-${FINAL_LOGGER_STEP}, authoritative via final_checkpoint.json)"
   echo "              Output: ${out_dir}"
   echo "======================================================================"
 
-  if [[ -f "${final_ckpt}" ]]; then
+  if [[ -n "${final_ckpt}" && -f "${final_ckpt}" ]]; then
     log_timing "TRAIN SKIP | method=${method_key} | found existing ${final_ckpt}"
   else
     local t0 t1 dt
     t0="$(date +%s)"
-    log_timing "TRAIN START | method=${method_key} | backbone=${BACKBONE} | updates=${MAX_TRAIN_STEPS} (step-${FINAL_LOGGER_STEP})"
+    log_timing "TRAIN START | method=${method_key} | backbone=${BACKBONE} | updates=${MAX_TRAIN_STEPS}"
 
     BACKBONE="${BACKBONE}" \
     OFFLINE="${OFFLINE}" \
@@ -243,7 +327,12 @@ run_one_method() {
 
     t1="$(date +%s)"
     dt=$((t1 - t0))
-    log_timing "TRAIN DONE  | method=${method_key} | elapsed=${dt}s ($((dt / 60)) min)"
+    final_ckpt="$(resolve_method_final_ckpt "${out_dir}" || true)"
+    if [[ -z "${final_ckpt}" || ! -f "${final_ckpt}" ]]; then
+      echo "[Error] Training finished for '${method_key}', but no valid final checkpoint was found in '${out_dir}/final_checkpoint.json'." >&2
+      exit 1
+    fi
+    log_timing "TRAIN DONE  | method=${method_key} | final_ckpt=$(basename "${final_ckpt}") | elapsed=${dt}s ($((dt / 60)) min)"
   fi
 
   eval_method_checkpoints "${method_key}" "${cond_mode}" "${pre_mode}"

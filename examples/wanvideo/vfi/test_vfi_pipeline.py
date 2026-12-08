@@ -82,6 +82,10 @@ from infer_vfi import (
     unpad_frames,
 )
 from train_vfi import (
+    FINAL_CHECKPOINT_META_FILENAME,
+    launch_vfi_training_task,
+    read_final_checkpoint_metadata,
+    resolve_final_checkpoint_path,
     resolve_wan_vfi_model_configs,
     resolve_wan_vfi_tokenizer_config,
     summarize_vfi_step_budget,
@@ -973,7 +977,7 @@ def test_offline_wan_asset_resolution_and_step_budget_check():
         dataset_len=50000, num_epochs=1, max_train_steps=2000, grad_accum=4, world_size=8
     )
     assert b_trunc["truncated"] is True
-    assert b_trunc["max_possible_updates"] == 1562
+    assert b_trunc["max_possible_updates"] == 1563
     assert b_trunc["expected_logger_step"] == 6250
 
     b_ok = summarize_vfi_step_budget(
@@ -981,9 +985,9 @@ def test_offline_wan_asset_resolution_and_step_budget_check():
     )
     assert b_ok["truncated"] is False
     assert b_ok["actual_updates"] == 2000
-    assert b_ok["expected_logger_step"] == 8000
-    assert b_ok["total_clip_exposures"] == 64000
-    assert abs(b_ok["effective_epochs"] - 1.28) < 1e-6
+    assert b_ok["expected_logger_step"] == 7998
+    assert b_ok["total_clip_exposures"] == 63984
+    assert abs(b_ok["effective_epochs"] - (63984.0 / 50000.0)) < 1e-6
     print("  -> Passed!")
 
 
@@ -1141,6 +1145,230 @@ def test_passthrough_video_io_no_cfr_duplicates():
     print("  -> Passed!")
 
 
+def test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe():
+    print("[Test 11] Verifying P1-1 final_checkpoint.json (no duplicate save), P2-5 infer refresh, P2-8 WanModel.forward & P2-9 corrupt probe...")
+    import json
+    from types import SimpleNamespace
+    import accelerate
+    import imageio
+    from diffsynth.diffusion.logger import ModelLogger
+    from diffsynth.models.wan_video_dit import WanModel
+    from diffsynth.pipelines.wan_video import model_fn_wan_video
+    from examples.wanvideo.vfi.benchmark.prepare_manifests import build_openvidhd_val_manifests
+    from examples.wanvideo.vfi.video_io import probe_video_min_frames_passthrough
+    from infer_vfi import process_single_gt_video, process_single_low_fps_video
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1) P1-1 / P1-2: Accelerate epoch-remainder flush stops at micro-step 18 (not 20),
+        #    saves `step-18.safetensors` ONCE (no duplicate save), and records `final_checkpoint.json`.
+        class _TinyDataset(torch.utils.data.Dataset):
+            load_from_cache = False
+
+            def __len__(self):
+                return 10  # 10 % 4 == 2 -> 3 updates in epoch 0, +2 updates (8 micro) in epoch 1 -> micro 18
+
+            def __getitem__(self, idx):
+                return torch.ones(4, dtype=torch.float32) * float(idx + 1)
+
+        class _TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 2)
+
+            def trainable_modules(self):
+                return self.parameters()
+
+            def export_trainable_state_dict(self, state_dict, remove_prefix=None):
+                return state_dict
+
+            def forward(self, x):
+                return (self.lin(x) ** 2).mean()
+
+        class _SpyModelLogger(ModelLogger):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.saved_names: list[str] = []
+
+            def save_model(self, accelerator, model, file_name):
+                self.saved_names.append(file_name)
+                return super().save_model(accelerator, model, file_name)
+
+        train_out = os.path.join(tmpdir, "train_early_stop")
+        acc = accelerate.Accelerator(gradient_accumulation_steps=4, cpu=True)
+        spy_logger = _SpyModelLogger(train_out)
+        train_args = SimpleNamespace(
+            output_path=train_out,
+            num_epochs=3,
+            max_train_steps=5,
+            gradient_accumulation_steps=4,
+            save_steps=4,
+            learning_rate=1e-3,
+            weight_decay=0.0,
+            warm_up_steps=1,
+            customized_optimizer=None,
+            dataset_num_workers=0,
+            enable_model_cpu_offload=False,
+            enable_optimizer_cpu_offload=False,
+            cpu_offload_split_threshold=None,
+            use_manifest_weights=False,
+        )
+        launch_vfi_training_task(acc, _TinyDataset(), _TinyModel(), spy_logger, args=train_args)
+
+        assert spy_logger.num_steps == 18, f"Expected early stop at micro-step 18, got {spy_logger.num_steps}"
+        assert spy_logger.saved_names.count("step-18.safetensors") == 1, (
+            f"Expected `step-18.safetensors` to be saved exactly once, got {spy_logger.saved_names}"
+        )
+        meta = read_final_checkpoint_metadata(train_out)
+        assert meta is not None, f"Missing {FINAL_CHECKPOINT_META_FILENAME}"
+        assert meta["final_checkpoint_name"] == "step-18.safetensors"
+        assert meta["completed_updates"] == 5
+        assert meta["logger_micro_steps"] == 18
+        assert meta["stopped_early"] is True
+        resolved_ok = resolve_final_checkpoint_path(train_out, expected_max_train_steps=5)
+        assert resolved_ok is not None and resolved_ok.endswith("step-18.safetensors")
+        assert resolve_final_checkpoint_path(train_out, expected_max_train_steps=6) is None
+
+        # 2) P2-5: `infer_vfi` refreshes `input_low` & `gt` when `skip_existing=False`, preserves when `True`
+        src_frames = [np.full((64, 64, 3), [30 + i * 10, 40, 50], dtype=np.uint8) for i in range(9)]
+        src_mp4 = os.path.join(tmpdir, "src_gt.mp4")
+        imageio.mimwrite(src_mp4, src_frames, fps=16, quality=10)
+
+        class _StubPipe:
+            def __call__(self, **kwargs):
+                vfi_vid = kwargs["vfi_video"]
+                stride = int(kwargs.get("vfi_stride", 4))
+                nf = (len(vfi_vid) - 1) * stride + 1
+                h, w = int(kwargs["height"]), int(kwargs["width"])
+                return [Image.fromarray(np.full((h, w, 3), 120, dtype=np.uint8)) for _ in range(nf)]
+
+        infer_out = os.path.join(tmpdir, "infer_refresh")
+        paths_s1 = build_output_paths(infer_out, "src_gt", "step-1000")
+        stale_short = [Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8)) for _ in range(2)]
+        save_video_silent(stale_short, paths_s1["input_low"], fps=4.0, quality=7)
+        save_video_silent(stale_short, paths_s1["gt"], fps=16.0, quality=7)
+
+        common_infer_args = SimpleNamespace(
+            gt_video=src_mp4,
+            vfi_stride=4,
+            vfi_spatial_divisor=16,
+            spatial_mode="pad",
+            height=64,
+            width=64,
+            first_clip_only=False,
+            num_gt_frames=None,
+            num_low_frames=None,
+            chunk_low_frames=17,
+            replace_keyframes=False,
+            output_fps=None,
+            video_quality=7,
+            save_inputs=True,
+            save_side_by_side=False,
+            skip_existing=False,
+            prompt="test",
+            negative_prompt="",
+            cfg_scale=1.0,
+            num_inference_steps=1,
+            sigma_shift=5.0,
+            seed=0,
+            vfi_channel_order="latent_first",
+            vfi_cond_mode="repeat",
+            vfi_pre_interp_mode="linear",
+            vfi_use_mask=True,
+            tiled=False,
+            tile_size_h=30,
+            tile_size_w=52,
+            tile_stride_h=15,
+            tile_stride_w=26,
+            device="cpu",
+            warmup_runs=0,
+        )
+        # Active re-run (`skip_existing=False`) MUST overwrite stale 2-frame `input_low` (3f) & `gt` (9f)
+        process_single_gt_video(_StubPipe(), src_mp4, infer_out, "src_gt", "step-1000", common_infer_args, "[T]", False)
+        low_after_gt = [f for f in imageio.get_reader(paths_s1["input_low"])]
+        gt_after_gt = [f for f in imageio.get_reader(paths_s1["gt"])]
+        assert len(low_after_gt) == 3, f"Expected refreshed 3-frame input_low, got {len(low_after_gt)}"
+        assert len(gt_after_gt) == 9, f"Expected refreshed 9-frame gt, got {len(gt_after_gt)}"
+
+        # Low-FPS mode active re-run (`skip_existing=False`) also overwrites stale 2-frame `input_low` (9f)
+        low_out = os.path.join(tmpdir, "infer_refresh_low")
+        paths_low = build_output_paths(low_out, "src_gt", "step-1000")
+        save_video_silent(stale_short, paths_low["input_low"], fps=16.0, quality=7)
+        low_args = SimpleNamespace(**vars(common_infer_args))
+        low_args.gt_video = None
+        process_single_low_fps_video(_StubPipe(), src_mp4, low_out, "src_gt", "step-1000", low_args, "[T]", False)
+        low_after_low = [f for f in imageio.get_reader(paths_low["input_low"])]
+        assert len(low_after_low) == 9, f"Expected refreshed 9-frame low-fps input_low, got {len(low_after_low)}"
+
+        # With `skip_existing=True` on a new checkpoint tag, existing `input_low` is preserved
+        save_video_silent(stale_short, paths_low["input_low"], fps=16.0, quality=7)
+        low_args.skip_existing = True
+        process_single_low_fps_video(_StubPipe(), src_mp4, low_out, "src_gt", "step-2000", low_args, "[T]", False)
+        low_preserved = [f for f in imageio.get_reader(paths_low["input_low"])]
+        assert len(low_preserved) == 2, f"Expected preserved 2-frame input_low when skip_existing=True, got {len(low_preserved)}"
+
+        # 3) P2-8: Direct `WanModel.forward(x, timestep, context, y=y)` works for VFI and matches `model_fn_wan_video`
+        torch.manual_seed(0)
+        mini_dit = WanModel(
+            dim=48,
+            in_dim=36,
+            ffn_dim=96,
+            out_dim=16,
+            text_dim=32,
+            freq_dim=16,
+            eps=1e-6,
+            patch_size=(1, 2, 2),
+            num_heads=2,
+            num_layers=1,
+            has_image_input=False,
+            require_vae_embedding=True,
+            require_clip_embedding=False,
+        ).eval()
+        x_lat = torch.randn(1, 16, 5, 4, 4)
+        y_cond = torch.randn(1, 20, 5, 4, 4)
+        ts = torch.tensor([500.0])
+        ctx = torch.randn(1, 6, 32)
+        with torch.no_grad():
+            out_direct = mini_dit(x_lat, ts, ctx, y=y_cond)
+            out_pipe = model_fn_wan_video(dit=mini_dit, latents=x_lat, timestep=ts, context=ctx, y=y_cond)
+        assert out_direct.shape == (1, 16, 5, 4, 4), f"Unexpected WanModel.forward output shape: {out_direct.shape}"
+        assert torch.allclose(out_direct, out_pipe, atol=1e-5), "WanModel.forward diverged from model_fn_wan_video!"
+
+        # 4) P2-9: Corrupt/unopenable MP4 returns `(False, 0.0)` and does NOT abort OpenVidHD-Val manifest building
+        vdir = os.path.join(tmpdir, "mixed_videos")
+        os.makedirs(vdir, exist_ok=True)
+        bad_empty = os.path.join(vdir, "00_empty.mp4")
+        open(bad_empty, "wb").close()
+        bad_garbage = os.path.join(vdir, "01_corrupt.mp4")
+        with open(bad_garbage, "wb") as f:
+            f.write(b"not a valid mp4 container at all" * 10)
+        good_mp4 = os.path.join(vdir, "02_valid.mp4")
+        imageio.mimwrite(
+            good_mp4,
+            [np.full((64, 64, 3), i * 10, dtype=np.uint8) for i in range(18)],
+            fps=24,
+            quality=10,
+        )
+        assert probe_video_min_frames_passthrough(bad_empty, required_frames=17) == (False, 0.0)
+        assert probe_video_min_frames_passthrough(bad_garbage, required_frames=17) == (False, 0.0)
+        ok_good, fps_good = probe_video_min_frames_passthrough(good_mp4, required_frames=17)
+        assert ok_good is True and fps_good > 0.0
+
+        man_out = os.path.join(tmpdir, "val_manifests")
+        val_paths = build_openvidhd_val_manifests(
+            videos_dir=vdir,
+            output_dir=man_out,
+            interp_factors=[4],
+            num_videos=5,
+            clip_length=17,
+            seed=0,
+        )
+        assert len(val_paths) == 1
+        with open(val_paths[0], "r", encoding="utf-8") as f:
+            val_data = json.load(f)
+        assert len(val_data["clips"]) == 1 and val_data["clips"][0]["source_video_path"].endswith("02_valid.mp4")
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -1152,4 +1380,5 @@ if __name__ == "__main__":
     test_atomic_save_skip_existing_and_chunk_count()
     test_offline_wan_asset_resolution_and_step_budget_check()
     test_passthrough_video_io_no_cfr_duplicates()
+    test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe()
     print("\nAll VFI 480p (Wan2.1 36/32ch & Wan2.2-TI2V-5B 100/96ch), condition modes & multi-GPU tests passed!")

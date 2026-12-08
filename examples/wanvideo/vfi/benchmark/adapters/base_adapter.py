@@ -31,12 +31,15 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     BenchmarkClipTask,
     BenchmarkManifest,
     apply_eval_spatial_protocol,
+    build_path_fingerprint,
     enable_offline_environment,
     extract_input_keyframes,
     has_complete_prediction_pngs,
     is_offline_mode,
     load_task_raw_gt_frames,
     save_prediction_frames_png,
+    validate_skip_existing_run_meta,
+    write_json_atomic,
 )
 from examples.wanvideo.vfi.benchmark.render_previews import (
     build_side_by_side_frames,
@@ -231,16 +234,87 @@ class ExternalVFIAdapter(ABC):
     ) -> tuple[list[Image.Image], int]:
         """Return `(full_predicted_frames_of_length_task.num_frames, total_nfe)`."""
 
+    def _build_infer_compat_config(self, manifest: BenchmarkManifest) -> dict:
+        excluded = {
+            "manifest",
+            "output_dir",
+            "method_tag",
+            "offline",
+            "warmup_runs",
+            "max_clips",
+            "skip_existing",
+            "save_preview_videos",
+            "preview_fps",
+            "device",
+            "height",
+            "width",
+            "repo_dir",
+            "ckpt_path",
+            "spatial_protocol",
+            "cli_template",
+        }
+        custom_args = {
+            k: v
+            for k, v in sorted(vars(self.args).items())
+            if k not in excluded
+        }
+        return {
+            "method": self.method_name,
+            "manifest_hash": manifest.manifest_hash,
+            "spatial_protocol": self.args.spatial_protocol,
+            "target_480p_size": (
+                f"{self.args.width}x{self.args.height}"
+                if self.args.spatial_protocol == "resize_crop_480p"
+                else "native"
+            ),
+            "repo_dir": self.repo_dir,
+            "ckpt_path": os.path.abspath(self.args.ckpt_path) if self.args.ckpt_path else None,
+            "ckpt_path_fp": build_path_fingerprint(self.args.ckpt_path),
+            "cli_template": self.args.cli_template,
+            "custom_args": custom_args,
+        }
+
     def run(self) -> None:
         manifest = BenchmarkManifest.load(self.args.manifest)
         clips = manifest.clips[: self.args.max_clips] if self.args.max_clips is not None else manifest.clips
         abs_out = os.path.abspath(self.args.output_dir)
+        method_tag = self.args.method_tag or self.method_name
+        infer_config = self._build_infer_compat_config(manifest)
+
+        if self.args.skip_existing:
+            validate_skip_existing_run_meta(abs_out, infer_config)
+
         os.makedirs(abs_out, exist_ok=True)
+        run_meta_path = os.path.join(abs_out, "run_meta.json")
+        if (not self.args.skip_existing) or (not os.path.isfile(run_meta_path)):
+            write_json_atomic(
+                run_meta_path,
+                {
+                    "status": "running",
+                    "method": self.method_name,
+                    "method_tag": method_tag,
+                    "repo_dir": self.repo_dir,
+                    "ckpt_path": self.args.ckpt_path,
+                    "manifest_name": manifest.name,
+                    "manifest_hash": manifest.manifest_hash,
+                    "dataset": manifest.dataset,
+                    "subset": manifest.subset,
+                    "interp_factor": manifest.interp_factor,
+                    "spatial_protocol": self.args.spatial_protocol,
+                    "target_480p_size": infer_config["target_480p_size"],
+                    "offline": is_offline_mode(self.args.offline),
+                    "infer_config": infer_config,
+                    "num_total_clips": len(clips),
+                    "num_failed_clips": 0,
+                    "failed_clips": [],
+                    "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                },
+            )
+
         save_preview_limit = int(getattr(self.args, "save_preview_videos", 0))
         preview_fps_override = getattr(self.args, "preview_fps", None)
         if save_preview_limit != 0:
             os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
-        method_tag = self.args.method_tag or self.method_name
 
         profiler = TaskEfficiencyProfiler(device=self.args.device)
         failures: list[dict] = []
@@ -324,6 +398,7 @@ class ExternalVFIAdapter(ABC):
             merge_existing=self.args.skip_existing,
         )
         run_meta = {
+            "status": "completed" if len(failures) == 0 else "completed_with_failures",
             "method": self.method_name,
             "method_tag": method_tag,
             "repo_dir": self.repo_dir,
@@ -334,14 +409,15 @@ class ExternalVFIAdapter(ABC):
             "subset": manifest.subset,
             "interp_factor": manifest.interp_factor,
             "spatial_protocol": self.args.spatial_protocol,
+            "target_480p_size": infer_config["target_480p_size"],
             "offline": is_offline_mode(self.args.offline),
+            "infer_config": infer_config,
             "num_total_clips": len(clips),
             "num_failed_clips": len(failures),
             "failed_clips": failures,
             "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
-        with open(os.path.join(abs_out, "run_meta.json"), "w", encoding="utf-8") as f:
-            json.dump(run_meta, f, indent=2, ensure_ascii=False)
+        write_json_atomic(os.path.join(abs_out, "run_meta.json"), run_meta)
         if self.args.skip_existing and not profiler.records and had_existing_eff:
             print(
                 f"[{method_tag}] Preserved existing `efficiency_summary.json` (no new clips run) and updated `run_meta.json` under `{abs_out}`."
