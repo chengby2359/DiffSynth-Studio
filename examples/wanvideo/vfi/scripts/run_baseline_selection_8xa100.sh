@@ -74,16 +74,17 @@ CROSS_EVAL_STEPS="${CROSS_EVAL_STEPS:-final}"
 
 case "${BACKBONE,,}" in
   5b|wan2.2|wan2.2-5b|ti2v-5b|wan2.2-ti2v-5b)
-    TAG_PREFIX="wan2.2_5b_abl50k"
+    DEFAULT_TAG_PREFIX="wan2.2_5b_abl50k"
     ;;
   1.3b|wan2.1|wan2.1-1.3b|t2v-1.3b)
-    TAG_PREFIX="wan2.1_1.3b_abl50k"
+    DEFAULT_TAG_PREFIX="wan2.1_1.3b_abl50k"
     ;;
   *)
     echo "[Error] Unsupported BACKBONE='${BACKBONE}'. Expected '5b' or '1.3b'." >&2
     exit 1
     ;;
 esac
+TAG_PREFIX="${TAG_PREFIX:-${DEFAULT_TAG_PREFIX}}"
 
 mkdir -p "${EXP_ROOT}"
 
