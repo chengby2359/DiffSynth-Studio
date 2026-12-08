@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -142,6 +143,31 @@ def _build_infer_file_fingerprint(path: Optional[str]) -> Optional[dict]:
     return {"path": abs_p}
 
 
+def resolve_infer_prompt_cache_path(args) -> Optional[str]:
+    """
+    Resolve the effective `fixed_prompt_context.pt` path used under `cfg_scale == 1.0`
+    (explicit `--cached_prompt_emb_path` or sibling auto-discovery next to the checkpoint).
+    """
+    if float(getattr(args, "cfg_scale", 1.0)) != 1.0:
+        return None
+    explicit = getattr(args, "cached_prompt_emb_path", None)
+    if explicit is not None:
+        return os.path.abspath(str(explicit))
+
+    prompt_str = getattr(args, "prompt", DEFAULT_VFI_FIXED_PROMPT)
+    for ckpt_arg in (getattr(args, "dit_checkpoint", None), getattr(args, "lora_checkpoint", None)):
+        if ckpt_arg is not None:
+            sibling = os.path.join(os.path.dirname(os.path.abspath(ckpt_arg)), "fixed_prompt_context.pt")
+            if os.path.isfile(sibling):
+                try:
+                    saved_prompt, _ = load_cached_prompt_context(sibling, dtype=torch.bfloat16, device="cpu")
+                except Exception:
+                    continue
+                if saved_prompt == prompt_str:
+                    return sibling
+    return None
+
+
 def build_infer_run_config(args) -> dict:
     uses_rife = bool(
         getattr(args, "vfi_cond_mode", None) == "pre_interp"
@@ -156,6 +182,8 @@ def build_infer_run_config(args) -> dict:
         else None
     )
     is_gt_mode = getattr(args, "gt_video", None) is not None
+    cfg_scale = float(getattr(args, "cfg_scale", 1.0))
+    prompt_cache_path = resolve_infer_prompt_cache_path(args)
     return {
         "mode": "gt" if is_gt_mode else "low_fps",
         "dit_checkpoint": os.path.abspath(args.dit_checkpoint) if getattr(args, "dit_checkpoint", None) else None,
@@ -176,6 +204,11 @@ def build_infer_run_config(args) -> dict:
         "vfi_rife_scale": float(getattr(args, "vfi_rife_scale", 1.0)) if uses_rife else None,
         "vfi_rife_ckpt_dir": rife_paths["ckpt_dir"] if rife_paths else None,
         "vfi_rife_flownet_fp": _build_infer_file_fingerprint(rife_paths["flownet_path"]) if rife_paths else None,
+        "prompt": getattr(args, "prompt", DEFAULT_VFI_FIXED_PROMPT),
+        "negative_prompt": (
+            getattr(args, "negative_prompt", DEFAULT_VFI_NEGATIVE_PROMPT) if cfg_scale != 1.0 else None
+        ),
+        "prompt_cache_fp": _build_infer_file_fingerprint(prompt_cache_path) if prompt_cache_path else None,
         "spatial_mode": getattr(args, "spatial_mode", "resize_crop"),
         "height": int(getattr(args, "height", 480)) if getattr(args, "spatial_mode", "resize_crop") == "resize_crop" else None,
         "width": int(getattr(args, "width", 832)) if getattr(args, "spatial_mode", "resize_crop") == "resize_crop" else None,
@@ -183,13 +216,55 @@ def build_infer_run_config(args) -> dict:
         "num_low_frames": getattr(args, "num_low_frames", None),
         "num_gt_frames": getattr(args, "num_gt_frames", None),
         "chunk_low_frames": int(getattr(args, "chunk_low_frames", 17)),
-        "cfg_scale": float(getattr(args, "cfg_scale", 1.0)),
+        "cfg_scale": cfg_scale,
         "num_inference_steps": int(getattr(args, "num_inference_steps", 50)),
         "sigma_shift": float(getattr(args, "sigma_shift", 5.0)),
         "seed": getattr(args, "seed", 0),
         "replace_keyframes": bool(getattr(args, "replace_keyframes", False)),
         "tiled": bool(getattr(args, "tiled", False)),
     }
+
+
+def compute_infer_run_config_hash(infer_cfg: dict) -> str:
+    payload = json.dumps(infer_cfg, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def infer_task_meta_path(out_dir: str, rel_stem: str, ckpt_tag: str) -> str:
+    norm_stem = os.path.normpath(rel_stem)
+    return os.path.join(os.path.abspath(out_dir), ".infer_tasks", ckpt_tag, f"{norm_stem}.json")
+
+
+def clear_video_task_meta(out_dir: str, rel_stem: str, ckpt_tag: str) -> None:
+    p = infer_task_meta_path(out_dir, rel_stem, ckpt_tag)
+    if os.path.isfile(p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def commit_video_task_meta(
+    out_dir: str,
+    rel_stem: str,
+    ckpt_tag: str,
+    video_path: str,
+    config_hash: str,
+) -> str:
+    p = infer_task_meta_path(out_dir, rel_stem, ckpt_tag)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp_p = f"{p}.tmp.{os.getpid()}"
+    payload = {
+        "rel_stem": rel_stem,
+        "ckpt_tag": ckpt_tag,
+        "config_hash": str(config_hash),
+        "source_video_fp": _build_infer_file_fingerprint(video_path),
+        "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    with open(tmp_p, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_p, p)
+    return p
 
 
 def _infer_cfg_values_equal(a, b) -> bool:
@@ -591,22 +666,14 @@ def _resolve_cached_prompt_context(args, rank: int = 0) -> Optional[torch.Tensor
             print("[VFI] Note: `--cfg_scale != 1.0` requires negative prompt encoding; loading UMT5 text encoder.")
         return None
 
-    if args.cached_prompt_emb_path is not None:
-        _, ctx = load_cached_prompt_context(args.cached_prompt_emb_path, dtype=torch.bfloat16, device="cpu")
-        if rank == 0:
-            print(f"[VFI] Loaded cached prompt embedding from `{args.cached_prompt_emb_path}` (skipping UMT5 load).")
-        return ctx
-
-    for ckpt_arg in (args.dit_checkpoint, args.lora_checkpoint):
-        if ckpt_arg is not None:
-            sibling = os.path.join(os.path.dirname(os.path.abspath(ckpt_arg)), "fixed_prompt_context.pt")
-            if os.path.isfile(sibling):
-                saved_prompt, ctx = load_cached_prompt_context(sibling, dtype=torch.bfloat16, device="cpu")
-                if saved_prompt == args.prompt:
-                    if rank == 0:
-                        print(f"[VFI] Auto-detected matching `fixed_prompt_context.pt` at `{sibling}` (skipping UMT5 load).")
-                    return ctx
-    return None
+    cache_path = resolve_infer_prompt_cache_path(args)
+    if cache_path is None:
+        return None
+    _, ctx = load_cached_prompt_context(cache_path, dtype=torch.bfloat16, device="cpu")
+    if rank == 0:
+        src = "Loaded cached prompt embedding from" if args.cached_prompt_emb_path is not None else "Auto-detected matching `fixed_prompt_context.pt` at"
+        print(f"[VFI] {src} `{cache_path}` (skipping UMT5 load).")
+    return ctx
 
 
 def apply_resolved_vfi_config(args) -> dict:
@@ -1090,10 +1157,19 @@ def build_output_paths(out_dir: str, rel_stem: str, ckpt_tag: str) -> dict[str, 
     }
 
 
-def is_video_task_complete(out_dir: str, rel_stem: str, ckpt_tag: str, args) -> bool:
+def is_video_task_complete(
+    out_dir: str,
+    rel_stem: str,
+    ckpt_tag: str,
+    args,
+    video_path: Optional[str] = None,
+    expected_config_hash: Optional[str] = None,
+) -> bool:
     """
     Check whether all requested outputs for a video task already exist and are non-empty,
-    so `--skip_existing` does not falsely skip partially interrupted runs (e.g. missing `compare` or `input_low`).
+    and (when `expected_config_hash` is provided) verify the per-video atomic commit marker
+    matches both `expected_config_hash` and the source video fingerprint so interrupted
+    overwrites or same-name videos from different directories are never silently reused.
     """
     paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
     if not _is_nonempty_file(paths["vfi"]):
@@ -1108,6 +1184,23 @@ def is_video_task_complete(out_dir: str, rel_stem: str, ckpt_tag: str, args) -> 
         return False
     if is_gt_mode and not _is_nonempty_file(paths["metrics"]):
         return False
+    if expected_config_hash is not None:
+        task_meta_p = infer_task_meta_path(out_dir, rel_stem, ckpt_tag)
+        if not os.path.isfile(task_meta_p):
+            return False
+        try:
+            with open(task_meta_p, "r", encoding="utf-8") as f:
+                tm = json.load(f)
+        except Exception:
+            return False
+        if not isinstance(tm, dict):
+            return False
+        if str(tm.get("config_hash") or "") != str(expected_config_hash):
+            return False
+        if video_path is not None:
+            cur_fp = _build_infer_file_fingerprint(video_path)
+            if tm.get("source_video_fp") != cur_fp:
+                return False
     return True
 
 
@@ -1121,12 +1214,20 @@ def process_single_low_fps_video(
     rank_tag: str,
     show_progress: bool,
     exec_count_on_rank: int = 0,
+    expected_config_hash: Optional[str] = None,
 ) -> Optional[dict]:
     paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
     vfi_out_path = paths["vfi"]
     low_out_path = paths["input_low"]
 
-    if args.skip_existing and is_video_task_complete(out_dir, rel_stem, ckpt_tag, args):
+    if args.skip_existing and is_video_task_complete(
+        out_dir,
+        rel_stem,
+        ckpt_tag,
+        args,
+        video_path=video_path,
+        expected_config_hash=expected_config_hash,
+    ):
         print(f"{rank_tag} Skipping existing `{vfi_out_path}`.", flush=True)
         return None
 
@@ -1188,12 +1289,16 @@ def process_single_low_fps_video(
         f"{', compare' if args.save_side_by_side else ''})...",
         flush=True,
     )
+    if expected_config_hash is not None:
+        clear_video_task_meta(out_dir, rel_stem, ckpt_tag)
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_inputs and (not args.skip_existing or not _is_nonempty_file(low_out_path)):
         save_video_silent(effective_low_frames, low_out_path, fps=low_save_fps, quality=args.video_quality)
     if args.save_side_by_side:
         cmp_frames = build_side_by_side_frames(effective_low_frames, pred_frames, vfi_stride=args.vfi_stride)
         save_video_silent(cmp_frames, paths["compare"], fps=out_fps, quality=args.video_quality)
+    if expected_config_hash is not None:
+        commit_video_task_meta(out_dir, rel_stem, ckpt_tag, video_path, expected_config_hash)
 
     lat_suffix = f" | {format_latency_brief(latency_record)}" if latency_record is not None else ""
     print(
@@ -1215,6 +1320,7 @@ def process_single_gt_video(
     rank_tag: str,
     show_progress: bool,
     exec_count_on_rank: int = 0,
+    expected_config_hash: Optional[str] = None,
 ) -> tuple[Optional[dict], Optional[dict]]:
     paths = build_output_paths(out_dir, rel_stem, ckpt_tag)
     vfi_out_path = paths["vfi"]
@@ -1222,7 +1328,14 @@ def process_single_gt_video(
     gt_out_path = paths["gt"]
     per_video_metric_path = paths["metrics"]
 
-    if args.skip_existing and is_video_task_complete(out_dir, rel_stem, ckpt_tag, args):
+    if args.skip_existing and is_video_task_complete(
+        out_dir,
+        rel_stem,
+        ckpt_tag,
+        args,
+        video_path=video_path,
+        expected_config_hash=expected_config_hash,
+    ):
         with open(per_video_metric_path, "r", encoding="utf-8") as f:
             cached_m = json.load(f)
         print(
@@ -1315,6 +1428,8 @@ def process_single_gt_video(
     out_fps = args.output_fps if args.output_fps is not None else gt_fps
     low_save_fps = out_fps / args.vfi_stride
 
+    if expected_config_hash is not None:
+        clear_video_task_meta(out_dir, rel_stem, ckpt_tag)
     save_video_silent(pred_frames, vfi_out_path, fps=out_fps, quality=args.video_quality)
     if args.save_inputs:
         if not args.skip_existing or not _is_nonempty_file(low_out_path):
@@ -1328,8 +1443,12 @@ def process_single_gt_video(
         save_video_silent(cmp_frames, paths["compare"], fps=out_fps, quality=args.video_quality)
 
     os.makedirs(os.path.dirname(os.path.abspath(per_video_metric_path)), exist_ok=True)
-    with open(per_video_metric_path, "w", encoding="utf-8") as f:
+    tmp_metric_p = f"{per_video_metric_path}.tmp.{os.getpid()}"
+    with open(tmp_metric_p, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_metric_p, per_video_metric_path)
+    if expected_config_hash is not None:
+        commit_video_task_meta(out_dir, rel_stem, ckpt_tag, video_path, expected_config_hash)
 
     lat_suffix = f" | {format_latency_brief(latency_record)}" if latency_record is not None else ""
     print(
@@ -1500,6 +1619,7 @@ def main():
         all_tasks = [(all_tasks[0][0], stem_override)]
 
     infer_cfg = build_infer_run_config(args)
+    infer_cfg_hash = compute_infer_run_config_hash(infer_cfg)
     if args.skip_existing:
         validate_infer_skip_existing_meta(out_dir, ckpt_tag, infer_cfg, all_tasks)
     if rank == 0:
@@ -1510,8 +1630,20 @@ def main():
         dist.barrier()
 
     if args.skip_existing:
-        completed_tasks = [t for t in all_tasks if is_video_task_complete(out_dir, t[1], ckpt_tag, args)]
-        pending_tasks = [t for t in all_tasks if not is_video_task_complete(out_dir, t[1], ckpt_tag, args)]
+        completed_tasks = [
+            t
+            for t in all_tasks
+            if is_video_task_complete(
+                out_dir, t[1], ckpt_tag, args, video_path=t[0], expected_config_hash=infer_cfg_hash
+            )
+        ]
+        pending_tasks = [
+            t
+            for t in all_tasks
+            if not is_video_task_complete(
+                out_dir, t[1], ckpt_tag, args, video_path=t[0], expected_config_hash=infer_cfg_hash
+            )
+        ]
         my_pending_tasks = pending_tasks[rank::world_size]
         my_tasks = (completed_tasks if rank == 0 else []) + my_pending_tasks
     else:
@@ -1563,6 +1695,7 @@ def main():
                     rank_tag=rank_tag,
                     show_progress=show_pbar,
                     exec_count_on_rank=exec_count_on_rank,
+                    expected_config_hash=infer_cfg_hash,
                 )
                 if lat is not None:
                     local_latencies.append(lat)
@@ -1578,6 +1711,7 @@ def main():
                     rank_tag=rank_tag,
                     show_progress=show_pbar,
                     exec_count_on_rank=exec_count_on_rank,
+                    expected_config_hash=infer_cfg_hash,
                 )
                 if m is not None:
                     local_metrics.append(m)

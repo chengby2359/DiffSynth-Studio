@@ -40,6 +40,7 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     extract_input_keyframes,
     has_complete_prediction_pngs,
     is_offline_mode,
+    load_persisted_clip_efficiency_records,
     load_task_raw_gt_frames,
     prepare_fresh_overwrite_dir,
     save_prediction_frames_png,
@@ -371,7 +372,24 @@ class ExternalVFIAdapter(ABC):
                         f"Adapter `{method_tag}` returned {len(pred_frames)} frames, expected {task.num_frames}."
                     )
 
-                save_prediction_frames_png(pred_frames, abs_out, task.clip_id, config_hash=infer_config_hash)
+                rec = profiler.record_clip(
+                    clip_id=task.clip_id,
+                    e2e_s=t1 - t0,
+                    num_input_frames=len(keyframes),
+                    num_output_frames=task.num_frames,
+                    num_interpolated_frames=len(task.interp_positions),
+                    resolution=target_size,
+                    total_nfe=total_nfe,
+                    is_steady_state=bool(self.args.warmup_runs > 0 or exec_idx > 0),
+                    mem_stats=mem_stats,
+                )
+                save_prediction_frames_png(
+                    pred_frames,
+                    abs_out,
+                    task.clip_id,
+                    config_hash=infer_config_hash,
+                    efficiency_record=rec,
+                )
 
                 save_preview = save_preview_limit < 0 or idx < save_preview_limit
                 if save_preview:
@@ -385,17 +403,6 @@ class ExternalVFIAdapter(ABC):
                         save_preview_video(cmp_frames, preview_path, fps=out_fps)
                     except Exception as prev_err:
                         print(f"[{method_tag}] Warning: failed to write preview MP4 for `{task.clip_id}`: {prev_err}")
-                rec = profiler.record_clip(
-                    clip_id=task.clip_id,
-                    e2e_s=t1 - t0,
-                    num_input_frames=len(keyframes),
-                    num_output_frames=task.num_frames,
-                    num_interpolated_frames=len(task.interp_positions),
-                    resolution=target_size,
-                    total_nfe=total_nfe,
-                    is_steady_state=bool(self.args.warmup_runs > 0 or exec_idx > 0),
-                    mem_stats=mem_stats,
-                )
                 exec_idx += 1
                 print(
                     f"[{method_tag} | {idx + 1}/{len(clips)}] Done `{task.clip_id}` ({rec['resolution']}) | "
@@ -407,12 +414,23 @@ class ExternalVFIAdapter(ABC):
 
         eff_path = os.path.join(abs_out, "efficiency_summary.json")
         had_existing_eff = os.path.isfile(eff_path)
+        persisted_eff = (
+            load_persisted_clip_efficiency_records(
+                abs_out,
+                [t.clip_id for t in clips],
+                expected_config_hash=infer_config_hash,
+            )
+            if self.args.skip_existing
+            else None
+        )
         save_efficiency_summary(
             path=eff_path,
             method_tag=method_tag,
             new_records=profiler.records,
             measured_task_tflops=profiler.measured_task_tflops,
             merge_existing=self.args.skip_existing,
+            persisted_records=persisted_eff,
+            num_total_clips=len(clips),
         )
         all_have_clip_meta = all(
             os.path.isfile(os.path.join(clip_prediction_dir(abs_out, t.clip_id), CLIP_META_FILENAME))

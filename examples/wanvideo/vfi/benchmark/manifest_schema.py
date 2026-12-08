@@ -351,6 +351,7 @@ def save_prediction_frames_png(
     method_out_dir: str,
     clip_id: str,
     config_hash: Optional[str] = None,
+    efficiency_record: Optional[dict] = None,
 ) -> str:
     out_dir = clip_prediction_dir(method_out_dir, clip_id)
     os.makedirs(out_dir, exist_ok=True)
@@ -363,15 +364,45 @@ def save_prediction_frames_png(
     for idx, img in enumerate(frames):
         img.convert("RGB").save(os.path.join(out_dir, f"{idx:04d}.png"), format="PNG", compress_level=1)
     if config_hash is not None:
-        write_json_atomic(
-            meta_path,
-            {
-                "clip_id": clip_id,
-                "num_frames": int(len(frames)),
-                "config_hash": str(config_hash),
-            },
-        )
+        meta_payload = {
+            "clip_id": clip_id,
+            "num_frames": int(len(frames)),
+            "config_hash": str(config_hash),
+        }
+        if isinstance(efficiency_record, dict):
+            meta_payload["efficiency_record"] = efficiency_record
+        write_json_atomic(meta_path, meta_payload)
     return out_dir
+
+
+def load_persisted_clip_efficiency_records(
+    method_out_dir: str,
+    clip_ids: list[str],
+    expected_config_hash: Optional[str] = None,
+) -> list[dict]:
+    """
+    Recover per-clip efficiency records committed into `<clip_dir>/.clip_meta.json`
+    so an interrupted run resumed with `--skip_existing` retains timings & VRAM from
+    previously completed clips whose config hash matches the current run.
+    """
+    recovered: list[dict] = []
+    for cid in clip_ids:
+        meta_path = os.path.join(clip_prediction_dir(method_out_dir, cid), CLIP_META_FILENAME)
+        if not os.path.isfile(meta_path):
+            continue
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                cm = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(cm, dict):
+            continue
+        if expected_config_hash is not None and str(cm.get("config_hash") or "") != str(expected_config_hash):
+            continue
+        rec = cm.get("efficiency_record")
+        if isinstance(rec, dict) and rec.get("clip_id"):
+            recovered.append(rec)
+    return recovered
 
 
 def has_complete_prediction_pngs(

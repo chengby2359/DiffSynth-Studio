@@ -1,7 +1,9 @@
 compute_environment: LOCAL_MACHINE
 debug: false
 deepspeed_config:
-  gradient_accumulation_steps: auto
+  # Omit `gradient_accumulation_steps` here so direct `accelerate launch --config_file ...`
+  # does not set `ACCELERATE_GRADIENT_ACCUMULATION_STEPS=auto` (which fails `int(...)` in
+  # Accelerate 1.16.0); `DeepSpeedPlugin` defaults to `auto` and syncs with script/CLI value.
   gradient_clipping: 1.0
   offload_optimizer_device: none
   offload_param_device: none

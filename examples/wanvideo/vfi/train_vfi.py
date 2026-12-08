@@ -240,11 +240,13 @@ def read_final_checkpoint_metadata(output_path: str) -> Optional[dict]:
 def resolve_final_checkpoint_path(
     output_path: str,
     expected_max_train_steps: Optional[int] = None,
+    exact_updates: bool = True,
 ) -> Optional[str]:
     """
     Resolve the authoritative final checkpoint `.safetensors` path from `final_checkpoint.json`.
     Returns `None` if metadata or checkpoint file is missing, or if `expected_max_train_steps`
-    exceeds the recorded completed updates (and configured `max_train_steps`).
+    is specified and `completed_updates` is absent or does not match the target budget
+    (`==` when `exact_updates=True`, `>=` when `exact_updates=False`).
     """
     meta = read_final_checkpoint_metadata(output_path)
     if meta is None:
@@ -260,11 +262,12 @@ def resolve_final_checkpoint_path(
         return None
     if expected_max_train_steps is not None:
         rec_updates = meta.get("completed_updates")
-        rec_max = meta.get("max_train_steps")
-        if rec_updates is not None:
-            if int(rec_updates) < int(expected_max_train_steps):
+        if rec_updates is None:
+            return None
+        if exact_updates:
+            if int(rec_updates) != int(expected_max_train_steps):
                 return None
-        elif rec_max is None or int(rec_max) < int(expected_max_train_steps):
+        elif int(rec_updates) < int(expected_max_train_steps):
             return None
     return resolved
 

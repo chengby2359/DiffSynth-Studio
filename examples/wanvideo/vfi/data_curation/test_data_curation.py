@@ -1050,6 +1050,43 @@ def test_window_level_dhash_dedup_in_long_video():
             assert r.end_frame < 15 or r.start_frame > 79, (
                 f"Candidate window [{r.start_frame}..{r.end_frame}] overlaps validation clip [15..79]!"
             )
+
+        # #9: Verify 1-frame-shifted 65-frame window (`[1..65]` vs validation `[0..64]`, sharing 64 frames)
+        #     on a fast-changing sequence is 100% caught by `compute_sequence_benchmark_hit_mask`.
+        from examples.wanvideo.vfi.data_curation.ingest_external_datasets import (
+            compute_sequence_benchmark_hit_mask,
+        )
+        rng_shift = np.random.default_rng(777)
+        # Random distinct textures per frame so adjacent frames have large dHash distance (> 5)
+        seq_66 = rng_shift.integers(0, 256, size=(66, 240, 416, 3), dtype=np.uint8)
+        val_shift_dir = os.path.join(tmpdir, "val_shift")
+        os.makedirs(val_shift_dir, exist_ok=True)
+        val_shift_paths = []
+        for k in range(65):
+            vp = os.path.join(val_shift_dir, f"{k:05d}.png")
+            Image.fromarray(seq_66[k]).save(vp)
+            val_shift_paths.append(vp)
+        man_shift_dir = os.path.join(tmpdir, "man_shift")
+        os.makedirs(man_shift_dir, exist_ok=True)
+        with open(os.path.join(man_shift_dir, "val_65.json"), "w", encoding="utf-8") as vf:
+            json.dump(
+                {
+                    "name": "val_65",
+                    "clips": [
+                        {
+                            "clip_id": "shift_0_64",
+                            "gt_frame_paths": val_shift_paths,
+                            "num_frames": 65,
+                            "fps": 60.0,
+                        }
+                    ],
+                },
+                vf,
+            )
+        shift_hashes = build_benchmark_dhash_set(man_shift_dir, resizer=resizer)
+        hit_mask = compute_sequence_benchmark_hit_mask(seq_66, shift_hashes)
+        assert bool(hit_mask[0:65].any()) is True, "Exact window [0..64] must hit!"
+        assert bool(hit_mask[1:66].any()) is True, "1-frame-shifted window [1..65] sharing 64 frames MUST hit!"
     print("  -> Passed!")
 
 

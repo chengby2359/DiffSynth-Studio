@@ -1454,6 +1454,230 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertIn("<u>0.995</u>", md_out)
             self.assertNotIn("**0.926**", md_out)
 
+    def test_14_round2_review_fixes_eval_clip_meta_efficiency_prompt_cache_and_rife(self):
+        from types import SimpleNamespace
+        from diffsynth.models.wan_video_vfi import (
+            resolve_vfi_rife_ckpt_paths,
+            save_cached_prompt_context,
+        )
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            CLIP_META_FILENAME,
+            BenchmarkManifest,
+            clip_prediction_dir,
+        )
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import (
+            build_benchmark_infer_config,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seq_root = os.path.join(tmp, "xtest_mock", "test")
+            for name in ("TEST01", "TEST02"):
+                sdir = os.path.join(seq_root, name)
+                os.makedirs(sdir, exist_ok=True)
+                for idx, im in enumerate(_make_moving_square_frames(17, width=96, height=64)):
+                    im.save(os.path.join(sdir, f"{idx:04d}.png"))
+
+            manifest_json = build_xtest_manifests(
+                os.path.join(tmp, "xtest_mock"),
+                os.path.join(tmp, "manifests"),
+                interp_factors=[4],
+                clip_length=17,
+            )[0]
+            manifest = BenchmarkManifest.load(manifest_json)
+            infer_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "run_benchmark_infer.py")
+            eval_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "evaluate_benchmark.py")
+
+            # --- #1: Evaluator MUST reject stale-hash clips & `failed_clips` after partial overwrite failure ---
+            partial_dir = os.path.join(tmp, "partial_overwrite_eval")
+            # First run full `linear` (2 clips)
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", partial_dir,
+                    "--method", "linear", "--method_tag", "partial_m",
+                    "--spatial_protocol", "native_pad",
+                    "--save_preview_videos", "0", "--device", "cpu",
+                ],
+                check=True,
+            )
+            # Overwrite with `nearest` on clip 1 only (`--max_clips 1`), leaving clip 2 with stale `linear` PNGs + `.clip_meta.json`
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", partial_dir,
+                    "--method", "nearest", "--method_tag", "partial_m",
+                    "--spatial_protocol", "native_pad",
+                    "--max_clips", "1",
+                    "--save_preview_videos", "0", "--device", "cpu",
+                ],
+                check=True,
+            )
+            # Mark clip 2 in `failed_clips` (also still has stale `.clip_meta.json` from `linear`)
+            meta_path = os.path.join(partial_dir, "run_meta.json")
+            with open(meta_path, "r", encoding="utf-8") as f:
+                rm = json.load(f)
+            rm["status"] = "completed_with_failures"
+            rm["num_total_clips"] = 2
+            rm["num_failed_clips"] = 1
+            rm["failed_clips"] = [{"clip_id": manifest.clips[1].clip_id, "error": "simulated failure"}]
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(rm, f, indent=2)
+
+            subprocess.run(
+                [
+                    sys.executable, eval_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--pred_dirs", partial_dir,
+                    "--spatial_protocol", "native_pad",
+                    "--metrics", "psnr",
+                    "--device", "cpu",
+                ],
+                check=True,
+            )
+            with open(os.path.join(partial_dir, "eval_summary.json"), "r", encoding="utf-8") as f:
+                ev1 = json.load(f)
+            self.assertEqual(ev1["num_manifest_clips"], 2)
+            self.assertEqual(ev1["num_valid_clips"], 1, "Evaluator MUST NOT count failed/stale clip 2 as valid!")
+            self.assertEqual(ev1["num_missing_or_failed_clips"], 1)
+
+            # Even if `failed_clips` is empty, stale `.clip_meta.json` hash on clip 2 MUST still be rejected
+            rm["failed_clips"] = []
+            rm["num_failed_clips"] = 0
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(rm, f, indent=2)
+            subprocess.run(
+                [
+                    sys.executable, eval_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--pred_dirs", partial_dir,
+                    "--spatial_protocol", "native_pad",
+                    "--metrics", "psnr",
+                    "--device", "cpu",
+                ],
+                check=True,
+            )
+            with open(os.path.join(partial_dir, "eval_summary.json"), "r", encoding="utf-8") as f:
+                ev2 = json.load(f)
+            self.assertEqual(ev2["num_valid_clips"], 1, "Evaluator MUST reject clip 2 with stale config_hash!")
+            self.assertEqual(ev2["missing_or_failed_clips"][0]["reason"], "stale_or_uncommitted_prediction_config_hash")
+
+            # --- #3: Interrupted run (crash before writing `efficiency_summary.json`) recovers clip 1 timings on resume ---
+            crash_dir = os.path.join(tmp, "crash_eff_resume")
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", crash_dir,
+                    "--method", "linear", "--method_tag", "crash_lin",
+                    "--spatial_protocol", "native_pad",
+                    "--max_clips", "1",
+                    "--save_preview_videos", "0", "--device", "cpu",
+                ],
+                check=True,
+            )
+            # Simulate crash right after clip 1 committed `.clip_meta.json`: delete `efficiency_summary.json` & mark running
+            os.remove(os.path.join(crash_dir, "efficiency_summary.json"))
+            cmeta_p = os.path.join(crash_dir, "run_meta.json")
+            with open(cmeta_p, "r", encoding="utf-8") as f:
+                cm = json.load(f)
+            cm["status"] = "running"
+            with open(cmeta_p, "w", encoding="utf-8") as f:
+                json.dump(cm, f, indent=2)
+            # Verify clip 1's `.clip_meta.json` holds persisted `efficiency_record`
+            with open(os.path.join(clip_prediction_dir(crash_dir, manifest.clips[0].clip_id), CLIP_META_FILENAME), "r", encoding="utf-8") as f:
+                self.assertIn("efficiency_record", json.load(f))
+
+            # Resume full 2 clips with `--skip_existing`
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", crash_dir,
+                    "--method", "linear", "--method_tag", "crash_lin",
+                    "--spatial_protocol", "native_pad",
+                    "--save_preview_videos", "0", "--skip_existing", "--device", "cpu",
+                ],
+                check=True,
+            )
+            with open(os.path.join(crash_dir, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                eff_resumed = json.load(f)
+            self.assertEqual(len(eff_resumed["per_clip"]), 2, "Clip 1 efficiency record MUST be recovered on resume!")
+            self.assertEqual(eff_resumed["summary"]["num_total_clips"], 2)
+            self.assertEqual(eff_resumed["summary"]["num_efficiency_clips"], 2)
+            self.assertAlmostEqual(eff_resumed["summary"]["efficiency_coverage_rate"], 1.0, places=6)
+
+            # --- #4: `build_benchmark_infer_config` captures explicit & auto-discovered prompt cache fingerprint ---
+            pc_a = os.path.join(tmp, "cache_a.pt")
+            pc_b = os.path.join(tmp, "cache_b.pt")
+            save_cached_prompt_context(pc_a, "p", torch.zeros((1, 4, 8)))
+            save_cached_prompt_context(pc_b, "p", torch.ones((1, 4, 16)))
+
+            def _wan_pc_args(**overrides):
+                base = dict(
+                    method="wan_vfi",
+                    spatial_protocol="resize_crop_480p",
+                    height=480,
+                    width=832,
+                    dit_checkpoint=None,
+                    lora_checkpoint=None,
+                    lora_alpha=1.0,
+                    base_dit_path=None,
+                    vae_path=None,
+                    vfi_base_in_dim=48,
+                    vfi_in_dim=100,
+                    vfi_cond_mode="repeat",
+                    vfi_pre_interp_mode="linear",
+                    vfi_use_mask=True,
+                    vfi_channel_order="latent_first",
+                    vfi_rife_scale=1.0,
+                    vfi_rife_repo_dir=None,
+                    vfi_rife_ckpt_path=None,
+                    cached_prompt_emb_path=pc_a,
+                    chunk_low_frames=17,
+                    prompt="p",
+                    inp_prompt="",
+                    negative_prompt="",
+                    cfg_scale=1.0,
+                    num_inference_steps=50,
+                    sigma_shift=5.0,
+                    seed=0,
+                    tiled=False,
+                    tile_size_h=30,
+                    tile_size_w=52,
+                    tile_stride_h=15,
+                    tile_stride_w=26,
+                    replace_keyframes=False,
+                    low_vram=False,
+                    fp8_offload=False,
+                    vram_limit=None,
+                )
+                base.update(overrides)
+                return SimpleNamespace(**base)
+
+            cfg_ca = build_benchmark_infer_config(_wan_pc_args(cached_prompt_emb_path=pc_a), manifest)
+            cfg_cb = build_benchmark_infer_config(_wan_pc_args(cached_prompt_emb_path=pc_b), manifest)
+            self.assertIsNotNone(cfg_ca["prompt_cache_fp"])
+            self.assertNotEqual(cfg_ca, cfg_cb, "Swapping cached prompt `.pt` MUST change infer_config!")
+
+            # --- #10: `resolve_vfi_rife_ckpt_paths` rejects unsupported non-`flownet.pkl` file path ---
+            rife_dir = os.path.join(tmp, "rife_test_repo")
+            tl = os.path.join(rife_dir, "train_log")
+            os.makedirs(tl, exist_ok=True)
+            flownet_p = os.path.join(tl, "flownet.pkl")
+            custom_p = os.path.join(tl, "custom.pkl")
+            with open(flownet_p, "wb") as f:
+                f.write(b"real-flownet")
+            with open(custom_p, "wb") as f:
+                f.write(b"unused-custom")
+            ok_dir = resolve_vfi_rife_ckpt_paths(repo_dir=rife_dir, ckpt_path=tl)
+            ok_file = resolve_vfi_rife_ckpt_paths(repo_dir=rife_dir, ckpt_path=flownet_p)
+            self.assertEqual(ok_dir["flownet_path"], os.path.abspath(flownet_p))
+            self.assertEqual(ok_file["flownet_path"], os.path.abspath(flownet_p))
+            with self.assertRaises(ValueError):
+                resolve_vfi_rife_ckpt_paths(repo_dir=rife_dir, ckpt_path=custom_p)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

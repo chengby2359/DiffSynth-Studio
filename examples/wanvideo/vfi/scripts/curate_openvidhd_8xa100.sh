@@ -195,16 +195,9 @@ if resolved is None:
     sys.exit(1)
 if expected_updates is not None:
     rec_u = meta.get("completed_updates")
-    rec_m = meta.get("max_train_steps")
-    if rec_u is not None:
-        if int(rec_u) < expected_updates:
-            sys.stderr.write(
-                f"[Error] Stage-1 checkpoint under-trained: completed_updates={rec_u} < expected {expected_updates}.\n"
-            )
-            sys.exit(1)
-    elif rec_m is None or int(rec_m) < expected_updates:
+    if rec_u is None or int(rec_u) != expected_updates:
         sys.stderr.write(
-            f"[Error] Stage-1 checkpoint metadata does not meet expected_updates={expected_updates} (meta={meta}).\n"
+            f"[Error] Stage-1 checkpoint budget mismatch: completed_updates={rec_u} != expected {expected_updates}.\n"
         )
         sys.exit(1)
 sys.stderr.write(

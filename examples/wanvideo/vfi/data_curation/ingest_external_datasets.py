@@ -169,15 +169,43 @@ def build_benchmark_dhash_set(
     return hashes
 
 
+def compute_sequence_benchmark_hit_mask(
+    frames_uint8: np.ndarray,
+    bench_hashes: set[int],
+    max_hamming: int = 5,
+) -> np.ndarray:
+    """
+    Compute a per-frame boolean mask indicating whether each frame in `frames_uint8`
+    is within `max_hamming` of any 64-bit dHash in `bench_hashes`. Precomputing once per
+    proxy sequence enables O(1) full-window checks that catch arbitrary temporal shifts
+    (including 1-frame shifts) without redundant per-window hashing.
+    """
+    n_frames = int(frames_uint8.shape[0])
+    hit = np.zeros(n_frames, dtype=bool)
+    if not bench_hashes or n_frames == 0:
+        return hit
+    for idx in range(n_frames):
+        h = compute_image_dhash64(frames_uint8[idx])
+        for bh in bench_hashes:
+            if hamming_distance64(h, bh) <= max_hamming:
+                hit[idx] = True
+                break
+    return hit
+
+
 def is_near_duplicate_of_benchmark(
     sample_frames_uint8: np.ndarray,
     bench_hashes: set[int],
     max_hamming: int = 5,
-    num_samples: int = 5,
+    num_samples: Optional[int] = 5,
 ) -> bool:
     if not bench_hashes or sample_frames_uint8.shape[0] == 0:
         return False
-    check_ids = _uniform_sample_indices(int(sample_frames_uint8.shape[0]), max_points=max(3, int(num_samples)))
+    n_frames = int(sample_frames_uint8.shape[0])
+    if num_samples is None or int(num_samples) <= 0:
+        check_ids = list(range(n_frames))
+    else:
+        check_ids = _uniform_sample_indices(n_frames, max_points=max(3, int(num_samples)))
     for idx in check_ids:
         h = compute_image_dhash64(sample_frames_uint8[idx])
         for bh in bench_hashes:
@@ -300,6 +328,8 @@ def ingest_and_score_external_dataset(
         if not shots:
             continue
 
+        frame_hit_mask = compute_sequence_benchmark_hit_mask(proxy_seq, bench_hashes) if bench_hashes else None
+
         source_cands: list[CuratedWindowRecord] = []
         for s_start, s_end in shots:
             seg_len = s_end - s_start
@@ -308,9 +338,9 @@ def ingest_and_score_external_dataset(
                 if seg_len < span:
                     continue
                 for w_start in range(s_start, s_end - span + 1, max(16, window_step * st)):
-                    win = proxy_seq[w_start : w_start + span : st]
-                    if is_near_duplicate_of_benchmark(win, bench_hashes):
+                    if frame_hit_mask is not None and bool(frame_hit_mask[w_start : w_start + span : st].any()):
                         continue
+                    win = proxy_seq[w_start : w_start + span : st]
                     metrics = evaluate_full_window_metrics(
                         win,
                         motion_scorer=motion_scorer,

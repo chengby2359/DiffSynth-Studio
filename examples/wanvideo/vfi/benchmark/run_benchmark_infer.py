@@ -58,6 +58,7 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     extract_input_keyframes,
     has_complete_prediction_pngs,
     is_offline_mode,
+    load_persisted_clip_efficiency_records,
     load_task_raw_gt_frames,
     pad_frames_for_divisor,
     prepare_fresh_overwrite_dir,
@@ -149,24 +150,45 @@ def _build_vram_kwargs(args) -> dict:
     }
 
 
-def _resolve_vfi_prompt_cache(args, rank: int = 0) -> Optional[torch.Tensor]:
-    if args.cfg_scale != 1.0:
+def resolve_vfi_prompt_cache_path(args) -> Optional[str]:
+    """
+    Resolve the effective `fixed_prompt_context.pt` path used under `cfg_scale == 1.0`
+    (explicit `--cached_prompt_emb_path` or auto-discovered sibling next to the checkpoint).
+    """
+    if float(getattr(args, "cfg_scale", 1.0)) != 1.0:
         return None
-    if args.cached_prompt_emb_path is not None:
-        if not os.path.isfile(args.cached_prompt_emb_path):
-            raise FileNotFoundError(f"`--cached_prompt_emb_path` not found: `{args.cached_prompt_emb_path}`")
-        _, ctx = load_cached_prompt_context(args.cached_prompt_emb_path, dtype=torch.bfloat16, device="cpu")
-        return ctx
+    explicit = getattr(args, "cached_prompt_emb_path", None)
+    if explicit is not None:
+        return os.path.abspath(str(explicit))
 
-    for ckpt_arg in (args.dit_checkpoint, args.lora_checkpoint):
+    prompt_str = getattr(args, "prompt", None)
+    for ckpt_arg in (getattr(args, "dit_checkpoint", None), getattr(args, "lora_checkpoint", None)):
         if ckpt_arg:
             sibling = os.path.join(os.path.dirname(os.path.abspath(ckpt_arg)), "fixed_prompt_context.pt")
             if os.path.isfile(sibling):
-                saved_prompt, ctx = load_cached_prompt_context(sibling, dtype=torch.bfloat16, device="cpu")
-                if saved_prompt == args.prompt:
-                    if rank == 0:
-                        print(f"[BenchInfer] Reusing `fixed_prompt_context.pt` at `{sibling}` (skipping UMT5).")
-                    return ctx
+                try:
+                    saved_prompt, _ = load_cached_prompt_context(sibling, dtype=torch.bfloat16, device="cpu")
+                except Exception:
+                    continue
+                if saved_prompt == prompt_str:
+                    return sibling
+    return None
+
+
+def _resolve_vfi_prompt_cache(args, rank: int = 0) -> Optional[torch.Tensor]:
+    cache_path = resolve_vfi_prompt_cache_path(args)
+    if cache_path is None:
+        return None
+    if getattr(args, "cached_prompt_emb_path", None) is not None:
+        if not os.path.isfile(cache_path):
+            raise FileNotFoundError(f"`--cached_prompt_emb_path` not found: `{cache_path}`")
+        _, ctx = load_cached_prompt_context(cache_path, dtype=torch.bfloat16, device="cpu")
+        return ctx
+    if os.path.isfile(cache_path):
+        _, ctx = load_cached_prompt_context(cache_path, dtype=torch.bfloat16, device="cpu")
+        if rank == 0:
+            print(f"[BenchInfer] Reusing `fixed_prompt_context.pt` at `{cache_path}` (skipping UMT5).")
+        return ctx
     return None
 
 
@@ -777,6 +799,8 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         else None
     )
 
+    prompt_cache_path = resolve_vfi_prompt_cache_path(args) if is_wan_vfi else None
+
     cfg = {
         "method": args.method,
         "manifest_hash": manifest.manifest_hash,
@@ -806,6 +830,7 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         "vfi_rife_model_py_fp": build_path_fingerprint(rife_paths["model_py_path"]) if rife_paths else None,
         "chunk_low_frames": int(args.chunk_low_frames) if is_wan_vfi else None,
         "prompt": args.prompt if is_wan_vfi else (args.inp_prompt if is_inp else None),
+        "prompt_cache_fp": build_path_fingerprint(prompt_cache_path) if prompt_cache_path else None,
         "negative_prompt": args.negative_prompt if (uses_diffusion and float(args.cfg_scale) != 1.0) else None,
         "cfg_scale": float(args.cfg_scale) if uses_diffusion else None,
         "num_inference_steps": int(args.num_inference_steps) if uses_diffusion else None,
@@ -1015,18 +1040,6 @@ def main():
                     f"Clip `{task.clip_id}` produced {len(pred_frames)} frames, expected {task.num_frames}."
                 )
 
-            save_prediction_frames_png(pred_frames, abs_out, task.clip_id, config_hash=infer_config_hash)
-
-            save_preview = args.save_preview_videos < 0 or global_idx < args.save_preview_videos
-            if save_preview:
-                keyframes = extract_input_keyframes(eval_gt, task.keyframe_positions)
-                cmp_frames = build_side_by_side_frames(
-                    keyframes, pred_frames, vfi_stride=task.interp_factor, gt_frames=eval_gt
-                )
-                safe_name = task.clip_id.replace("/", "__")
-                preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
-                save_video_silent(cmp_frames, preview_path, fps=fps)
-
             is_steady = bool(args.warmup_runs > 0 or exec_idx > 0 or pipe is None)
             rec = profiler.record_clip(
                 clip_id=task.clip_id,
@@ -1040,6 +1053,24 @@ def main():
                 stage_stats=stage_stats,
                 mem_stats=mem_stats,
             )
+            save_prediction_frames_png(
+                pred_frames,
+                abs_out,
+                task.clip_id,
+                config_hash=infer_config_hash,
+                efficiency_record=rec,
+            )
+
+            save_preview = args.save_preview_videos < 0 or global_idx < args.save_preview_videos
+            if save_preview:
+                keyframes = extract_input_keyframes(eval_gt, task.keyframe_positions)
+                cmp_frames = build_side_by_side_frames(
+                    keyframes, pred_frames, vfi_stride=task.interp_factor, gt_frames=eval_gt
+                )
+                safe_name = task.clip_id.replace("/", "__")
+                preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
+                save_video_silent(cmp_frames, preview_path, fps=fps)
+
             exec_idx += 1
             print(
                 f"{rank_prefix} Done `{task.clip_id}` ({rec['resolution']}) | "
@@ -1063,12 +1094,23 @@ def main():
     if rank == 0:
         eff_path = os.path.join(abs_out, "efficiency_summary.json")
         had_existing_eff = os.path.isfile(eff_path)
+        persisted_eff = (
+            load_persisted_clip_efficiency_records(
+                abs_out,
+                [t.clip_id for t in all_clips],
+                expected_config_hash=infer_config_hash,
+            )
+            if args.skip_existing
+            else None
+        )
         save_efficiency_summary(
             path=eff_path,
             method_tag=method_tag,
             new_records=all_recs,
             measured_task_tflops=profiler.measured_task_tflops,
             merge_existing=args.skip_existing,
+            persisted_records=persisted_eff,
+            num_total_clips=len(all_clips),
         )
         all_have_clip_meta = all(
             os.path.isfile(os.path.join(clip_prediction_dir(abs_out, t.clip_id), CLIP_META_FILENAME))

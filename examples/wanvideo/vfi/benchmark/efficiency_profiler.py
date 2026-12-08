@@ -184,14 +184,16 @@ def save_efficiency_summary(
     new_records: list[dict],
     measured_task_tflops: Optional[float] = None,
     merge_existing: bool = False,
+    persisted_records: Optional[list[dict]] = None,
+    num_total_clips: Optional[int] = None,
 ) -> dict:
     """
     Save `efficiency_summary.json` with optional preservation and incremental merging across `--skip_existing` runs:
       - If `merge_existing=True` and `new_records` is empty while an existing valid JSON file exists,
         preserve the existing file untouched instead of overwriting prior timings/VRAM with `num_clips=0`.
-      - If `merge_existing=True` and `new_records` is non-empty, merge existing `per_clip` entries with
-        `new_records` keyed by `clip_id` (new entries override existing entries for the same `clip_id`)
-        and re-compute `summary` over the merged records.
+      - If `merge_existing=True`, merge `persisted_records` (recovered from per-clip `.clip_meta.json`),
+        existing `per_clip` entries from `efficiency_summary.json`, and `new_records` keyed by `clip_id`
+        (precedence: `new_records` > existing `efficiency_summary.json` > `persisted_records`).
       - If `merge_existing=False`, write a fresh summary from `new_records` only.
     """
     abs_path = os.path.abspath(path)
@@ -211,6 +213,10 @@ def save_efficiency_summary(
     merged_by_id: dict[str, dict] = {}
     existing_tflops: Optional[float] = None
     existing_gpu_name: Optional[str] = None
+    if merge_existing and persisted_records:
+        for rec in persisted_records:
+            if isinstance(rec, dict) and rec.get("clip_id"):
+                merged_by_id[str(rec["clip_id"])] = rec
     if merge_existing and existing_payload is not None:
         for rec in existing_payload.get("per_clip", []):
             if isinstance(rec, dict) and rec.get("clip_id"):
@@ -232,6 +238,10 @@ def save_efficiency_summary(
     )
     if eff_summary.get("gpu_name") is None and existing_gpu_name is not None:
         eff_summary["gpu_name"] = existing_gpu_name
+    if num_total_clips is not None:
+        eff_summary["num_total_clips"] = int(num_total_clips)
+        eff_summary["num_efficiency_clips"] = int(len(merged_records))
+        eff_summary["efficiency_coverage_rate"] = float(len(merged_records) / max(1, int(num_total_clips)))
 
     payload = {
         "method_tag": method_tag,
@@ -239,6 +249,8 @@ def save_efficiency_summary(
         "per_clip": merged_records,
     }
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-    with open(abs_path, "w", encoding="utf-8") as f:
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, abs_path)
     return payload

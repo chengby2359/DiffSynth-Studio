@@ -1432,6 +1432,46 @@ def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
             stopped_early=True,
         )
         assert resolve_final_checkpoint_path(exp_full, expected_max_train_steps=2000) == os.path.abspath(ckpt_full)
+        # #2: Over-budget checkpoint (4000 != 3125) and missing `completed_updates` MUST also be rejected
+        exp_over = os.path.join(tmpdir, "exp_over_budget")
+        os.makedirs(exp_over, exist_ok=True)
+        ckpt_over = os.path.join(exp_over, "step-16000.safetensors")
+        with open(ckpt_over, "wb") as f:
+            f.write(b"stub-weights-over")
+        write_final_checkpoint_metadata(
+            output_path=exp_over,
+            final_checkpoint_name="step-16000.safetensors",
+            completed_updates=4000,
+            logger_micro_steps=16000,
+            max_train_steps=4000,
+            gradient_accumulation_steps=4,
+            save_steps=2000,
+            num_epochs=5,
+            stopped_early=True,
+        )
+        assert resolve_final_checkpoint_path(exp_over, expected_max_train_steps=3125) is None, (
+            "Over-budget checkpoint (4000 != 3125) MUST NOT be reused for fixed-budget 3125 comparison!"
+        )
+        assert resolve_final_checkpoint_path(exp_over, expected_max_train_steps=3125, exact_updates=False) == os.path.abspath(ckpt_over)
+        exp_missing_u = os.path.join(tmpdir, "exp_missing_u")
+        os.makedirs(exp_missing_u, exist_ok=True)
+        ckpt_mu = os.path.join(exp_missing_u, "step-12500.safetensors")
+        with open(ckpt_mu, "wb") as f:
+            f.write(b"stub-weights-missing-u")
+        write_final_checkpoint_metadata(
+            output_path=exp_missing_u,
+            final_checkpoint_name="step-12500.safetensors",
+            completed_updates=None,
+            logger_micro_steps=12500,
+            max_train_steps=3125,
+            gradient_accumulation_steps=4,
+            save_steps=2000,
+            num_epochs=5,
+            stopped_early=False,
+        )
+        assert resolve_final_checkpoint_path(exp_missing_u, expected_max_train_steps=3125) is None, (
+            "Metadata missing `completed_updates` MUST NOT auto-skip fixed-budget training!"
+        )
 
         # 2) #5: Distinct experiments sharing `step-4000.safetensors` produce distinct tags & config guard blocks mismatch
         c_rep = os.path.join(tmpdir, "repeat", "step-4000.safetensors")
@@ -1484,7 +1524,51 @@ def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
         except RuntimeError as err:
             assert "dit_checkpoint" in str(err) and "vfi_cond_mode" in str(err)
 
-        # 3) #6: Effective gradient accumulation resolution & ZeRO-2 YAML `auto` + CLI override
+        # #6 & #7: `infer_vfi` tracks prompt / prompt_cache_fp AND binds per-video completion to config_hash + source_video_fp
+        from infer_vfi import (
+            build_output_paths as _infer_out_paths,
+            commit_video_task_meta,
+            compute_infer_run_config_hash,
+            is_video_task_complete as _infer_task_complete,
+        )
+        pc_a = os.path.join(tmpdir, "prompt_a.pt")
+        pc_b = os.path.join(tmpdir, "prompt_b.pt")
+        save_cached_prompt_context(pc_a, "prompt A", torch.zeros((1, 4, 8)))
+        save_cached_prompt_context(pc_b, "prompt B", torch.ones((1, 4, 8)))
+        cfg_p1 = build_infer_run_config(SimpleNamespace(**{**vars(base_args), "prompt": "prompt A", "cached_prompt_emb_path": pc_a}))
+        cfg_p2 = build_infer_run_config(SimpleNamespace(**{**vars(base_args), "prompt": "prompt A", "cached_prompt_emb_path": pc_b}))
+        cfg_p3 = build_infer_run_config(SimpleNamespace(**{**vars(base_args), "prompt": "prompt B", "cached_prompt_emb_path": None}))
+        assert cfg_p1 != cfg_p2, "Swapping prompt cache file MUST change infer_vfi config!"
+        assert cfg_p1 != cfg_p3, "Changing prompt MUST change infer_vfi config!"
+
+        dir_a = os.path.join(tmpdir, "src_a")
+        dir_b = os.path.join(tmpdir, "src_b")
+        os.makedirs(dir_a, exist_ok=True)
+        os.makedirs(dir_b, exist_ok=True)
+        vid_a = os.path.join(dir_a, "movie.mp4")
+        vid_b = os.path.join(dir_b, "movie.mp4")
+        with open(vid_a, "wb") as f:
+            f.write(b"video-bytes-A")
+        with open(vid_b, "wb") as f:
+            f.write(b"video-bytes-B-longer")
+        pv_out = os.path.join(tmpdir, "per_video_out")
+        pv_args = SimpleNamespace(**{**vars(base_args), "gt_video": None, "save_inputs": False, "save_side_by_side": False})
+        pv_paths = _infer_out_paths(pv_out, "movie", "t1")
+        os.makedirs(os.path.dirname(pv_paths["vfi"]), exist_ok=True)
+        with open(pv_paths["vfi"], "wb") as f:
+            f.write(b"mp4-stub")
+        h_old = compute_infer_run_config_hash(cfg_p1)
+        h_new = compute_infer_run_config_hash(cfg_p2)
+        commit_video_task_meta(pv_out, "movie", "t1", vid_a, h_old)
+        assert _infer_task_complete(pv_out, "movie", "t1", pv_args, video_path=vid_a, expected_config_hash=h_old) is True
+        # Interrupted overwrite with new config hash MUST NOT skip video committed under old hash
+        assert _infer_task_complete(pv_out, "movie", "t1", pv_args, video_path=vid_a, expected_config_hash=h_new) is False
+        # Same-named video from another directory (`src_b/movie.mp4`) MUST NOT be skipped
+        assert _infer_task_complete(pv_out, "movie", "t1", pv_args, video_path=vid_b, expected_config_hash=h_old) is False
+
+        # 3) #6 & #8: Effective gradient accumulation resolution & ZeRO-2 YAML (both direct launch and CLI override)
+        from accelerate.utils.launch import prepare_deepspeed_cmd_env
+
         fake_acc = SimpleNamespace(gradient_accumulation_steps=4)
         assert resolve_effective_gradient_accumulation_steps(fake_acc, configured_grad_accum=2) == 4
         fake_ds_model = SimpleNamespace(gradient_accumulation_steps=lambda: 8)
@@ -1493,14 +1577,26 @@ def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
         zero2_yaml = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "scripts", "accelerate_config_zero2.yaml")
         with open(zero2_yaml, "r", encoding="utf-8") as yf:
             z2_cfg = yaml.safe_load(yf)
-        assert z2_cfg["deepspeed_config"]["gradient_accumulation_steps"] == "auto"
+        assert "gradient_accumulation_steps" not in z2_cfg["deepspeed_config"], (
+            "ZeRO-2 YAML must omit `gradient_accumulation_steps` so direct launch does not set env `auto`!"
+        )
         launch_parser = launch_command_parser()
+        # Direct launch without CLI `--gradient_accumulation_steps` must leave env unset (no `int('auto')` ValueError)
+        parsed_direct = _validate_launch_command(
+            launch_parser.parse_args(["--config_file", zero2_yaml, "examples/wanvideo/vfi/train_vfi.py"])
+        )[0]
+        parsed_direct.deepspeed_fields_from_accelerate_config = ""
+        _, env_direct = prepare_deepspeed_cmd_env(parsed_direct)
+        assert env_direct.get("ACCELERATE_GRADIENT_ACCUMULATION_STEPS") is None
+        # Script launch with explicit `--gradient_accumulation_steps 2` sets env to '2'
         parsed_2 = _validate_launch_command(
             launch_parser.parse_args(
                 ["--config_file", zero2_yaml, "--gradient_accumulation_steps", "2", "examples/wanvideo/vfi/train_vfi.py"]
             )
         )[0]
-        assert int(parsed_2.gradient_accumulation_steps) == 2
+        parsed_2.deepspeed_fields_from_accelerate_config = ""
+        _, env_cli2 = prepare_deepspeed_cmd_env(parsed_2)
+        assert env_cli2.get("ACCELERATE_GRADIENT_ACCUMULATION_STEPS") == "2"
 
         # 4) #11: Chunked `--first_clip_only` (`17` low frames with `chunk_low_frames=9` -> 2 chunks)
         #    MUST accumulate non-zero encoder/dit/decoder timings & total steps.

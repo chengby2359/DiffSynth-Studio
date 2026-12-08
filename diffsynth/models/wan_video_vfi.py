@@ -303,6 +303,12 @@ def resolve_vfi_rife_ckpt_paths(
     ckpt_dir = None
     if ckpt_raw:
         if os.path.isfile(ckpt_raw):
+            if os.path.basename(ckpt_raw) != "flownet.pkl":
+                raise ValueError(
+                    f"Unsupported RIFE checkpoint file `{ckpt_raw}`: Practical-RIFE's `load_model(ckpt_dir, -1)` "
+                    "always loads `flownet.pkl` from the checkpoint directory. Pass the directory containing "
+                    "`flownet.pkl` or the `flownet.pkl` file path itself."
+                )
             explicit_file = ckpt_raw
             ckpt_dir = os.path.dirname(ckpt_raw)
         else:

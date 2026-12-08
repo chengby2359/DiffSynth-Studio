@@ -20,11 +20,13 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     SPATIAL_PROTOCOLS,
     BenchmarkManifest,
     apply_eval_spatial_protocol,
+    compute_infer_config_hash,
     enable_offline_environment,
     has_complete_prediction_pngs,
     is_offline_mode,
     load_prediction_frames_png,
     load_task_raw_gt_frames,
+    should_allow_legacy_unmarked_clips,
     write_json_atomic,
 )
 from examples.wanvideo.vfi.benchmark.metrics.distortion import (
@@ -215,16 +217,48 @@ def evaluate_single_method_dir(
         else None
     )
 
+    enforce_clip_provenance = not getattr(args, "allow_meta_mismatch", False)
+    failed_clip_ids: set[str] = set()
+    expected_config_hash: Optional[str] = None
+    allow_legacy_unmarked = True
+    if enforce_clip_provenance and isinstance(run_meta, dict) and run_meta:
+        failed_clip_ids = {
+            str(fc.get("clip_id"))
+            for fc in (run_meta.get("failed_clips") or [])
+            if isinstance(fc, dict) and fc.get("clip_id")
+        }
+        if run_meta.get("infer_config_hash"):
+            expected_config_hash = str(run_meta["infer_config_hash"])
+        elif isinstance(run_meta.get("infer_config"), dict):
+            expected_config_hash = compute_infer_config_hash(run_meta["infer_config"])
+        allow_legacy_unmarked = should_allow_legacy_unmarked_clips(run_meta)
+
     local_clip_records: list[dict] = []
     local_missing_or_failed: list[dict] = []
 
     for idx, task in enumerate(my_clips):
         rank_tag = f"[Eval `{method_tag}` | GPU {rank}/{world_size} | {idx + 1}/{len(my_clips)}]"
-        if not has_complete_prediction_pngs(abs_pred_dir, task.clip_id, task.num_frames):
+        if enforce_clip_provenance and task.clip_id in failed_clip_ids:
             local_missing_or_failed.append(
-                {"clip_id": task.clip_id, "reason": "missing_or_incomplete_prediction_pngs"}
+                {"clip_id": task.clip_id, "reason": "failed_in_inference_run"}
             )
-            print(f"{rank_tag} MISSING predictions for `{task.clip_id}`.")
+            print(f"{rank_tag} INVALID `{task.clip_id}` (listed in run_meta.failed_clips).")
+            continue
+        if not has_complete_prediction_pngs(
+            abs_pred_dir,
+            task.clip_id,
+            task.num_frames,
+            expected_config_hash=expected_config_hash if enforce_clip_provenance else None,
+            allow_legacy_unmarked=allow_legacy_unmarked,
+        ):
+            has_raw_pngs = has_complete_prediction_pngs(abs_pred_dir, task.clip_id, task.num_frames)
+            reason = (
+                "stale_or_uncommitted_prediction_config_hash"
+                if (enforce_clip_provenance and has_raw_pngs)
+                else "missing_or_incomplete_prediction_pngs"
+            )
+            local_missing_or_failed.append({"clip_id": task.clip_id, "reason": reason})
+            print(f"{rank_tag} MISSING/INVALID predictions for `{task.clip_id}` ({reason}).")
             continue
 
         try:
