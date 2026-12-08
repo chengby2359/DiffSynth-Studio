@@ -1171,6 +1171,289 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
                 ).run()
             self.assertIn("spatial_protocol", str(ext_err.exception))
 
+    def test_13_codex_review_fixes_resume_fingerprints_manifest_eval_and_leaderboard(self):
+        import warnings
+        from types import SimpleNamespace
+        from examples.wanvideo.vfi.benchmark.export_leaderboard import render_markdown_tables
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            CLIP_META_FILENAME,
+            BenchmarkManifest,
+            clip_prediction_dir,
+            compute_manifest_hash,
+            load_prediction_frames_png,
+            validate_skip_existing_run_meta,
+        )
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import (
+            build_benchmark_infer_config,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seq_root = os.path.join(tmp, "xtest_mock", "test")
+            for name in ("TEST01", "TEST02"):
+                sdir = os.path.join(seq_root, name)
+                os.makedirs(sdir, exist_ok=True)
+                for idx, im in enumerate(_make_moving_square_frames(17, width=96, height=64)):
+                    im.save(os.path.join(sdir, f"{idx:04d}.png"))
+
+            manifest_json = build_xtest_manifests(
+                os.path.join(tmp, "xtest_mock"),
+                os.path.join(tmp, "manifests"),
+                interp_factors=[4],
+                clip_length=17,
+            )[0]
+            manifest = BenchmarkManifest.load(manifest_json)
+            infer_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "run_benchmark_infer.py")
+            eval_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "evaluate_benchmark.py")
+
+            # --- #2: Interrupted overwrite (`linear` -> `nearest`, crashes after clip 1) + `--skip_existing` resume ---
+            ref_nearest = os.path.join(tmp, "ref_nearest")
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", ref_nearest,
+                    "--method", "nearest", "--method_tag", "nearest",
+                    "--spatial_protocol", "native_pad",
+                    "--save_preview_videos", "0", "--device", "cpu",
+                ],
+                check=True,
+            )
+
+            mixed_dir = os.path.join(tmp, "overwrite_resume")
+            # Initial full run with `linear` (2 clips)
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", mixed_dir,
+                    "--method", "linear", "--method_tag", "mixed",
+                    "--spatial_protocol", "native_pad",
+                    "--save_preview_videos", "0", "--device", "cpu",
+                ],
+                check=True,
+            )
+            # Overwrite WITHOUT `--skip_existing`, stopping after clip 1 (`--max_clips 1` simulates crash after clip 1)
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", mixed_dir,
+                    "--method", "nearest", "--method_tag", "mixed",
+                    "--spatial_protocol", "native_pad",
+                    "--max_clips", "1",
+                    "--save_preview_videos", "0", "--device", "cpu",
+                ],
+                check=True,
+            )
+            # Simulate crash before completion by setting status="running" (clip2 still holds `linear` PNGs & old `.clip_meta.json`)
+            meta_p = os.path.join(mixed_dir, "run_meta.json")
+            with open(meta_p, "r", encoding="utf-8") as f:
+                m_mid = json.load(f)
+            m_mid["status"] = "running"
+            with open(meta_p, "w", encoding="utf-8") as f:
+                json.dump(m_mid, f, indent=2)
+
+            # Now resume full 2 clips with `nearest --skip_existing`: clip 2 MUST be re-run as `nearest`, NOT skipped!
+            subprocess.run(
+                [
+                    sys.executable, infer_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--output_dir", mixed_dir,
+                    "--method", "nearest", "--method_tag", "mixed",
+                    "--spatial_protocol", "native_pad",
+                    "--save_preview_videos", "0", "--skip_existing", "--device", "cpu",
+                ],
+                check=True,
+            )
+            for clip in manifest.clips:
+                got_frames = load_prediction_frames_png(mixed_dir, clip.clip_id, clip.num_frames)
+                ref_frames = load_prediction_frames_png(ref_nearest, clip.clip_id, clip.num_frames)
+                for f_got, f_ref in zip(got_frames, ref_frames):
+                    self.assertTrue(
+                        np.array_equal(np.asarray(f_got), np.asarray(f_ref)),
+                        f"Clip `{clip.clip_id}` retained stale `linear` predictions after overwrite+resume!",
+                    )
+                self.assertTrue(os.path.isfile(os.path.join(clip_prediction_dir(mixed_dir, clip.clip_id), CLIP_META_FILENAME)))
+
+            # --- #3: `build_benchmark_infer_config` captures `lora_alpha` & resolved RIFE `flownet.pkl` fingerprint ---
+            rife_repo = os.path.join(tmp, "rife_repo")
+            rife_v1 = os.path.join(rife_repo, "train_log")
+            rife_v2 = os.path.join(tmp, "rife_v2")
+            os.makedirs(rife_v1, exist_ok=True)
+            os.makedirs(rife_v2, exist_ok=True)
+            with open(os.path.join(rife_v1, "flownet.pkl"), "wb") as f:
+                f.write(b"rife-v4.25-weights")
+            with open(os.path.join(rife_v2, "flownet.pkl"), "wb") as f:
+                f.write(b"rife-v4.26-weights-longer")
+            fake_lora = os.path.join(tmp, "lora.safetensors")
+            with open(fake_lora, "wb") as f:
+                f.write(b"lora-stub")
+
+            def _wan_args(**overrides):
+                base = dict(
+                    method="wan_vfi",
+                    spatial_protocol="resize_crop_480p",
+                    height=480,
+                    width=832,
+                    dit_checkpoint=None,
+                    lora_checkpoint=fake_lora,
+                    lora_alpha=1.0,
+                    base_dit_path=None,
+                    vae_path=None,
+                    vfi_base_in_dim=48,
+                    vfi_in_dim=100,
+                    vfi_cond_mode="pre_interp",
+                    vfi_pre_interp_mode="rife",
+                    vfi_use_mask=True,
+                    vfi_channel_order="latent_first",
+                    vfi_rife_scale=1.0,
+                    vfi_rife_repo_dir=rife_repo,
+                    vfi_rife_ckpt_path=rife_v1,
+                    chunk_low_frames=17,
+                    prompt="p",
+                    inp_prompt="",
+                    negative_prompt="",
+                    cfg_scale=1.0,
+                    num_inference_steps=50,
+                    sigma_shift=5.0,
+                    seed=0,
+                    tiled=False,
+                    tile_size_h=30,
+                    tile_size_w=52,
+                    tile_stride_h=15,
+                    tile_stride_w=26,
+                    replace_keyframes=False,
+                    low_vram=False,
+                    fp8_offload=False,
+                    vram_limit=None,
+                )
+                base.update(overrides)
+                return SimpleNamespace(**base)
+
+            cfg_base = build_benchmark_infer_config(_wan_args(), manifest)
+            cfg_alpha0 = build_benchmark_infer_config(_wan_args(lora_alpha=0.0), manifest)
+            cfg_rife2 = build_benchmark_infer_config(_wan_args(vfi_rife_ckpt_path=rife_v2), manifest)
+            self.assertNotEqual(cfg_base, cfg_alpha0, "Changing lora_alpha MUST change infer_config!")
+            self.assertNotEqual(cfg_base, cfg_rife2, "Changing RIFE checkpoint MUST change infer_config!")
+            self.assertIsNotNone(cfg_base["vfi_rife_flownet_fp"])
+            self.assertNotEqual(cfg_base["vfi_rife_flownet_fp"], cfg_rife2["vfi_rife_flownet_fp"])
+
+            # --- #7: `BenchmarkManifest.load()` recomputes content hash even if JSON has stale `manifest_hash` ---
+            edited_manifest_path = os.path.join(tmp, "edited_manifest.json")
+            with open(manifest_json, "r", encoding="utf-8") as f:
+                raw_m = json.load(f)
+            stale_hash = raw_m["manifest_hash"]
+            # Change a clip's gt_frame_paths basename without updating stored `manifest_hash`
+            raw_m["clips"][0]["gt_frame_paths"][0] = os.path.join(
+                os.path.dirname(raw_m["clips"][0]["gt_frame_paths"][0]), "0001.png"
+            )
+            with open(edited_manifest_path, "w", encoding="utf-8") as f:
+                json.dump(raw_m, f, indent=2)
+            with warnings.catch_warnings(record=True) as caught_w:
+                warnings.simplefilter("always")
+                reloaded = BenchmarkManifest.load(edited_manifest_path)
+            self.assertNotEqual(reloaded.manifest_hash, stale_hash)
+            self.assertEqual(reloaded.manifest_hash, compute_manifest_hash(reloaded.clips))
+            self.assertTrue(any("Content hash mismatch" in str(w.message) for w in caught_w))
+
+            # --- #8: `evaluate_benchmark.py` rejects mismatched manifest & preserves existing `eval_summary.json` ---
+            subprocess.run(
+                [
+                    sys.executable, eval_py, "--offline",
+                    "--manifest", manifest_json,
+                    "--pred_dirs", ref_nearest,
+                    "--spatial_protocol", "native_pad",
+                    "--metrics", "psnr",
+                    "--device", "cpu",
+                ],
+                check=True,
+            )
+            eval_sum_path = os.path.join(ref_nearest, "eval_summary.json")
+            with open(eval_sum_path, "r", encoding="utf-8") as f:
+                orig_eval_sum = json.load(f)
+
+            rc_wrong_m = subprocess.run(
+                [
+                    sys.executable, eval_py, "--offline",
+                    "--manifest", edited_manifest_path,
+                    "--pred_dirs", ref_nearest,
+                    "--spatial_protocol", "native_pad",
+                    "--metrics", "psnr",
+                    "--device", "cpu",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(rc_wrong_m.returncode, 0, "Expected fail-fast on mismatched manifest_hash!")
+            self.assertIn("manifest_hash", rc_wrong_m.stderr + rc_wrong_m.stdout)
+            with open(eval_sum_path, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), orig_eval_sum)
+
+            # --- #10: Legacy `linear` & `wan2.2_vae_oracle` `run_meta.json` (with unused diffusion defaults) resume cleanly ---
+            for legacy_method, extra_legacy in (
+                ("linear", {"tiled": False, "replace_keyframes": False}),
+                ("wan2.2_vae_oracle", {"tiled": False, "replace_keyframes": False}),
+            ):
+                leg_dir = os.path.join(tmp, f"legacy_{legacy_method}")
+                os.makedirs(leg_dir, exist_ok=True)
+                with open(os.path.join(leg_dir, "run_meta.json"), "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "method": legacy_method,
+                            "manifest_hash": manifest.manifest_hash,
+                            "spatial_protocol": "resize_crop_480p",
+                            "target_480p_size": "832x480",
+                            "cfg_scale": 1.0,
+                            "num_inference_steps": 50,
+                            "sigma_shift": 5.0,
+                            "seed": 0,
+                            **extra_legacy,
+                        },
+                        f,
+                    )
+                cur_cfg = build_benchmark_infer_config(
+                    _wan_args(
+                        method=legacy_method,
+                        dit_checkpoint=None,
+                        lora_checkpoint=None,
+                        vfi_cond_mode=None,
+                        vfi_pre_interp_mode=None,
+                    ),
+                    manifest,
+                )
+                # Identical config MUST pass against legacy metadata
+                validate_skip_existing_run_meta(leg_dir, cur_cfg)
+                # Switching method MUST still fail
+                wrong_method_cfg = build_benchmark_infer_config(
+                    _wan_args(method="nearest", dit_checkpoint=None, lora_checkpoint=None),
+                    manifest,
+                )
+                with self.assertRaises(RuntimeError):
+                    validate_skip_existing_run_meta(leg_dir, wrong_method_cfg)
+
+            # --- #12: Leaderboard highlights `JumpRatio(≈1)` closest to 1.0 (NOT smallest `0.926`) ---
+            def _lb_row(tag, jr):
+                return {
+                    "method_tag": tag,
+                    "valid_str": "16/16",
+                    "headline": {"norm_boundary_jump_ratio": jr},
+                    "e2e_s": 1.0,
+                    "ms_per_frame": 15.0,
+                    "nfe": 0,
+                    "tflops": None,
+                    "peak_vram_gib": 1.0,
+                    "per_clip": {},
+                }
+
+            md_out = render_markdown_tables(
+                {("davis", "resize_crop_480p"): [_lb_row("linear", 0.926), _lb_row("wan_vfi", 1.000), _lb_row("rife", 0.995)]}
+            )
+            self.assertIn("JumpRatio(≈1)", md_out)
+            self.assertIn("**1.000**", md_out)
+            self.assertIn("<u>0.995</u>", md_out)
+            self.assertNotIn("**0.926**", md_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -27,17 +27,23 @@ from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
     sync_and_perf_counter,
 )
 from examples.wanvideo.vfi.benchmark.manifest_schema import (
+    CLIP_META_FILENAME,
+    CLIP_META_VERSION,
     SPATIAL_PROTOCOLS,
     BenchmarkClipTask,
     BenchmarkManifest,
     apply_eval_spatial_protocol,
     build_path_fingerprint,
+    clip_prediction_dir,
+    compute_infer_config_hash,
     enable_offline_environment,
     extract_input_keyframes,
     has_complete_prediction_pngs,
     is_offline_mode,
     load_task_raw_gt_frames,
+    prepare_fresh_overwrite_dir,
     save_prediction_frames_png,
+    should_allow_legacy_unmarked_clips,
     validate_skip_existing_run_meta,
     write_json_atomic,
 )
@@ -280,12 +286,15 @@ class ExternalVFIAdapter(ABC):
         abs_out = os.path.abspath(self.args.output_dir)
         method_tag = self.args.method_tag or self.method_name
         infer_config = self._build_infer_compat_config(manifest)
+        infer_config_hash = compute_infer_config_hash(infer_config)
 
-        if self.args.skip_existing:
-            validate_skip_existing_run_meta(abs_out, infer_config)
+        existing_meta = validate_skip_existing_run_meta(abs_out, infer_config) if self.args.skip_existing else None
+        allow_legacy_unmarked = should_allow_legacy_unmarked_clips(existing_meta) if self.args.skip_existing else False
 
         os.makedirs(abs_out, exist_ok=True)
         run_meta_path = os.path.join(abs_out, "run_meta.json")
+        if not self.args.skip_existing:
+            prepare_fresh_overwrite_dir(abs_out)
         if (not self.args.skip_existing) or (not os.path.isfile(run_meta_path)):
             write_json_atomic(
                 run_meta_path,
@@ -304,6 +313,8 @@ class ExternalVFIAdapter(ABC):
                     "target_480p_size": infer_config["target_480p_size"],
                     "offline": is_offline_mode(self.args.offline),
                     "infer_config": infer_config,
+                    "infer_config_hash": infer_config_hash,
+                    "clip_meta_version": CLIP_META_VERSION,
                     "num_total_clips": len(clips),
                     "num_failed_clips": 0,
                     "failed_clips": [],
@@ -321,7 +332,13 @@ class ExternalVFIAdapter(ABC):
         exec_idx = 0
 
         for idx, task in enumerate(clips):
-            if self.args.skip_existing and has_complete_prediction_pngs(abs_out, task.clip_id, task.num_frames):
+            if self.args.skip_existing and has_complete_prediction_pngs(
+                abs_out,
+                task.clip_id,
+                task.num_frames,
+                expected_config_hash=infer_config_hash,
+                allow_legacy_unmarked=allow_legacy_unmarked,
+            ):
                 print(f"[{method_tag} | {idx + 1}/{len(clips)}] Skipping existing `{task.clip_id}`.")
                 continue
             try:
@@ -354,7 +371,7 @@ class ExternalVFIAdapter(ABC):
                         f"Adapter `{method_tag}` returned {len(pred_frames)} frames, expected {task.num_frames}."
                     )
 
-                save_prediction_frames_png(pred_frames, abs_out, task.clip_id)
+                save_prediction_frames_png(pred_frames, abs_out, task.clip_id, config_hash=infer_config_hash)
 
                 save_preview = save_preview_limit < 0 or idx < save_preview_limit
                 if save_preview:
@@ -397,6 +414,10 @@ class ExternalVFIAdapter(ABC):
             measured_task_tflops=profiler.measured_task_tflops,
             merge_existing=self.args.skip_existing,
         )
+        all_have_clip_meta = all(
+            os.path.isfile(os.path.join(clip_prediction_dir(abs_out, t.clip_id), CLIP_META_FILENAME))
+            for t in clips
+        )
         run_meta = {
             "status": "completed" if len(failures) == 0 else "completed_with_failures",
             "method": self.method_name,
@@ -412,11 +433,14 @@ class ExternalVFIAdapter(ABC):
             "target_480p_size": infer_config["target_480p_size"],
             "offline": is_offline_mode(self.args.offline),
             "infer_config": infer_config,
+            "infer_config_hash": infer_config_hash,
             "num_total_clips": len(clips),
             "num_failed_clips": len(failures),
             "failed_clips": failures,
             "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
+        if not (allow_legacy_unmarked and not all_have_clip_meta):
+            run_meta["clip_meta_version"] = CLIP_META_VERSION
         write_json_atomic(os.path.join(abs_out, "run_meta.json"), run_meta)
         if self.args.skip_existing and not profiler.records and had_existing_eff:
             print(

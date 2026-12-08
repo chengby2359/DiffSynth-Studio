@@ -32,6 +32,7 @@ from diffsynth.models.wan_video_vfi import (
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
     resolve_vfi_cond_config,
+    resolve_vfi_rife_ckpt_paths,
     validate_vfi_vae_compatibility,
 )
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
@@ -44,18 +45,24 @@ from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
     sync_and_perf_counter,
 )
 from examples.wanvideo.vfi.benchmark.manifest_schema import (
+    CLIP_META_FILENAME,
+    CLIP_META_VERSION,
     SPATIAL_PROTOCOLS,
     BenchmarkClipTask,
     BenchmarkManifest,
     apply_eval_spatial_protocol,
     build_path_fingerprint,
+    clip_prediction_dir,
+    compute_infer_config_hash,
     enable_offline_environment,
     extract_input_keyframes,
     has_complete_prediction_pngs,
     is_offline_mode,
     load_task_raw_gt_frames,
     pad_frames_for_divisor,
+    prepare_fresh_overwrite_dir,
     save_prediction_frames_png,
+    should_allow_legacy_unmarked_clips,
     unpad_frames,
     validate_skip_existing_run_meta,
     write_json_atomic,
@@ -756,6 +763,20 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
     uses_diffusion = is_wan_vfi or is_inp
     uses_vae = is_wan_vfi or is_oracle or is_inp
 
+    uses_rife_pre_interp = bool(
+        is_wan_vfi
+        and getattr(args, "vfi_cond_mode", None) == "pre_interp"
+        and args.vfi_pre_interp_mode == "rife"
+    )
+    rife_paths = (
+        resolve_vfi_rife_ckpt_paths(
+            repo_dir=getattr(args, "vfi_rife_repo_dir", None),
+            ckpt_path=getattr(args, "vfi_rife_ckpt_path", None),
+        )
+        if uses_rife_pre_interp
+        else None
+    )
+
     cfg = {
         "method": args.method,
         "manifest_hash": manifest.manifest_hash,
@@ -765,6 +786,7 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         "dit_checkpoint_fp": build_path_fingerprint(args.dit_checkpoint) if is_wan_vfi else None,
         "lora_checkpoint": os.path.abspath(args.lora_checkpoint) if (is_wan_vfi and args.lora_checkpoint) else None,
         "lora_checkpoint_fp": build_path_fingerprint(args.lora_checkpoint) if is_wan_vfi else None,
+        "lora_alpha": float(args.lora_alpha) if (is_wan_vfi and args.lora_checkpoint) else None,
         "base_dit_path": os.path.abspath(args.base_dit_path) if (is_wan_vfi and args.base_dit_path) else None,
         "vae_path": os.path.abspath(args.vae_path) if (uses_vae and args.vae_path) else None,
         "vfi_base_in_dim": getattr(args, "vfi_base_in_dim", None) if is_wan_vfi else None,
@@ -777,11 +799,11 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         ),
         "vfi_use_mask": getattr(args, "vfi_use_mask", None) if is_wan_vfi else None,
         "vfi_channel_order": getattr(args, "vfi_channel_order", None) if is_wan_vfi else None,
-        "vfi_rife_scale": (
-            float(args.vfi_rife_scale)
-            if (is_wan_vfi and getattr(args, "vfi_cond_mode", None) == "pre_interp" and args.vfi_pre_interp_mode == "rife")
-            else None
-        ),
+        "vfi_rife_scale": float(args.vfi_rife_scale) if uses_rife_pre_interp else None,
+        "vfi_rife_repo_dir": rife_paths["repo_dir"] if rife_paths else None,
+        "vfi_rife_ckpt_dir": rife_paths["ckpt_dir"] if rife_paths else None,
+        "vfi_rife_flownet_fp": build_path_fingerprint(rife_paths["flownet_path"]) if rife_paths else None,
+        "vfi_rife_model_py_fp": build_path_fingerprint(rife_paths["model_py_path"]) if rife_paths else None,
         "chunk_low_frames": int(args.chunk_low_frames) if is_wan_vfi else None,
         "prompt": args.prompt if is_wan_vfi else (args.inp_prompt if is_inp else None),
         "negative_prompt": args.negative_prompt if (uses_diffusion and float(args.cfg_scale) != 1.0) else None,
@@ -806,12 +828,14 @@ def _build_run_meta_payload(
     method_tag: str,
     resolved_vfi_cfg: Optional[dict],
     infer_config: dict,
+    infer_config_hash: str,
     pipe: Optional[WanVideoPipeline],
     num_total_clips: int,
     all_fails: list[dict],
     status: str,
+    clip_meta_version: Optional[int] = CLIP_META_VERSION,
 ) -> dict:
-    return {
+    payload = {
         "status": status,
         "method": args.method,
         "method_tag": method_tag,
@@ -825,6 +849,7 @@ def _build_run_meta_payload(
         "offline": is_offline_mode(args.offline),
         "dit_checkpoint": args.dit_checkpoint,
         "lora_checkpoint": args.lora_checkpoint,
+        "lora_alpha": args.lora_alpha if args.lora_checkpoint else None,
         "vfi_base_in_dim": getattr(args, "vfi_base_in_dim", None) if args.method == "wan_vfi" else None,
         "vfi_in_dim": getattr(args, "vfi_in_dim", None) if args.method == "wan_vfi" else None,
         "vae_z_dim": (
@@ -848,11 +873,15 @@ def _build_run_meta_payload(
         "tiled": args.tiled,
         "replace_keyframes": args.replace_keyframes,
         "infer_config": infer_config,
+        "infer_config_hash": infer_config_hash,
         "num_total_clips": num_total_clips,
         "num_failed_clips": len(all_fails),
         "failed_clips": all_fails,
         "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
+    if clip_meta_version is not None:
+        payload["clip_meta_version"] = int(clip_meta_version)
+    return payload
 
 
 def main():
@@ -870,16 +899,19 @@ def main():
     method_tag = args.method_tag or args.method
     abs_out = os.path.abspath(args.output_dir)
     infer_config = build_benchmark_infer_config(args, manifest)
+    infer_config_hash = compute_infer_config_hash(infer_config)
 
     # Fail-fast configuration compatibility check before skipping or mutating outputs
-    if args.skip_existing:
-        validate_skip_existing_run_meta(abs_out, infer_config)
+    existing_meta = validate_skip_existing_run_meta(abs_out, infer_config) if args.skip_existing else None
+    allow_legacy_unmarked = should_allow_legacy_unmarked_clips(existing_meta) if args.skip_existing else False
 
     if rank == 0:
         os.makedirs(abs_out, exist_ok=True)
         if args.save_preview_videos != 0:
             os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
         run_meta_path = os.path.join(abs_out, "run_meta.json")
+        if not args.skip_existing:
+            prepare_fresh_overwrite_dir(abs_out)
         if (not args.skip_existing) or (not os.path.isfile(run_meta_path)):
             init_meta = _build_run_meta_payload(
                 args=args,
@@ -887,10 +919,12 @@ def main():
                 method_tag=method_tag,
                 resolved_vfi_cfg=resolved_vfi_cfg,
                 infer_config=infer_config,
+                infer_config_hash=infer_config_hash,
                 pipe=None,
                 num_total_clips=len(all_clips),
                 all_fails=[],
                 status="running",
+                clip_meta_version=CLIP_META_VERSION,
             )
             write_json_atomic(run_meta_path, init_meta)
         vfi_desc = ""
@@ -908,7 +942,16 @@ def main():
         dist.barrier()
 
     needs_infer = any(
-        not (args.skip_existing and has_complete_prediction_pngs(abs_out, task.clip_id, task.num_frames))
+        not (
+            args.skip_existing
+            and has_complete_prediction_pngs(
+                abs_out,
+                task.clip_id,
+                task.num_frames,
+                expected_config_hash=infer_config_hash,
+                allow_legacy_unmarked=allow_legacy_unmarked,
+            )
+        )
         for task in my_clips
     )
     pipe: Optional[WanVideoPipeline] = None
@@ -928,7 +971,13 @@ def main():
         global_idx = rank + clip_i * world_size
         rank_prefix = f"[GPU {rank}/{world_size} | {clip_i + 1}/{len(my_clips)}]"
         try:
-            if args.skip_existing and has_complete_prediction_pngs(abs_out, task.clip_id, task.num_frames):
+            if args.skip_existing and has_complete_prediction_pngs(
+                abs_out,
+                task.clip_id,
+                task.num_frames,
+                expected_config_hash=infer_config_hash,
+                allow_legacy_unmarked=allow_legacy_unmarked,
+            ):
                 print(f"{rank_prefix} Skipping existing `{task.clip_id}`.")
                 continue
 
@@ -966,7 +1015,7 @@ def main():
                     f"Clip `{task.clip_id}` produced {len(pred_frames)} frames, expected {task.num_frames}."
                 )
 
-            save_prediction_frames_png(pred_frames, abs_out, task.clip_id)
+            save_prediction_frames_png(pred_frames, abs_out, task.clip_id, config_hash=infer_config_hash)
 
             save_preview = args.save_preview_videos < 0 or global_idx < args.save_preview_videos
             if save_preview:
@@ -1021,16 +1070,23 @@ def main():
             measured_task_tflops=profiler.measured_task_tflops,
             merge_existing=args.skip_existing,
         )
+        all_have_clip_meta = all(
+            os.path.isfile(os.path.join(clip_prediction_dir(abs_out, t.clip_id), CLIP_META_FILENAME))
+            for t in all_clips
+        )
+        out_clip_meta_version = None if (allow_legacy_unmarked and not all_have_clip_meta) else CLIP_META_VERSION
         run_meta = _build_run_meta_payload(
             args=args,
             manifest=manifest,
             method_tag=method_tag,
             resolved_vfi_cfg=resolved_vfi_cfg,
             infer_config=infer_config,
+            infer_config_hash=infer_config_hash,
             pipe=pipe,
             num_total_clips=len(all_clips),
             all_fails=all_fails,
             status="completed" if len(all_fails) == 0 else "completed_with_failures",
+            clip_meta_version=out_clip_meta_version,
         )
         write_json_atomic(os.path.join(abs_out, "run_meta.json"), run_meta)
         if args.skip_existing and not all_recs and had_existing_eff:

@@ -280,6 +280,66 @@ def align_low_fps_latents(z_low: torch.Tensor, vfi_stride: int = 4) -> torch.Ten
     return torch.cat([z_first, z_rest], dim=2)
 
 
+def resolve_vfi_rife_ckpt_paths(
+    repo_dir: Optional[str] = None,
+    ckpt_path: Optional[str] = None,
+) -> dict[str, Optional[str]]:
+    """
+    Resolve effective Practical-RIFE repository, checkpoint directory, `flownet.pkl`, and
+    model definition file using the same precedence as `VFI_RIFEPreInterpolator`:
+    explicit arguments -> `VFI_RIFE_REPO_DIR` / `VFI_RIFE_CKPT_PATH` env vars -> `<repo_dir>/train_log`.
+    """
+    eff_repo = repo_dir or os.environ.get("VFI_RIFE_REPO_DIR")
+    eff_ckpt = ckpt_path or os.environ.get("VFI_RIFE_CKPT_PATH")
+    abs_repo = os.path.abspath(eff_repo) if eff_repo else None
+
+    ckpt_raw = None
+    if eff_ckpt:
+        ckpt_raw = os.path.abspath(eff_ckpt)
+    elif abs_repo:
+        ckpt_raw = os.path.join(abs_repo, "train_log")
+
+    explicit_file = None
+    ckpt_dir = None
+    if ckpt_raw:
+        if os.path.isfile(ckpt_raw):
+            explicit_file = ckpt_raw
+            ckpt_dir = os.path.dirname(ckpt_raw)
+        else:
+            ckpt_dir = ckpt_raw
+            if os.path.isdir(ckpt_dir):
+                has_direct = os.path.isfile(os.path.join(ckpt_dir, "RIFE_HDv3.py")) or os.path.isfile(
+                    os.path.join(ckpt_dir, "flownet.pkl")
+                )
+                nested = os.path.join(ckpt_dir, "train_log")
+                if not has_direct and os.path.isdir(nested):
+                    if os.path.isfile(os.path.join(nested, "RIFE_HDv3.py")) or os.path.isfile(
+                        os.path.join(nested, "flownet.pkl")
+                    ):
+                        ckpt_dir = nested
+
+    flownet_path = None
+    if explicit_file and os.path.isfile(explicit_file):
+        flownet_path = explicit_file
+    elif ckpt_dir:
+        cand_flownet = os.path.join(ckpt_dir, "flownet.pkl")
+        if os.path.isfile(cand_flownet):
+            flownet_path = cand_flownet
+
+    model_py_path = None
+    if ckpt_dir and os.path.isfile(os.path.join(ckpt_dir, "RIFE_HDv3.py")):
+        model_py_path = os.path.join(ckpt_dir, "RIFE_HDv3.py")
+    elif abs_repo and os.path.isfile(os.path.join(abs_repo, "model", "RIFE.py")):
+        model_py_path = os.path.join(abs_repo, "model", "RIFE.py")
+
+    return {
+        "repo_dir": abs_repo,
+        "ckpt_dir": ckpt_dir,
+        "flownet_path": flownet_path,
+        "model_py_path": model_py_path,
+    }
+
+
 class VFI_RIFEPreInterpolator:
     """
     Non-parameterized inference wrapper around `Practical-RIFE` (or a custom pair interpolator callable)
@@ -316,20 +376,11 @@ class VFI_RIFEPreInterpolator:
         if self.pair_interp_fn is not None:
             return
         if self._rife_model is None:
-            abs_repo = os.path.abspath(self.repo_dir)
-            ckpt_raw = os.path.abspath(self.ckpt_path or os.path.join(abs_repo, "train_log"))
-            ckpt_dir = os.path.dirname(ckpt_raw) if os.path.isfile(ckpt_raw) else ckpt_raw
-            if not os.path.isdir(ckpt_dir):
+            resolved = resolve_vfi_rife_ckpt_paths(self.repo_dir, self.ckpt_path)
+            abs_repo = resolved["repo_dir"]
+            ckpt_dir = resolved["ckpt_dir"]
+            if not ckpt_dir or not os.path.isdir(ckpt_dir):
                 raise FileNotFoundError(f"RIFE checkpoint directory not found: `{ckpt_dir}`")
-            has_direct = os.path.isfile(os.path.join(ckpt_dir, "RIFE_HDv3.py")) or os.path.isfile(
-                os.path.join(ckpt_dir, "flownet.pkl")
-            )
-            nested = os.path.join(ckpt_dir, "train_log")
-            if not has_direct and os.path.isdir(nested):
-                if os.path.isfile(os.path.join(nested, "RIFE_HDv3.py")) or os.path.isfile(
-                    os.path.join(nested, "flownet.pkl")
-                ):
-                    ckpt_dir = nested
 
             for p in (ckpt_dir, abs_repo):
                 if p in sys.path:

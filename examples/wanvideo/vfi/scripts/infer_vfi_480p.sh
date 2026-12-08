@@ -34,6 +34,7 @@ NUM_GT_FRAMES="${NUM_GT_FRAMES:-}"            # Optional explicit max frames in 
 
 DIT_CKPT="${DIT_CKPT:-}"                      # Path to full-finetuned 36-ch DiT .safetensors
 LORA_CKPT="${LORA_CKPT:-}"                    # Or path to LoRA + patch_embedding .safetensors
+CKPT_TAG="${CKPT_TAG:-}"                      # Optional explicit output tag override (default: <exp_dir>_<step>)
 PROMPT_CACHE="${PROMPT_CACHE:-}"              # Optional explicit path to fixed_prompt_context.pt
 
 HEIGHT="${HEIGHT:-480}"
@@ -71,6 +72,9 @@ if [[ -n "${DIT_CKPT}" ]]; then
 fi
 if [[ -n "${LORA_CKPT}" ]]; then
   EXTRA_ARGS+=(--lora_checkpoint "${LORA_CKPT}")
+fi
+if [[ -n "${CKPT_TAG}" ]]; then
+  EXTRA_ARGS+=(--ckpt_tag "${CKPT_TAG}")
 fi
 if [[ -n "${PROMPT_CACHE}" ]]; then
   EXTRA_ARGS+=(--cached_prompt_emb_path "${PROMPT_CACHE}")

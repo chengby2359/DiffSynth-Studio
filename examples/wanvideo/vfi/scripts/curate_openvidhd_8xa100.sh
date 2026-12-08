@@ -174,9 +174,10 @@ elif [[ "${MODE}" == "curriculum" ]]; then
     --num_epochs 20 \
     "${TRAIN_EXCLUDE[@]}"
 
-  STAGE1_FINAL_CKPT="$(python - "${STAGE1_OUT}" <<'PY'
+  STAGE1_FINAL_CKPT="$(python - "${STAGE1_OUT}" "${STAGE1_STEPS}" <<'PY'
 import json, os, sys
 out_dir = os.path.abspath(sys.argv[1])
+expected_updates = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
 meta_path = os.path.join(out_dir, "final_checkpoint.json")
 if not os.path.isfile(meta_path):
     sys.stderr.write(f"[Error] Missing Stage-1 final checkpoint metadata: {meta_path}\n")
@@ -192,6 +193,20 @@ resolved = next((p for p in cands if os.path.isfile(p) and os.path.getsize(p) > 
 if resolved is None:
     sys.stderr.write(f"[Error] Stage-1 final checkpoint recorded in {meta_path} does not exist on disk.\n")
     sys.exit(1)
+if expected_updates is not None:
+    rec_u = meta.get("completed_updates")
+    rec_m = meta.get("max_train_steps")
+    if rec_u is not None:
+        if int(rec_u) < expected_updates:
+            sys.stderr.write(
+                f"[Error] Stage-1 checkpoint under-trained: completed_updates={rec_u} < expected {expected_updates}.\n"
+            )
+            sys.exit(1)
+    elif rec_m is None or int(rec_m) < expected_updates:
+        sys.stderr.write(
+            f"[Error] Stage-1 checkpoint metadata does not meet expected_updates={expected_updates} (meta={meta}).\n"
+        )
+        sys.exit(1)
 sys.stderr.write(
     f"[Curriculum] Resolved Stage-1 final checkpoint: {resolved} "
     f"(updates={meta.get('completed_updates')}, micro_steps={meta.get('logger_micro_steps')})\n"

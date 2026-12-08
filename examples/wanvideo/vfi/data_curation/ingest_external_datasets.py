@@ -90,16 +90,37 @@ def hamming_distance64(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
-def build_benchmark_dhash_set(manifest_dir: Optional[str]) -> set[int]:
+def _uniform_sample_indices(length: int, max_points: int = 5) -> list[int]:
+    if length <= 0:
+        return []
+    if length <= max_points:
+        return list(range(length))
+    return sorted({int(round(i * (length - 1) / float(max_points - 1))) for i in range(max_points)})
+
+
+def build_benchmark_dhash_set(
+    manifest_dir: Optional[str],
+    resizer: Optional[ImageCropAndResize] = None,
+) -> set[int]:
     """
     Scan benchmark manifest JSON files (`outputs/vfi_manifests/*.json`) and compute 64-bit dHashes
-    of start/mid/end frames of every benchmark clip (supporting both `gt_frame_paths` and
-    video-backed manifests using `source_video_path` + `gt_frame_indices`, e.g. OpenVidHD-Val)
-    to guarantee zero near-duplicate data leakage.
+    of representative frames (endpoints + interior quartiles) of every benchmark clip (supporting
+    both `gt_frame_paths` and video-backed manifests using `source_video_path` + `gt_frame_indices`,
+    e.g. OpenVidHD-Val) to guarantee zero near-duplicate data leakage.
+
+    When `resizer` is provided, applies the exact same spatial crop/resize used for candidate
+    training proxy sequences so non-16:9 videos produce aligned perceptual hashes.
     """
     hashes: set[int] = set()
     if not manifest_dir or not os.path.isdir(manifest_dir):
         return hashes
+
+    def _hash_pil(im: Image.Image) -> int:
+        rgb = im.convert("RGB")
+        if resizer is not None:
+            rgb = resizer(rgb)
+        return compute_image_dhash64(rgb)
+
     for fn in sorted(os.listdir(manifest_dir)):
         if not fn.endswith(".json"):
             continue
@@ -117,11 +138,11 @@ def build_benchmark_dhash_set(manifest_dir: Optional[str]) -> set[int]:
             try:
                 gpaths = clip.get("gt_frame_paths") or []
                 if gpaths:
-                    sample_idxs = sorted({0, len(gpaths) // 2, len(gpaths) - 1})
+                    sample_idxs = _uniform_sample_indices(len(gpaths), max_points=5)
                     for idx in sample_idxs:
                         if 0 <= idx < len(gpaths) and os.path.isfile(gpaths[idx]):
                             with Image.open(gpaths[idx]) as im:
-                                hashes.add(compute_image_dhash64(im))
+                                hashes.add(_hash_pil(im))
                     continue
 
                 src_video = clip.get("source_video_path")
@@ -131,7 +152,7 @@ def build_benchmark_dhash_set(manifest_dir: Optional[str]) -> set[int]:
                         nf = int(clip.get("num_frames") or 0)
                         raw_indices = list(range(nf)) if nf > 0 else []
                     if raw_indices:
-                        pick_pos = sorted({0, len(raw_indices) // 2, len(raw_indices) - 1})
+                        pick_pos = _uniform_sample_indices(len(raw_indices), max_points=5)
                         wanted_indices = sorted(
                             {int(raw_indices[p]) for p in pick_pos if 0 <= p < len(raw_indices)}
                         )
@@ -142,7 +163,7 @@ def build_benchmark_dhash_set(manifest_dir: Optional[str]) -> set[int]:
                                 default_fps=float(clip.get("fps") or 24.0),
                             )
                             for im in frames:
-                                hashes.add(compute_image_dhash64(im))
+                                hashes.add(_hash_pil(im))
             except Exception:
                 continue
     return hashes
@@ -152,10 +173,11 @@ def is_near_duplicate_of_benchmark(
     sample_frames_uint8: np.ndarray,
     bench_hashes: set[int],
     max_hamming: int = 5,
+    num_samples: int = 5,
 ) -> bool:
     if not bench_hashes or sample_frames_uint8.shape[0] == 0:
         return False
-    check_ids = (0, sample_frames_uint8.shape[0] // 2, sample_frames_uint8.shape[0] - 1)
+    check_ids = _uniform_sample_indices(int(sample_frames_uint8.shape[0]), max_points=max(3, int(num_samples)))
     for idx in check_ids:
         h = compute_image_dhash64(sample_frames_uint8[idx])
         for bh in bench_hashes:
@@ -255,8 +277,8 @@ def ingest_and_score_external_dataset(
     """
     strides = sample_strides or list(DATASET_DEFAULT_STRIDES.get(dataset_name, (1, 2)))
     default_fps = DATASET_DEFAULT_FPS.get(dataset_name, 60.0)
-    bench_hashes = build_benchmark_dhash_set(benchmark_manifest_dir)
     resizer = ImageCropAndResize(height=240, width=416, height_division_factor=8, width_division_factor=8)
+    bench_hashes = build_benchmark_dhash_set(benchmark_manifest_dir, resizer=resizer)
 
     sources = _discover_sources(data_root, min_frames=num_frames)
     all_records: list[CuratedWindowRecord] = []
@@ -287,6 +309,8 @@ def ingest_and_score_external_dataset(
                     continue
                 for w_start in range(s_start, s_end - span + 1, max(16, window_step * st)):
                     win = proxy_seq[w_start : w_start + span : st]
+                    if is_near_duplicate_of_benchmark(win, bench_hashes):
+                        continue
                     metrics = evaluate_full_window_metrics(
                         win,
                         motion_scorer=motion_scorer,

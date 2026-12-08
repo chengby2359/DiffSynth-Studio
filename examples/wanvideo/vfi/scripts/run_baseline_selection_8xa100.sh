@@ -122,9 +122,11 @@ if os.path.isfile(meta_path):
     if expected_updates is not None:
         rec_u = meta.get('completed_updates')
         rec_m = meta.get('max_train_steps')
-        if rec_u is not None and int(rec_u) < expected_updates:
-            if rec_m is None or int(rec_m) < expected_updates:
+        if rec_u is not None:
+            if int(rec_u) < expected_updates:
                 sys.exit(1)
+        elif rec_m is None or int(rec_m) < expected_updates:
+            sys.exit(1)
     print(resolved)
     sys.exit(0)
 legacy_path = os.path.join(out_dir, f'step-{legacy_step}.safetensors')
@@ -145,6 +147,7 @@ ckpt_tag_from_path() {
 preflight_check() {
   local need_train="$1"
   local need_rife="$2"
+  local need_eval="${3:-${ENABLE_EVAL}}"
 
   if [[ "${need_train}" == "1" ]]; then
     if [[ ! -f "${CURATED_MANIFEST}" ]]; then
@@ -158,6 +161,19 @@ preflight_check() {
     if [[ -z "${VFI_RIFE_REPO_DIR}" || ! -d "${VFI_RIFE_REPO_DIR}" ]]; then
       echo "[Error] pre_interp(rife) requires a valid VFI_RIFE_REPO_DIR pointing to Practical-RIFE." >&2
       echo "        Current VFI_RIFE_REPO_DIR='${VFI_RIFE_REPO_DIR}'." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "${need_eval}" == "1" ]]; then
+    if [[ -z "${MANIFEST_JSON}" || ! -f "${MANIFEST_JSON}" ]]; then
+      echo "[Error] ENABLE_EVAL=1 requires an existing primary MANIFEST_JSON, got '${MANIFEST_JSON}'." >&2
+      echo "        Set MANIFEST_JSON=/path/to/davis_val_480p_65f_4x.json or ENABLE_EVAL=0." >&2
+      exit 1
+    fi
+    if [[ -n "${CROSS_MANIFEST_JSON}" && ! -f "${CROSS_MANIFEST_JSON}" ]]; then
+      echo "[Error] CROSS_MANIFEST_JSON was specified but not found: '${CROSS_MANIFEST_JSON}'." >&2
+      echo "        Provide a valid path or leave CROSS_MANIFEST_JSON empty to disable cross-manifest eval." >&2
       exit 1
     fi
   fi
@@ -179,8 +195,8 @@ eval_checkpoint_on_manifest() {
     return 1
   fi
   if [[ -z "${manifest}" || ! -f "${manifest}" ]]; then
-    echo "[Eval] Skipping unavailable manifest: '${manifest}'"
-    return 0
+    echo "[Error] Required evaluation manifest not found: '${manifest}'" >&2
+    return 1
   fi
 
   local t0 t1 dt
@@ -415,6 +431,7 @@ case "${STAGE}" in
     run_oracle_on_cross
     ;;
   eval_only)
+    preflight_check 0 0 "${ENABLE_EVAL}"
     eval_method_checkpoints "repeat" "repeat" "linear"
     eval_method_checkpoints "preinterp_rife" "pre_interp" "rife"
     eval_method_checkpoints "framewise" "framewise" "linear"

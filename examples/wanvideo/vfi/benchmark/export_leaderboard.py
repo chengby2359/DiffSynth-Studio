@@ -7,7 +7,8 @@ from typing import Optional
 
 import numpy as np
 
-# `(metric_key, column_header, higher_is_better, decimals)`
+# `(metric_key, column_header, direction_or_higher_is_better, decimals)`
+# `direction`: `True` (higher is better), `False` (lower is better), or `"target_1"` (closest to 1.0 is best).
 QUALITY_COLUMNS = [
     ("psnr_interpolated", "PSNR(inter)↑", True, 2),
     ("ssim_interpolated", "SSIM(inter)↑", True, 4),
@@ -16,7 +17,7 @@ QUALITY_COLUMNS = [
     ("fid", "FID↓", False, 2),
     ("fvd_full", "FVD(full)↓", False, 2),
     ("fvd_16f", "FVD(16f)↓", False, 2),
-    ("norm_boundary_jump_ratio", "JumpRatio↓", False, 3),
+    ("norm_boundary_jump_ratio", "JumpRatio(≈1)", "target_1", 3),
     ("psnr_keyframes", "PSNR(key)↑", True, 2),
 ]
 
@@ -77,8 +78,16 @@ def discover_method_entries(search_paths: list[str]) -> list[dict]:
     return entries
 
 
-def _rank_best_and_second(values: list[Optional[float]], higher_is_better: bool) -> tuple[Optional[float], Optional[float]]:
-    finite = sorted({v for v in values if v is not None and np.isfinite(v)}, reverse=higher_is_better)
+def _rank_best_and_second(
+    values: list[Optional[float]],
+    higher_is_better: bool | str,
+) -> tuple[Optional[float], Optional[float]]:
+    if higher_is_better == "target_1":
+        dists = sorted({round(abs(float(v) - 1.0), 12) for v in values if v is not None and np.isfinite(v)})
+        if not dists:
+            return None, None
+        return dists[0], (dists[1] if len(dists) > 1 else None)
+    finite = sorted({v for v in values if v is not None and np.isfinite(v)}, reverse=bool(higher_is_better))
     if not finite:
         return None, None
     best = finite[0]
@@ -92,13 +101,15 @@ def _fmt_val(
     best: Optional[float] = None,
     second: Optional[float] = None,
     style: str = "md",
+    target: Optional[float] = None,
 ) -> str:
     if val is None or not np.isfinite(val):
         return "-"
     txt = f"{val:.{decimals}f}"
-    if best is not None and abs(val - best) < 1e-12:
+    cmp_val = abs(float(val) - target) if target is not None else float(val)
+    if best is not None and abs(cmp_val - best) < 1e-12:
         return f"**{txt}**" if style == "md" else f"\\textbf{{{txt}}}"
-    if second is not None and abs(val - second) < 1e-12:
+    if second is not None and abs(cmp_val - second) < 1e-12:
         return f"<u>{txt}</u>" if style == "md" else f"\\underline{{{txt}}}"
     return txt
 
@@ -158,9 +169,10 @@ def render_markdown_tables(grouped: dict[tuple[str, str], list[dict]], reference
 
         for r in rows:
             cells = [f"`{r['method_tag']}`", r["valid_str"]]
-            for m_key, _, _, dec in QUALITY_COLUMNS:
+            for m_key, _, hib, dec in QUALITY_COLUMNS:
                 b, s = col_ranks[m_key]
-                cells.append(_fmt_val(r["headline"].get(m_key), dec, b, s, style="md"))
+                target_val = 1.0 if hib == "target_1" else None
+                cells.append(_fmt_val(r["headline"].get(m_key), dec, b, s, style="md", target=target_val))
             cells.append(_fmt_val(r["e2e_s"], 3, e2e_ranks[0], e2e_ranks[1], style="md"))
             cells.append(_fmt_val(r["ms_per_frame"], 1, style="md"))
             cells.append(f"{int(round(r['nfe']))}" if r["nfe"] is not None else "-")

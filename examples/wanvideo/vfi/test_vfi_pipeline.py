@@ -428,19 +428,22 @@ def test_folder_discovery_sharding_and_comparison_export():
         assert resolve_max_input_frames(args_first, is_gt_mode=True) == 65
 
         # Verify checkpoint step tag extraction & generated output filtering
-        assert extract_ckpt_step_tag("./models/train/run1/step-2000.safetensors", None) == "step-2000"
-        assert extract_ckpt_step_tag(None, "./models/train/run1/epoch-1.safetensors") == "epoch-1"
+        assert extract_ckpt_step_tag("./models/train/run1/step-2000.safetensors", None) == "run1_step-2000"
+        assert extract_ckpt_step_tag("./models/train/repeat/step-4000.safetensors", None) == "repeat_step-4000"
+        assert extract_ckpt_step_tag("./models/train/framewise/step-4000.safetensors", None) == "framewise_step-4000"
+        assert extract_ckpt_step_tag(None, "./models/train/run1/epoch-1.safetensors") == "run1_epoch-1"
         assert extract_ckpt_step_tag("./models/train/checkpoint-5000/model.safetensors", None) == "step-5000"
+        assert extract_ckpt_step_tag("./models/train/exp_a/checkpoint-5000/model.safetensors", None) == "exp_a_step-5000"
         assert extract_ckpt_step_tag(None, None) == "base"
-        out_paths = build_output_paths(in_dir, "scene_a/clip_00", "step-2000")
-        assert out_paths["vfi"].endswith(os.path.join("vfi", "scene_a", "clip_00_vfi_step-2000.mp4"))
+        out_paths = build_output_paths(in_dir, "scene_a/clip_00", "repeat_step-2000")
+        assert out_paths["vfi"].endswith(os.path.join("vfi", "scene_a", "clip_00_vfi_repeat_step-2000.mp4"))
         assert out_paths["input_low"].endswith(os.path.join("input_low", "scene_a", "clip_00_input_low.mp4"))
         assert out_paths["gt"].endswith(os.path.join("gt", "scene_a", "clip_00_gt.mp4"))
 
         os.makedirs(os.path.join(in_dir, "vfi"), exist_ok=True)
-        open(os.path.join(in_dir, "vfi", "clip_00_vfi_step-2000.mp4"), "wb").close()
+        open(os.path.join(in_dir, "vfi", "clip_00_vfi_repeat_step-2000.mp4"), "wb").close()
         same_dir_tasks = discover_video_tasks(in_dir, in_dir)
-        assert len(same_dir_tasks) == 10 and all("vfi_step-2000" not in t[1] for t in same_dir_tasks)
+        assert len(same_dir_tasks) == 10 and all("vfi_repeat_step-2000" not in t[1] for t in same_dir_tasks)
 
         # Verify first_clip_only latency aggregation (all_clips & steady_state)
         lat_recs = [
@@ -1369,6 +1372,198 @@ def test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe():
     print("  -> Passed!")
 
 
+def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
+    print("[Test 12] Verifying #1 budget check, #5 infer tag/skip guard, #6 grad-accum sync & #11 chunked first-clip timing...")
+    import json
+    from types import SimpleNamespace
+    import yaml
+    from accelerate.commands.launch import launch_command_parser, _validate_launch_command
+    from train_vfi import (
+        resolve_effective_gradient_accumulation_steps,
+        resolve_final_checkpoint_path,
+        write_final_checkpoint_metadata,
+    )
+    from infer_vfi import (
+        build_infer_run_config,
+        extract_ckpt_step_tag,
+        run_first_clip_timed_inference,
+        validate_infer_skip_existing_meta,
+        write_infer_run_meta,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1) #1: Under-budget checkpoint (`completed_updates=1563`, `max_train_steps=2000`) MUST be rejected
+        exp_dir = os.path.join(tmpdir, "exp_truncated")
+        os.makedirs(exp_dir, exist_ok=True)
+        ckpt_trunc = os.path.join(exp_dir, "step-6250.safetensors")
+        with open(ckpt_trunc, "wb") as f:
+            f.write(b"stub-weights")
+        write_final_checkpoint_metadata(
+            output_path=exp_dir,
+            final_checkpoint_name="step-6250.safetensors",
+            completed_updates=1563,
+            logger_micro_steps=6250,
+            max_train_steps=2000,
+            gradient_accumulation_steps=4,
+            save_steps=2000,
+            num_epochs=1,
+            stopped_early=False,
+        )
+        assert resolve_final_checkpoint_path(exp_dir, expected_max_train_steps=2000) is None, (
+            "Under-budget checkpoint (1563 < 2000 updates) MUST NOT be accepted as final!"
+        )
+        assert resolve_final_checkpoint_path(exp_dir, expected_max_train_steps=1563) == os.path.abspath(ckpt_trunc)
+
+        # Full-budget checkpoint (2000 updates) passes
+        exp_full = os.path.join(tmpdir, "exp_full")
+        os.makedirs(exp_full, exist_ok=True)
+        ckpt_full = os.path.join(exp_full, "step-7998.safetensors")
+        with open(ckpt_full, "wb") as f:
+            f.write(b"stub-weights-full")
+        write_final_checkpoint_metadata(
+            output_path=exp_full,
+            final_checkpoint_name="step-7998.safetensors",
+            completed_updates=2000,
+            logger_micro_steps=7998,
+            max_train_steps=2000,
+            gradient_accumulation_steps=4,
+            save_steps=2000,
+            num_epochs=5,
+            stopped_early=True,
+        )
+        assert resolve_final_checkpoint_path(exp_full, expected_max_train_steps=2000) == os.path.abspath(ckpt_full)
+
+        # 2) #5: Distinct experiments sharing `step-4000.safetensors` produce distinct tags & config guard blocks mismatch
+        c_rep = os.path.join(tmpdir, "repeat", "step-4000.safetensors")
+        c_fw = os.path.join(tmpdir, "framewise", "step-4000.safetensors")
+        os.makedirs(os.path.dirname(c_rep), exist_ok=True)
+        os.makedirs(os.path.dirname(c_fw), exist_ok=True)
+        with open(c_rep, "wb") as f:
+            f.write(b"rep")
+        with open(c_fw, "wb") as f:
+            f.write(b"fw")
+        assert extract_ckpt_step_tag(c_rep, None) == "repeat_step-4000"
+        assert extract_ckpt_step_tag(c_fw, None) == "framewise_step-4000"
+
+        infer_out = os.path.join(tmpdir, "infer_guard_out")
+        base_args = SimpleNamespace(
+            gt_video="dummy.mp4",
+            dit_checkpoint=c_rep,
+            lora_checkpoint=None,
+            lora_alpha=1.0,
+            vfi_in_dim=100,
+            vfi_cond_mode="repeat",
+            vfi_pre_interp_mode="linear",
+            vfi_use_mask=True,
+            vfi_channel_order="latent_first",
+            vfi_stride=4,
+            spatial_mode="resize_crop",
+            height=480,
+            width=832,
+            first_clip_only=True,
+            num_low_frames=None,
+            num_gt_frames=None,
+            chunk_low_frames=17,
+            cfg_scale=1.0,
+            num_inference_steps=50,
+            sigma_shift=5.0,
+            seed=0,
+            replace_keyframes=False,
+            tiled=False,
+        )
+        cfg1 = build_infer_run_config(base_args)
+        write_infer_run_meta(infer_out, "shared_tag", cfg1)
+        # Same config passes
+        validate_infer_skip_existing_meta(infer_out, "shared_tag", cfg1, [("dummy.mp4", "vid0")])
+        # Different checkpoint under same explicit `--ckpt_tag` MUST fail fast
+        args_diff_ckpt = SimpleNamespace(**{**vars(base_args), "dit_checkpoint": c_fw, "vfi_cond_mode": "framewise"})
+        cfg2 = build_infer_run_config(args_diff_ckpt)
+        try:
+            validate_infer_skip_existing_meta(infer_out, "shared_tag", cfg2, [("dummy.mp4", "vid0")])
+            raise AssertionError("Expected RuntimeError when checkpoint/config changed under --skip_existing!")
+        except RuntimeError as err:
+            assert "dit_checkpoint" in str(err) and "vfi_cond_mode" in str(err)
+
+        # 3) #6: Effective gradient accumulation resolution & ZeRO-2 YAML `auto` + CLI override
+        fake_acc = SimpleNamespace(gradient_accumulation_steps=4)
+        assert resolve_effective_gradient_accumulation_steps(fake_acc, configured_grad_accum=2) == 4
+        fake_ds_model = SimpleNamespace(gradient_accumulation_steps=lambda: 8)
+        assert resolve_effective_gradient_accumulation_steps(fake_acc, configured_grad_accum=2, model=fake_ds_model) == 8
+
+        zero2_yaml = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "scripts", "accelerate_config_zero2.yaml")
+        with open(zero2_yaml, "r", encoding="utf-8") as yf:
+            z2_cfg = yaml.safe_load(yf)
+        assert z2_cfg["deepspeed_config"]["gradient_accumulation_steps"] == "auto"
+        launch_parser = launch_command_parser()
+        parsed_2 = _validate_launch_command(
+            launch_parser.parse_args(
+                ["--config_file", zero2_yaml, "--gradient_accumulation_steps", "2", "examples/wanvideo/vfi/train_vfi.py"]
+            )
+        )[0]
+        assert int(parsed_2.gradient_accumulation_steps) == 2
+
+        # 4) #11: Chunked `--first_clip_only` (`17` low frames with `chunk_low_frames=9` -> 2 chunks)
+        #    MUST accumulate non-zero encoder/dit/decoder timings & total steps.
+        class _TimedStubPipe:
+            device = "cpu"
+
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, **kwargs):
+                self.calls += 1
+                vfi_vid = kwargs["vfi_video"]
+                stride = int(kwargs.get("vfi_stride", 4))
+                nf = (len(vfi_vid) - 1) * stride + 1
+                h, w = int(kwargs["height"]), int(kwargs["width"])
+                ts = kwargs.get("timing_stats")
+                if isinstance(ts, dict):
+                    ts["encoder_s"] = 0.12
+                    ts["dit_s"] = 0.80
+                    ts["decoder_s"] = 0.25
+                    ts["num_inference_steps"] = int(kwargs.get("num_inference_steps", 10))
+                return [Image.fromarray(np.full((h, w, 3), 64, dtype=np.uint8)) for _ in range(nf)]
+
+        stub_pipe = _TimedStubPipe()
+        raw_17 = [Image.fromarray(np.full((64, 64, 3), i * 10, dtype=np.uint8)) for i in range(17)]
+        chunk_args = SimpleNamespace(
+            vfi_stride=4,
+            vfi_spatial_divisor=16,
+            spatial_mode="pad",
+            height=64,
+            width=64,
+            chunk_low_frames=9,
+            replace_keyframes=False,
+            warmup_runs=0,
+            prompt="test",
+            negative_prompt="",
+            cfg_scale=1.0,
+            num_inference_steps=10,
+            sigma_shift=5.0,
+            seed=0,
+            vfi_channel_order="latent_first",
+            vfi_cond_mode="repeat",
+            vfi_pre_interp_mode="linear",
+            vfi_use_mask=True,
+            tiled=False,
+            tile_size_h=30,
+            tile_size_w=52,
+            tile_stride_h=15,
+            tile_stride_w=26,
+        )
+        preds_65, eff_17, lat = run_first_clip_timed_inference(
+            stub_pipe, raw_17, chunk_args, show_progress=False, need_warmup=False
+        )
+        assert stub_pipe.calls == 2, f"Expected 2 chunks for 17 frames with chunk_low_frames=9, got {stub_pipe.calls}"
+        assert len(preds_65) == 65 and len(eff_17) == 17
+        assert abs(lat["encoder_s"] - 0.24) < 1e-6, f"Unexpected chunked encoder_s: {lat}"
+        assert abs(lat["dit_s"] - 1.60) < 1e-6, f"Unexpected chunked dit_s: {lat}"
+        assert abs(lat["decoder_s"] - 0.50) < 1e-6, f"Unexpected chunked decoder_s: {lat}"
+        assert lat["num_inference_steps"] == 20
+        assert abs(lat["dit_per_step_s"] - 0.08) < 1e-6
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -1381,4 +1576,5 @@ if __name__ == "__main__":
     test_offline_wan_asset_resolution_and_step_budget_check()
     test_passthrough_video_io_no_cfr_duplicates()
     test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe()
+    test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing()
     print("\nAll VFI 480p (Wan2.1 36/32ch & Wan2.2-TI2V-5B 100/96ch), condition modes & multi-GPU tests passed!")

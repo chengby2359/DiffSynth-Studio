@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import warnings
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -179,6 +180,13 @@ class BenchmarkManifest:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
         clips = [BenchmarkClipTask(**item) for item in raw["clips"]]
+        computed_hash = compute_manifest_hash(clips)
+        stored_hash = str(raw.get("manifest_hash", "") or "")
+        if stored_hash and stored_hash != computed_hash:
+            warnings.warn(
+                f"[Manifest] Content hash mismatch in `{path}`: stored `{stored_hash}` != "
+                f"computed `{computed_hash}`. Using recomputed content hash `{computed_hash}`."
+            )
         return cls(
             name=raw["name"],
             dataset=raw["dataset"],
@@ -186,7 +194,7 @@ class BenchmarkManifest:
             interp_factor=int(raw["interp_factor"]),
             clips=clips,
             created_at=raw.get("created_at", ""),
-            manifest_hash=raw.get("manifest_hash", ""),
+            manifest_hash=computed_hash,
             description=raw.get("description", ""),
         )
 
@@ -322,24 +330,57 @@ def unpad_frames(
     ]
 
 
+CLIP_META_FILENAME = ".clip_meta.json"
+CLIP_META_VERSION = 1
+
+
 def clip_prediction_dir(method_out_dir: str, clip_id: str) -> str:
     rel_parts = [p for p in clip_id.replace("\\", "/").split("/") if p and p not in (".", "..")]
     return os.path.join(method_out_dir, "predictions", *rel_parts)
+
+
+def compute_infer_config_hash(infer_config: dict) -> str:
+    """Deterministic short SHA-256 fingerprint of a normalized inference config dictionary."""
+    normalized = {k: _normalize_compat_value(k, v) for k, v in infer_config.items()}
+    payload = json.dumps(normalized, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
 
 
 def save_prediction_frames_png(
     frames: list[Image.Image],
     method_out_dir: str,
     clip_id: str,
+    config_hash: Optional[str] = None,
 ) -> str:
     out_dir = clip_prediction_dir(method_out_dir, clip_id)
     os.makedirs(out_dir, exist_ok=True)
+    meta_path = os.path.join(out_dir, CLIP_META_FILENAME)
+    if os.path.isfile(meta_path):
+        try:
+            os.remove(meta_path)
+        except OSError:
+            pass
     for idx, img in enumerate(frames):
         img.convert("RGB").save(os.path.join(out_dir, f"{idx:04d}.png"), format="PNG", compress_level=1)
+    if config_hash is not None:
+        write_json_atomic(
+            meta_path,
+            {
+                "clip_id": clip_id,
+                "num_frames": int(len(frames)),
+                "config_hash": str(config_hash),
+            },
+        )
     return out_dir
 
 
-def has_complete_prediction_pngs(method_out_dir: str, clip_id: str, expected_len: int) -> bool:
+def has_complete_prediction_pngs(
+    method_out_dir: str,
+    clip_id: str,
+    expected_len: int,
+    expected_config_hash: Optional[str] = None,
+    allow_legacy_unmarked: bool = True,
+) -> bool:
     out_dir = clip_prediction_dir(method_out_dir, clip_id)
     if not os.path.isdir(out_dir):
         return False
@@ -347,6 +388,54 @@ def has_complete_prediction_pngs(method_out_dir: str, clip_id: str, expected_len
         fpath = os.path.join(out_dir, f"{idx:04d}.png")
         if not os.path.isfile(fpath) or os.path.getsize(fpath) == 0:
             return False
+    if expected_config_hash is not None:
+        meta_path = os.path.join(out_dir, CLIP_META_FILENAME)
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    cm = json.load(f)
+            except Exception:
+                return False
+            if not isinstance(cm, dict):
+                return False
+            if str(cm.get("config_hash") or "") != str(expected_config_hash):
+                return False
+            if int(cm.get("num_frames", -1)) != int(expected_len):
+                return False
+            return True
+        return bool(allow_legacy_unmarked)
+    return True
+
+
+def prepare_fresh_overwrite_dir(method_out_dir: str) -> None:
+    """
+    Remove stale top-level summaries before a fresh overwrite run (`--skip_existing` disabled)
+    so an interrupted overwrite followed by `--skip_existing` never merges old timings or
+    retains stale evaluation reports from a prior configuration.
+    """
+    abs_out = os.path.abspath(method_out_dir)
+    for fn in ("efficiency_summary.json", "eval_summary.json", "per_clip_metrics.jsonl"):
+        fpath = os.path.join(abs_out, fn)
+        if os.path.isfile(fpath):
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+
+
+def should_allow_legacy_unmarked_clips(existing_meta: Optional[dict]) -> bool:
+    """
+    Allow skipping clips without `.clip_meta.json` ONLY for untouched legacy completed
+    directories created before per-clip config fingerprinting (`clip_meta_version`).
+    Modern runs (and any interrupted overwrite writing `clip_meta_version=1`) strictly
+    require matching per-clip `.clip_meta.json`.
+    """
+    if not isinstance(existing_meta, dict):
+        return False
+    if existing_meta.get("clip_meta_version") is not None:
+        return False
+    if str(existing_meta.get("status") or "").lower() == "running":
+        return False
     return True
 
 
@@ -414,8 +503,66 @@ _PATH_CONFIG_KEYS = frozenset(
         "vae_path",
         "ckpt_path",
         "repo_dir",
+        "vfi_rife_repo_dir",
+        "vfi_rife_ckpt_dir",
     }
 )
+
+_LEGACY_DIFFUSION_ONLY_KEYS = frozenset(
+    {
+        "cfg_scale",
+        "num_inference_steps",
+        "sigma_shift",
+        "seed",
+        "prompt",
+        "negative_prompt",
+    }
+)
+_LEGACY_VAE_ONLY_KEYS = frozenset(
+    {
+        "tiled",
+        "tile_size",
+        "tile_stride",
+        "replace_keyframes",
+        "vae_path",
+        "low_vram",
+        "fp8_offload",
+        "vram_limit",
+    }
+)
+_LEGACY_WAN_VFI_ONLY_KEYS = frozenset(
+    {
+        "dit_checkpoint",
+        "dit_checkpoint_fp",
+        "lora_checkpoint",
+        "lora_checkpoint_fp",
+        "lora_alpha",
+        "base_dit_path",
+        "vfi_base_in_dim",
+        "vfi_in_dim",
+        "vfi_cond_mode",
+        "vfi_pre_interp_mode",
+        "vfi_use_mask",
+        "vfi_channel_order",
+        "vfi_rife_scale",
+        "vfi_rife_repo_dir",
+        "vfi_rife_ckpt_dir",
+        "vfi_rife_flownet_fp",
+        "vfi_rife_model_py_fp",
+        "chunk_low_frames",
+    }
+)
+
+
+def _legacy_ignored_keys_for_method(method: Optional[str]) -> set[str]:
+    ignored: set[str] = set()
+    if method not in ("wan_vfi", "wan_fun_inp"):
+        ignored |= _LEGACY_DIFFUSION_ONLY_KEYS
+    if method in ("linear", "nearest"):
+        ignored |= _LEGACY_VAE_ONLY_KEYS
+    if method != "wan_vfi":
+        ignored |= _LEGACY_WAN_VFI_ONLY_KEYS
+    return ignored
 
 
 def _normalize_compat_value(key: str, val):
@@ -434,12 +581,13 @@ def _compat_values_equal(a, b) -> bool:
     return a == b
 
 
-def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: dict) -> None:
+def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: dict) -> Optional[dict]:
     """
     Fail-fast compatibility guard for `--skip_existing`: verifies that existing outputs under
     `method_out_dir` were generated with an identical inference configuration (checkpoint,
     sampling parameters, spatial protocol, manifest hash, etc.). Raises `RuntimeError` with
     the exact list of mismatched fields instead of silently reusing stale predictions/timings.
+    Returns the loaded `existing_meta` dict (or `None` when the output directory is fresh).
     """
     abs_out = os.path.abspath(method_out_dir)
     meta_path = os.path.join(abs_out, "run_meta.json")
@@ -453,7 +601,7 @@ def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: d
                 f"provenance cannot be verified. Use a distinct `--output_dir` / `--method_tag`, "
                 f"or re-run without `--skip_existing` to overwrite cleanly."
             )
-        return
+        return None
 
     try:
         with open(meta_path, "r", encoding="utf-8") as f:
@@ -481,9 +629,12 @@ def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: d
             if not _compat_values_equal(old_v, new_v):
                 diffs.append(f"{key}: {old_v!r} -> {new_v!r}")
     else:
-        # Backward-compatible check against legacy `run_meta.json` files that predate `infer_config`
+        # Backward-compatible check against legacy `run_meta.json` files that predate `infer_config`:
+        # strip unused diffusion/VAE placeholder defaults recorded by older runners for non-diffusion methods.
+        eff_method = current_infer_config.get("method") or existing_meta.get("method")
+        ignored_keys = _legacy_ignored_keys_for_method(eff_method)
         for key, new_raw in sorted(current_infer_config.items()):
-            if key not in existing_meta:
+            if key in ignored_keys or key not in existing_meta:
                 continue
             old_v = _normalize_compat_value(key, existing_meta.get(key))
             new_v = _normalize_compat_value(key, new_raw)
@@ -497,3 +648,4 @@ def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: d
             f"inference configuration changed ({diff_str}). Use a distinct `--output_dir` / "
             f"`--method_tag`, or re-run without `--skip_existing` to overwrite cleanly."
         )
+    return existing_meta

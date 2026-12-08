@@ -92,7 +92,7 @@ bash examples/wanvideo/vfi/scripts/train_lora_480p_8xa100.sh
 
 `infer_vfi.py` 与启动脚本同时支持**单个视频文件**与**整个视频文件夹（递归扫描）**：
 - 当传入**文件夹**时，`infer_vfi_480p.sh` / `eval_gt_480p_8xa100.sh` 自动通过 `torchrun --nproc_per_node=8` 将视频均匀分配到 8 张 A100 上并行推理；当传入**单个视频**时，自动使用单卡直接运行。
-- **分目录保存对比视频并附带 Checkpoint 步数标签 `<ckpt_tag>`**（例如加载 `step-2000.safetensors` 时 `<ckpt_tag>` 为 `step-2000`；`vfi`、`input_low`、`gt` 分别存放在 `<output_dir>` 下的独立子文件夹中，多个步数的 checkpoint 可直接输出至同一 `<output_dir>` 对比）：
+- **分目录保存对比视频并附带实验+步数标签 `<ckpt_tag>`**（默认自动拼入父目录实验名，例如加载 `repeat/step-2000.safetensors` 时 `<ckpt_tag>` 为 `repeat_step-2000`，亦可通过 `--ckpt_tag` / `CKPT_TAG` 显式指定；开启 `--skip_existing` 时会校验 `.infer_meta_<ckpt_tag>.json` 防止跨实验配置混用；`vfi`、`input_low`、`gt` 分别存放在 `<output_dir>` 下的独立子文件夹中，多个实验/步数的 checkpoint 可安全输出至同一 `<output_dir>` 对比）：
   - **插帧结果子目录 `vfi/`**：`<output_dir>/vfi/<stem>_vfi_<ckpt_tag>.mp4`
   - **低帧率输入子目录 `input_low/`**：`<output_dir>/input_low/<stem>_input_low.mp4`
   - **高帧率真值子目录 `gt/`**（`MODE=gt` / `--gt_video` 模式下生成）：`<output_dir>/gt/<stem>_gt.mp4`

@@ -89,6 +89,7 @@ if [[ -n "${CACHED_PROMPT_EMB_PATH}" ]]; then
 fi
 
 accelerate launch --config_file "${ACCELERATE_CONFIG}" \
+  --gradient_accumulation_steps "${GRADIENT_ACCUMULATION_STEPS}" \
   examples/wanvideo/vfi/train_vfi.py \
   --dataset_base_path "${DATASET_BASE_PATH}" \
   --dataset_metadata_path "${DATASET_METADATA_PATH}" \

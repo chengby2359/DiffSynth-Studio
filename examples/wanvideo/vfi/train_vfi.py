@@ -261,9 +261,41 @@ def resolve_final_checkpoint_path(
     if expected_max_train_steps is not None:
         rec_updates = meta.get("completed_updates")
         rec_max = meta.get("max_train_steps")
-        if rec_updates is not None and int(rec_updates) < int(expected_max_train_steps):
-            if rec_max is None or int(rec_max) < int(expected_max_train_steps):
+        if rec_updates is not None:
+            if int(rec_updates) < int(expected_max_train_steps):
                 return None
+        elif rec_max is None or int(rec_max) < int(expected_max_train_steps):
+            return None
+    return resolved
+
+
+def resolve_effective_gradient_accumulation_steps(
+    accelerator,
+    configured_grad_accum: int,
+    model=None,
+) -> int:
+    """
+    Determine the actual gradient accumulation steps enforced by Accelerate / DeepSpeed
+    (after config & `accelerator.prepare`), falling back to `configured_grad_accum`.
+    """
+    eff = getattr(accelerator, "gradient_accumulation_steps", None)
+    if isinstance(eff, (int, float)) and int(eff) > 0:
+        resolved = int(eff)
+    else:
+        resolved = max(1, int(configured_grad_accum))
+
+    for obj in (model, getattr(accelerator, "deepspeed_engine", None)):
+        if obj is None:
+            continue
+        ds_ga = getattr(obj, "gradient_accumulation_steps", None)
+        if callable(ds_ga):
+            try:
+                ds_ga = ds_ga()
+            except Exception:
+                ds_ga = None
+        if isinstance(ds_ga, (int, float)) and int(ds_ga) > 0:
+            resolved = int(ds_ga)
+            break
     return resolved
 
 
@@ -703,12 +735,21 @@ class WanVFITrainingModule(DiffusionTrainingModule):
 
 
 def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
+    effective_grad_accum = resolve_effective_gradient_accumulation_steps(
+        accelerator, args.gradient_accumulation_steps
+    )
     if accelerator.is_main_process:
+        if effective_grad_accum != int(args.gradient_accumulation_steps):
+            warnings.warn(
+                f"[VFI GradAccum WARNING] Requested `--gradient_accumulation_steps {args.gradient_accumulation_steps}`, "
+                f"but Accelerate/DeepSpeed resolved effective `gradient_accumulation_steps={effective_grad_accum}`. "
+                f"Using effective value `{effective_grad_accum}` for step budget and `final_checkpoint.json`."
+            )
         budget = summarize_vfi_step_budget(
             dataset_len=len(dataset),
             num_epochs=args.num_epochs,
             max_train_steps=args.max_train_steps,
-            grad_accum=args.gradient_accumulation_steps,
+            grad_accum=effective_grad_accum,
             world_size=accelerator.num_processes,
         )
         print(
@@ -737,13 +778,16 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 if args.save_steps is not None
                 else f"epoch-{args.num_epochs - 1}.safetensors"
             )
+            post_grad_accum = resolve_effective_gradient_accumulation_steps(
+                accelerator, args.gradient_accumulation_steps, model=model
+            )
             meta_path = write_final_checkpoint_metadata(
                 output_path=args.output_path,
                 final_checkpoint_name=final_name,
                 completed_updates=None,
                 logger_micro_steps=model_logger.num_steps,
                 max_train_steps=args.max_train_steps,
-                gradient_accumulation_steps=args.gradient_accumulation_steps,
+                gradient_accumulation_steps=post_grad_accum,
                 save_steps=args.save_steps,
                 num_epochs=args.num_epochs,
                 stopped_early=False,
@@ -794,6 +838,28 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         model, optimizer, dataloader = accelerator.prepare(model, optimizer, dataloader)
 
     initialize_deepspeed_gradient_checkpointing(accelerator)
+    post_prepare_grad_accum = resolve_effective_gradient_accumulation_steps(
+        accelerator, args.gradient_accumulation_steps, model=model
+    )
+    if accelerator.is_main_process and post_prepare_grad_accum != effective_grad_accum:
+        warnings.warn(
+            f"[VFI GradAccum WARNING] Post-prepare effective `gradient_accumulation_steps={post_prepare_grad_accum}` "
+            f"differs from pre-prepare `{effective_grad_accum}` (CLI `{args.gradient_accumulation_steps}`). "
+            "Recalculating step budget with post-prepare value."
+        )
+        post_budget = summarize_vfi_step_budget(
+            dataset_len=len(dataset),
+            num_epochs=args.num_epochs,
+            max_train_steps=args.max_train_steps,
+            grad_accum=post_prepare_grad_accum,
+            world_size=accelerator.num_processes,
+        )
+        print(
+            f"[VFI Step Budget (Post-Prepare)] grad_accum={post_budget['grad_accum']} | "
+            f"EBS={post_budget['effective_batch_size']} | target_updates={post_budget['target_updates']} -> "
+            f"final_ckpt=step-{post_budget['expected_logger_step']}.safetensors"
+        )
+    effective_grad_accum = post_prepare_grad_accum
     completed_updates = 0
     stopped_early = False
     last_saved_name: Optional[str] = None
@@ -842,7 +908,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             completed_updates=completed_updates,
             logger_micro_steps=model_logger.num_steps,
             max_train_steps=args.max_train_steps,
-            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            gradient_accumulation_steps=effective_grad_accum,
             save_steps=args.save_steps,
             num_epochs=args.num_epochs,
             stopped_early=stopped_early,

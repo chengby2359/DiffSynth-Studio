@@ -41,6 +41,7 @@ from diffsynth.models.wan_video_vfi import (
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
     resolve_vfi_cond_config,
+    resolve_vfi_rife_ckpt_paths,
     validate_vfi_vae_compatibility,
 )
 from diffsynth.pipelines.wan_video import (
@@ -65,14 +66,26 @@ def _is_generated_output_stem(stem: str) -> bool:
     return stem.endswith(GENERATED_SUFFIXES) or bool(_GENERATED_STEP_PATTERN.search(stem))
 
 
+_GENERIC_CKPT_CONTAINER_DIRS = frozenset(
+    {"train", "models", "checkpoints", "ckpt", "ckpts", "weights", "output", "outputs"}
+)
+
+
+def _sanitize_tag_component(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "")).strip("-")
+
+
 def extract_ckpt_step_tag(
     dit_checkpoint: Optional[str] = None,
     lora_checkpoint: Optional[str] = None,
+    include_parent_dir: bool = True,
 ) -> str:
     """
-    Extract a clean checkpoint step/epoch tag from `--dit_checkpoint` or `--lora_checkpoint`
-    for naming output files (e.g. `.../step-2000.safetensors` -> `step-2000`,
-    `.../epoch-1.safetensors` -> `epoch-1`, no checkpoint -> `base`).
+    Extract a collision-resistant checkpoint tag from `--dit_checkpoint` or `--lora_checkpoint`
+    for naming output files. Includes the parent experiment directory by default so checkpoints
+    sharing the same step across experiments do not overwrite each other (e.g.
+    `.../repeat/step-4000.safetensors` -> `repeat_step-4000`,
+    `.../framewise/step-4000.safetensors` -> `framewise_step-4000`, no checkpoint -> `base`).
     """
     ckpt_path = lora_checkpoint if lora_checkpoint is not None else dit_checkpoint
     if not ckpt_path:
@@ -80,24 +93,182 @@ def extract_ckpt_step_tag(
 
     abs_p = os.path.abspath(ckpt_path)
     stem = os.path.splitext(os.path.basename(abs_p))[0]
-    parent = os.path.basename(os.path.dirname(abs_p))
+    parent_dir = os.path.dirname(abs_p)
+    parent = os.path.basename(parent_dir)
+    grandparent = os.path.basename(os.path.dirname(parent_dir))
 
-    for candidate in (stem, parent):
-        m_step = re.search(r"(?:step|ckpt|checkpoint)[-_]?(\d+)", candidate, flags=re.IGNORECASE)
+    def _match_step_or_epoch(text: str) -> Optional[str]:
+        m_step = re.search(r"(?:step|ckpt|checkpoint)[-_]?(\d+)", text, flags=re.IGNORECASE)
         if m_step:
             return f"step-{m_step.group(1)}"
-        m_epoch = re.search(r"epoch[-_]?(\d+)", candidate, flags=re.IGNORECASE)
+        m_epoch = re.search(r"epoch[-_]?(\d+)", text, flags=re.IGNORECASE)
         if m_epoch:
             return f"epoch-{m_epoch.group(1)}"
+        return None
 
-    # Fallback: if stem is a bare number (e.g. `2000.safetensors`), prefix with `step-`
-    if stem.isdigit():
-        return f"step-{stem}"
+    stem_tag = _match_step_or_epoch(stem)
+    if stem_tag is None and stem.isdigit():
+        stem_tag = f"step-{stem}"
+    if stem_tag is not None:
+        parent_clean = _sanitize_tag_component(parent) if include_parent_dir else ""
+        if parent_clean and parent_clean not in (".", ".."):
+            return f"{parent_clean}_{stem_tag}"
+        return stem_tag
+
+    parent_tag = _match_step_or_epoch(parent)
+    if parent_tag is not None:
+        gp_clean = _sanitize_tag_component(grandparent) if include_parent_dir else ""
+        if gp_clean and gp_clean.lower() not in _GENERIC_CKPT_CONTAINER_DIRS:
+            return f"{gp_clean}_{parent_tag}"
+        return parent_tag
 
     generic_names = {"model", "diffusion_pytorch_model", "pytorch_model", "adapter_model"}
-    chosen = parent if (stem.lower() in generic_names and parent) else stem
-    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", chosen).strip("-")
-    return sanitized or "ckpt"
+    parent_clean = _sanitize_tag_component(parent)
+    stem_clean = _sanitize_tag_component(stem)
+    if stem.lower() in generic_names and parent_clean:
+        return parent_clean
+    if include_parent_dir and parent_clean and stem_clean:
+        return f"{parent_clean}_{stem_clean}"
+    return stem_clean or parent_clean or "ckpt"
+
+
+def _build_infer_file_fingerprint(path: Optional[str]) -> Optional[dict]:
+    if not path:
+        return None
+    abs_p = os.path.abspath(str(path))
+    if os.path.isfile(abs_p):
+        st = os.stat(abs_p)
+        return {"path": abs_p, "size_bytes": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+    return {"path": abs_p}
+
+
+def build_infer_run_config(args) -> dict:
+    uses_rife = bool(
+        getattr(args, "vfi_cond_mode", None) == "pre_interp"
+        and getattr(args, "vfi_pre_interp_mode", None) == "rife"
+    )
+    rife_paths = (
+        resolve_vfi_rife_ckpt_paths(
+            repo_dir=getattr(args, "vfi_rife_repo_dir", None),
+            ckpt_path=getattr(args, "vfi_rife_ckpt_path", None),
+        )
+        if uses_rife
+        else None
+    )
+    is_gt_mode = getattr(args, "gt_video", None) is not None
+    return {
+        "mode": "gt" if is_gt_mode else "low_fps",
+        "dit_checkpoint": os.path.abspath(args.dit_checkpoint) if getattr(args, "dit_checkpoint", None) else None,
+        "dit_checkpoint_fp": _build_infer_file_fingerprint(getattr(args, "dit_checkpoint", None)),
+        "lora_checkpoint": os.path.abspath(args.lora_checkpoint) if getattr(args, "lora_checkpoint", None) else None,
+        "lora_checkpoint_fp": _build_infer_file_fingerprint(getattr(args, "lora_checkpoint", None)),
+        "lora_alpha": float(args.lora_alpha) if getattr(args, "lora_checkpoint", None) else None,
+        "vfi_in_dim": getattr(args, "vfi_in_dim", None),
+        "vfi_cond_mode": getattr(args, "vfi_cond_mode", None),
+        "vfi_pre_interp_mode": (
+            getattr(args, "vfi_pre_interp_mode", None)
+            if getattr(args, "vfi_cond_mode", None) == "pre_interp"
+            else None
+        ),
+        "vfi_use_mask": getattr(args, "vfi_use_mask", None),
+        "vfi_channel_order": getattr(args, "vfi_channel_order", None),
+        "vfi_stride": int(getattr(args, "vfi_stride", 4)),
+        "vfi_rife_scale": float(getattr(args, "vfi_rife_scale", 1.0)) if uses_rife else None,
+        "vfi_rife_ckpt_dir": rife_paths["ckpt_dir"] if rife_paths else None,
+        "vfi_rife_flownet_fp": _build_infer_file_fingerprint(rife_paths["flownet_path"]) if rife_paths else None,
+        "spatial_mode": getattr(args, "spatial_mode", "resize_crop"),
+        "height": int(getattr(args, "height", 480)) if getattr(args, "spatial_mode", "resize_crop") == "resize_crop" else None,
+        "width": int(getattr(args, "width", 832)) if getattr(args, "spatial_mode", "resize_crop") == "resize_crop" else None,
+        "first_clip_only": bool(getattr(args, "first_clip_only", False)),
+        "num_low_frames": getattr(args, "num_low_frames", None),
+        "num_gt_frames": getattr(args, "num_gt_frames", None),
+        "chunk_low_frames": int(getattr(args, "chunk_low_frames", 17)),
+        "cfg_scale": float(getattr(args, "cfg_scale", 1.0)),
+        "num_inference_steps": int(getattr(args, "num_inference_steps", 50)),
+        "sigma_shift": float(getattr(args, "sigma_shift", 5.0)),
+        "seed": getattr(args, "seed", 0),
+        "replace_keyframes": bool(getattr(args, "replace_keyframes", False)),
+        "tiled": bool(getattr(args, "tiled", False)),
+    }
+
+
+def _infer_cfg_values_equal(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) <= 1e-9
+    return a == b
+
+
+def infer_meta_path_for_tag(out_dir: str, ckpt_tag: str) -> str:
+    return os.path.join(os.path.abspath(out_dir), f".infer_meta_{ckpt_tag}.json")
+
+
+def write_infer_run_meta(out_dir: str, ckpt_tag: str, infer_cfg: dict) -> str:
+    meta_path = infer_meta_path_for_tag(out_dir, ckpt_tag)
+    os.makedirs(os.path.dirname(meta_path), exist_ok=True)
+    tmp_path = f"{meta_path}.tmp.{os.getpid()}"
+    payload = {
+        "ckpt_tag": ckpt_tag,
+        "infer_config": infer_cfg,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, meta_path)
+    return meta_path
+
+
+def validate_infer_skip_existing_meta(
+    out_dir: str,
+    ckpt_tag: str,
+    current_cfg: dict,
+    all_tasks: list[tuple[str, str]],
+) -> None:
+    """
+    Fail-fast guard for `infer_vfi.py --skip_existing`: verifies that existing outputs for
+    `ckpt_tag` under `out_dir` match the current checkpoint & inference configuration.
+    """
+    meta_path = infer_meta_path_for_tag(out_dir, ckpt_tag)
+    if not os.path.isfile(meta_path):
+        has_existing_tag_outputs = any(
+            _is_nonempty_file(build_output_paths(out_dir, rel_stem, ckpt_tag)["vfi"])
+            or _is_nonempty_file(build_output_paths(out_dir, rel_stem, ckpt_tag)["metrics"])
+            for _, rel_stem in all_tasks
+        )
+        if has_existing_tag_outputs:
+            raise RuntimeError(
+                f"Cannot use `--skip_existing` for tag `{ckpt_tag}` under `{os.path.abspath(out_dir)}`: "
+                f"existing outputs were found without `{os.path.basename(meta_path)}`, so checkpoint/config "
+                f"provenance cannot be verified. Pass a distinct `--ckpt_tag` / `--output_dir`, or re-run "
+                f"without `--skip_existing` to overwrite cleanly."
+            )
+        return
+
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+    except Exception as err:
+        raise RuntimeError(
+            f"Cannot use `--skip_existing` for tag `{ckpt_tag}`: failed to parse `{meta_path}` ({err})."
+        ) from err
+
+    existing_cfg = existing.get("infer_config") if isinstance(existing, dict) else None
+    if not isinstance(existing_cfg, dict):
+        raise RuntimeError(f"Invalid infer metadata format in `{meta_path}`.")
+
+    diffs: list[str] = []
+    for k in sorted(set(current_cfg.keys()) | set(existing_cfg.keys())):
+        old_v = existing_cfg.get(k)
+        new_v = current_cfg.get(k)
+        if not _infer_cfg_values_equal(old_v, new_v):
+            diffs.append(f"{k}: {old_v!r} -> {new_v!r}")
+    if diffs:
+        raise RuntimeError(
+            f"Cannot reuse existing outputs for tag `{ckpt_tag}` under `{os.path.abspath(out_dir)}` with "
+            f"`--skip_existing` because checkpoint/inference config changed ({'; '.join(diffs)}). "
+            f"Use a distinct `--ckpt_tag` / `--output_dir`, or omit `--skip_existing` to overwrite."
+        )
 
 
 class WanVideoUnit_CachedPromptEmbedder(PipelineUnit):
@@ -694,6 +865,10 @@ def run_vfi_inference_preprocessed(
     step = chunk_size - 1
     total_chunks = compute_num_vfi_chunks(len(proc_frames), chunk_size)
     merged_frames: list[Image.Image] = []
+    agg_encoder_s = 0.0
+    agg_dit_s = 0.0
+    agg_decoder_s = 0.0
+    agg_steps = 0
     start = 0
     chunk_idx = 0
     t_all_start = time.perf_counter()
@@ -701,6 +876,7 @@ def run_vfi_inference_preprocessed(
         end = min(start + chunk_size, len(proc_frames))
         sub_low = proc_frames[start:end]
         t_chunk_start = time.perf_counter()
+        sub_stats: Optional[dict] = {} if timing_stats is not None else None
         sub_out = pipe(
             prompt=args.prompt,
             negative_prompt=args.negative_prompt,
@@ -721,7 +897,13 @@ def run_vfi_inference_preprocessed(
             tile_size=(args.tile_size_h, args.tile_size_w),
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
             progress_bar_cmd=pbar,
+            timing_stats=sub_stats,
         )
+        if sub_stats is not None:
+            agg_encoder_s += float(sub_stats.get("encoder_s", 0.0))
+            agg_dit_s += float(sub_stats.get("dit_s", 0.0))
+            agg_decoder_s += float(sub_stats.get("decoder_s", 0.0))
+            agg_steps += int(sub_stats.get("num_inference_steps", args.num_inference_steps))
         sub_out = unpad_frames(sub_out, pads)
         if chunk_idx == 0:
             merged_frames.extend(sub_out)
@@ -741,6 +923,14 @@ def run_vfi_inference_preprocessed(
             break
         start += step
         chunk_idx += 1
+
+    if timing_stats is not None:
+        timing_stats["encoder_s"] = agg_encoder_s
+        timing_stats["dit_s"] = agg_dit_s
+        timing_stats["decoder_s"] = agg_decoder_s
+        timing_stats["num_inference_steps"] = agg_steps
+        timing_stats["dit_per_step_s"] = agg_dit_s / max(1, agg_steps)
+        timing_stats["num_chunks"] = chunk_idx + 1
 
     return merged_frames
 
@@ -954,7 +1144,7 @@ def process_single_low_fps_video(
             flush=True,
         )
 
-    num_chunks = 1 if args.first_clip_only else compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
+    num_chunks = compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
     print(
         f"{rank_tag} Start `{os.path.basename(video_path)}`: {len(raw_low_frames)} low-fps frames "
         f"@ {in_fps:.2f}fps -> {num_chunks} chunk(s) (chunk_low_frames={args.chunk_low_frames})",
@@ -1060,7 +1250,7 @@ def process_single_gt_video(
             flush=True,
         )
 
-    num_chunks = 1 if args.first_clip_only else compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
+    num_chunks = compute_num_vfi_chunks(len(raw_low_frames), args.chunk_low_frames)
     print(
         f"{rank_tag} Start GT `{rel_stem}`: {len(raw_gt_frames)} GT frames ({len(raw_low_frames)} low-fps) "
         f"@ {gt_fps:.2f}fps -> {num_chunks} chunk(s)",
@@ -1194,6 +1384,14 @@ def parse_args():
 
     parser.add_argument("--output_dir", type=str, default="./outputs/vfi_480p", help="Output directory for generated & reference comparison videos.")
     parser.add_argument("--output_path", type=str, default=None, help="Optional legacy alias for `--output_dir` (or explicit `.mp4` path in single-video mode).")
+    parser.add_argument(
+        "--ckpt_tag",
+        "--method_tag",
+        dest="ckpt_tag",
+        type=str,
+        default=None,
+        help="Optional explicit tag for output filenames (defaults to `<exp_dir>_<step>`, e.g. `repeat_step-4000`).",
+    )
     parser.add_argument("--metrics_output", type=str, default=None, help="Optional JSON path for aggregated metrics in --gt_video mode (defaults to `<output_dir>/summary_metrics.json`).")
     parser.add_argument(
         "--first_clip_only", default=False, action="store_true",
@@ -1292,10 +1490,24 @@ def main():
     target_path = args.input_video if args.input_video is not None else args.gt_video
     is_single_file = os.path.isfile(target_path)
     out_dir, stem_override = resolve_output_dir_and_override_stem(args, is_single_file=is_single_file)
-    ckpt_tag = extract_ckpt_step_tag(args.dit_checkpoint, args.lora_checkpoint)
+    ckpt_tag = (
+        _sanitize_tag_component(args.ckpt_tag)
+        if getattr(args, "ckpt_tag", None)
+        else extract_ckpt_step_tag(args.dit_checkpoint, args.lora_checkpoint)
+    )
     all_tasks = discover_video_tasks(target_path, out_dir)
     if stem_override is not None and len(all_tasks) == 1:
         all_tasks = [(all_tasks[0][0], stem_override)]
+
+    infer_cfg = build_infer_run_config(args)
+    if args.skip_existing:
+        validate_infer_skip_existing_meta(out_dir, ckpt_tag, infer_cfg, all_tasks)
+    if rank == 0:
+        meta_path = infer_meta_path_for_tag(out_dir, ckpt_tag)
+        if (not args.skip_existing) or (not os.path.isfile(meta_path)):
+            write_infer_run_meta(out_dir, ckpt_tag, infer_cfg)
+    if is_distributed:
+        dist.barrier()
 
     if args.skip_existing:
         completed_tasks = [t for t in all_tasks if is_video_task_complete(out_dir, t[1], ckpt_tag, args)]

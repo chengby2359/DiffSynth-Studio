@@ -955,6 +955,104 @@ def test_visualize_curation_and_resume_funnel():
     print("  -> Passed!")
 
 
+def test_window_level_dhash_dedup_in_long_video():
+    print("[Test 8] Verifying #4 window-level dHash anti-leakage inside a long non-16:9 external video...")
+    from examples.wanvideo.vfi.data_curation.ingest_external_datasets import (
+        _load_proxy_sequence,
+        is_near_duplicate_of_benchmark,
+    )
+    from diffsynth.core.data.operators import ImageCropAndResize
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # Build a 360-frame 4:3 (240x320) multi-shot sequence:
+        #   - Shot 0 [0..14]   (15f): distinct visual scene (seed=11)
+        #   - Shot 1 [15..79]  (65f): held-out benchmark clip (seed=99)
+        #   - Shot 2 [80..359] (280f): clean training scene (seed=42)
+        # Source-level 5-point sampling on 360f inspects {0, 90, 180, 270, 359} — NONE in [15..79]!
+        # So source-level check passes, while window-level dHash MUST block [15..79] and keep Shot 2 windows.
+        h, w = 240, 320
+        shot0 = render_single_parallax_clip([], height=h, width=w, num_frames=15, seed=11, device="cpu")
+        shot_val = render_single_parallax_clip([], height=h, width=w, num_frames=65, seed=99, device="cpu")
+        shot_clean = render_single_parallax_clip([], height=h, width=w, num_frames=280, seed=42, device="cpu")
+        frames_arr = np.concatenate([shot0, shot_val, shot_clean], axis=0)
+        assert frames_arr.shape[0] == 360
+
+        ext_root = os.path.join(tmpdir, "ext_hfr")
+        seq_dir = os.path.join(ext_root, "long_seq")
+        os.makedirs(seq_dir, exist_ok=True)
+        for idx in range(frames_arr.shape[0]):
+            Image.fromarray(frames_arr[idx]).save(os.path.join(seq_dir, f"{idx:05d}.png"))
+
+        # Benchmark validation clip is frames [15..79] (65 frames)
+        val_clip_dir = os.path.join(tmpdir, "val_clip")
+        os.makedirs(val_clip_dir, exist_ok=True)
+        val_paths = []
+        for k, f_idx in enumerate(range(15, 80)):
+            vp = os.path.join(val_clip_dir, f"{k:05d}.png")
+            Image.fromarray(frames_arr[f_idx]).save(vp)
+            val_paths.append(vp)
+
+        man_dir = os.path.join(tmpdir, "val_manifests")
+        os.makedirs(man_dir, exist_ok=True)
+        with open(os.path.join(man_dir, "val_subclip.json"), "w", encoding="utf-8") as vf:
+            json.dump(
+                {
+                    "name": "val_subclip",
+                    "clips": [
+                        {
+                            "clip_id": "subclip_15_79",
+                            "gt_frame_paths": val_paths,
+                            "num_frames": 65,
+                            "fps": 60.0,
+                        }
+                    ],
+                },
+                vf,
+            )
+
+        resizer = ImageCropAndResize(height=240, width=416, height_division_factor=8, width_division_factor=8)
+        bench_hashes = build_benchmark_dhash_set(man_dir, resizer=resizer)
+        proxy_seq, _ = _load_proxy_sequence("frame_dir", seq_dir, resizer, default_fps=60.0)
+        assert not is_near_duplicate_of_benchmark(proxy_seq, bench_hashes), (
+            "Test setup requires source-level 5-point check to miss [15..79] so window-level check is exercised!"
+        )
+        assert is_near_duplicate_of_benchmark(proxy_seq[15:80], bench_hashes), (
+            "Window-level dHash check MUST catch exact validation window [15..79] even on 4:3 cropped input!"
+        )
+
+        scorer = VFIMotionComplexityScorer(backend="diff_proxy", device="cpu", proxy_size=(120, 208))
+        permissive_gates = CurationGateConfig(
+            max_cut_peak_ratio=100.0,
+            max_hist_cut_dist=1.0,
+            max_dup_ratio=1.0,
+            max_overlay_ratio=1.0,
+            max_letterbox_ratio=1.0,
+            min_sharpness=0.0,
+            min_blur_ratio=0.0,
+            max_blockiness=100.0,
+            max_linear_psnr=100.0,
+            min_aesthetic_score=0.0,
+        )
+        out_jsonl = os.path.join(tmpdir, "ingested.jsonl")
+        recs = ingest_and_score_external_dataset(
+            data_root=ext_root,
+            dataset_name="custom_hfr",
+            output_jsonl=out_jsonl,
+            motion_scorer=scorer,
+            sample_strides=[1],
+            max_windows_per_source=10,
+            window_step=32,
+            gates=permissive_gates,
+            benchmark_manifest_dir=man_dir,
+        )
+        assert len(recs) >= 1, "Expected clean non-overlapping windows from Shot 2 [80..359] to be kept!"
+        for r in recs:
+            assert r.end_frame < 15 or r.start_frame > 79, (
+                f"Candidate window [{r.start_frame}..{r.end_frame}] overlaps validation clip [15..79]!"
+            )
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
@@ -963,4 +1061,5 @@ if __name__ == "__main__":
     test_parallax_synth_hfr_ingest_and_multisource_dataset()
     test_fault_tolerant_decode_pool_and_gpu_stage1()
     test_visualize_curation_and_resume_funnel()
+    test_window_level_dhash_dedup_in_long_video()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

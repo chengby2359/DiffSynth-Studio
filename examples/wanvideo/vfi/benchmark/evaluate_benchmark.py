@@ -25,6 +25,7 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     is_offline_mode,
     load_prediction_frames_png,
     load_task_raw_gt_frames,
+    write_json_atomic,
 )
 from examples.wanvideo.vfi.benchmark.metrics.distortion import (
     compute_psnr_per_frame,
@@ -79,6 +80,50 @@ def _stat_dict(values: list[float]) -> Optional[dict]:
     }
 
 
+def validate_eval_provenance(
+    run_meta: dict,
+    manifest: BenchmarkManifest,
+    spatial_protocol: str,
+    target_height: int,
+    target_width: int,
+    explicit_spatial_protocol: Optional[str],
+    pred_dir: str,
+) -> None:
+    """
+    Fail-fast provenance verification before loading metric models or overwriting `eval_summary.json`:
+    ensures the prediction directory's recorded `manifest_hash`, `spatial_protocol`, `target_480p_size`,
+    and `interp_factor` match the evaluation manifest and CLI settings.
+    """
+    if not isinstance(run_meta, dict) or not run_meta:
+        return
+    mismatches: list[str] = []
+
+    meta_hash = run_meta.get("manifest_hash")
+    if meta_hash and str(meta_hash) != str(manifest.manifest_hash):
+        mismatches.append(f"manifest_hash: pred={meta_hash!r} vs eval={manifest.manifest_hash!r}")
+
+    meta_proto = run_meta.get("spatial_protocol")
+    if meta_proto and explicit_spatial_protocol is not None and str(meta_proto) != str(spatial_protocol):
+        mismatches.append(f"spatial_protocol: pred={meta_proto!r} vs eval={spatial_protocol!r}")
+
+    if spatial_protocol == "resize_crop_480p":
+        meta_size = run_meta.get("target_480p_size")
+        expected_size = f"{int(target_width)}x{int(target_height)}"
+        if meta_size and str(meta_size) != "native" and str(meta_size) != expected_size:
+            mismatches.append(f"target_480p_size: pred={meta_size!r} vs eval={expected_size!r}")
+
+    meta_factor = run_meta.get("interp_factor")
+    if meta_factor is not None and int(meta_factor) != int(manifest.interp_factor):
+        mismatches.append(f"interp_factor: pred={meta_factor!r} vs eval={manifest.interp_factor!r}")
+
+    if mismatches:
+        raise ValueError(
+            f"Prediction directory `{pred_dir}` metadata does not match evaluation manifest/protocol "
+            f"({'; '.join(mismatches)}). Refusing to overwrite `eval_summary.json` — check `--manifest`, "
+            f"`--spatial_protocol`, `--height`/`--width`, or pass `--allow_meta_mismatch` to override."
+        )
+
+
 def evaluate_single_method_dir(
     manifest: BenchmarkManifest,
     pred_dir: str,
@@ -101,6 +146,17 @@ def evaluate_single_method_dir(
     spatial_protocol = args.spatial_protocol or run_meta.get("spatial_protocol", "resize_crop_480p")
     method_tag = run_meta.get("method_tag") or os.path.basename(abs_pred_dir.rstrip("\\/"))
     offline = is_offline_mode(args.offline)
+
+    if not getattr(args, "allow_meta_mismatch", False):
+        validate_eval_provenance(
+            run_meta=run_meta,
+            manifest=manifest,
+            spatial_protocol=spatial_protocol,
+            target_height=args.height,
+            target_width=args.width,
+            explicit_spatial_protocol=args.spatial_protocol,
+            pred_dir=abs_pred_dir,
+        )
 
     all_clips = manifest.clips[: args.max_clips] if args.max_clips is not None else manifest.clips
     my_clips = all_clips[rank::world_size]
@@ -294,11 +350,13 @@ def evaluate_single_method_dir(
     all_recs.sort(key=lambda d: d["clip_id"])
     all_miss.sort(key=lambda d: d["clip_id"])
 
-    # Persist per-clip paired JSONL for fine-grained analysis & paired win-rate computation
+    # Persist per-clip paired JSONL atomically for fine-grained analysis & paired win-rate computation
     jsonl_path = os.path.join(abs_pred_dir, "per_clip_metrics.jsonl")
-    with open(jsonl_path, "w", encoding="utf-8") as f:
+    tmp_jsonl = f"{jsonl_path}.tmp.{os.getpid()}"
+    with open(tmp_jsonl, "w", encoding="utf-8") as f:
         for r in all_recs:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(tmp_jsonl, jsonl_path)
 
     scalar_keys = (
         "psnr_interpolated",
@@ -364,8 +422,7 @@ def evaluate_single_method_dir(
     }
 
     summary_path = os.path.join(abs_pred_dir, "eval_summary.json")
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+    write_json_atomic(summary_path, summary)
     print(f"\n[Eval] Saved `{summary_path}` ({len(all_recs)}/{len(all_clips)} valid clips):")
     print(json.dumps(headline, indent=2, ensure_ascii=False))
     return summary
@@ -404,6 +461,11 @@ def parse_args():
         help="Local directory created by `prepare_metric_weights.py` for 100%% offline evaluation.",
     )
     parser.add_argument("--offline", action="store_true", help="Enforce 100%% pure-offline evaluation (zero network calls).")
+    parser.add_argument(
+        "--allow_meta_mismatch",
+        action="store_true",
+        help="Bypass manifest_hash / spatial_protocol / target size provenance check against `<pred_dir>/run_meta.json`.",
+    )
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--max_clips", type=int, default=None)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
