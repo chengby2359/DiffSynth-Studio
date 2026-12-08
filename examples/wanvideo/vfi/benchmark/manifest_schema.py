@@ -581,8 +581,14 @@ _LEGACY_WAN_VFI_ONLY_KEYS = frozenset(
         "vfi_rife_flownet_fp",
         "vfi_rife_model_py_fp",
         "chunk_low_frames",
+        "prompt_cache_fp",
     }
 )
+
+# Newly introduced `infer_config` keys that may be absent from older `run_meta.json` files
+# generated before those fields existed. When the key is present in `existing_cfg` (including
+# explicit `None`), strict comparison still applies.
+_SCHEMA_UPGRADE_OPTIONAL_INFER_KEYS = frozenset({"prompt_cache_fp"})
 
 
 def _legacy_ignored_keys_for_method(method: Optional[str]) -> set[str]:
@@ -655,6 +661,8 @@ def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: d
     if not is_legacy:
         all_keys = sorted(set(current_infer_config.keys()) | set(existing_cfg.keys()))
         for key in all_keys:
+            if key in _SCHEMA_UPGRADE_OPTIONAL_INFER_KEYS and key not in existing_cfg:
+                continue
             old_v = _normalize_compat_value(key, existing_cfg.get(key))
             new_v = _normalize_compat_value(key, current_infer_config.get(key))
             if not _compat_values_equal(old_v, new_v):

@@ -1658,8 +1658,38 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
 
             cfg_ca = build_benchmark_infer_config(_wan_pc_args(cached_prompt_emb_path=pc_a), manifest)
             cfg_cb = build_benchmark_infer_config(_wan_pc_args(cached_prompt_emb_path=pc_b), manifest)
+            cfg_none = build_benchmark_infer_config(_wan_pc_args(cached_prompt_emb_path=None), manifest)
             self.assertIsNotNone(cfg_ca["prompt_cache_fp"])
+            self.assertIsNone(cfg_none["prompt_cache_fp"])
             self.assertNotEqual(cfg_ca, cfg_cb, "Swapping cached prompt `.pt` MUST change infer_config!")
+
+            # Backward-compatibility: pre-Round-2 `run_meta.json` whose `infer_config` predates `prompt_cache_fp`
+            # (key absent) MUST pass `--skip_existing`, while modern `run_meta.json` with `prompt_cache_fp`
+            # present (including `None`) MUST strictly reject mismatches.
+            from examples.wanvideo.vfi.benchmark.manifest_schema import validate_skip_existing_run_meta
+
+            old_schema_dir = os.path.join(tmp, "old_schema_no_pc_key")
+            os.makedirs(old_schema_dir, exist_ok=True)
+            cfg_without_pc_key = {k: v for k, v in cfg_ca.items() if k != "prompt_cache_fp"}
+            with open(os.path.join(old_schema_dir, "run_meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"status": "completed", "method": "wan_vfi", "infer_config": cfg_without_pc_key}, f)
+            validate_skip_existing_run_meta(old_schema_dir, cfg_ca)
+
+            new_schema_none_dir = os.path.join(tmp, "new_schema_pc_none")
+            os.makedirs(new_schema_none_dir, exist_ok=True)
+            with open(os.path.join(new_schema_none_dir, "run_meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"status": "completed", "method": "wan_vfi", "infer_config": cfg_none}, f)
+            with self.assertRaises(RuntimeError) as pc_err:
+                validate_skip_existing_run_meta(new_schema_none_dir, cfg_ca)
+            self.assertIn("prompt_cache_fp", str(pc_err.exception))
+
+            new_schema_a_dir = os.path.join(tmp, "new_schema_pc_a")
+            os.makedirs(new_schema_a_dir, exist_ok=True)
+            with open(os.path.join(new_schema_a_dir, "run_meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"status": "completed", "method": "wan_vfi", "infer_config": cfg_ca}, f)
+            with self.assertRaises(RuntimeError) as pc_err2:
+                validate_skip_existing_run_meta(new_schema_a_dir, cfg_cb)
+            self.assertIn("prompt_cache_fp", str(pc_err2.exception))
 
             # --- #10: `resolve_vfi_rife_ckpt_paths` rejects unsupported non-`flownet.pkl` file path ---
             rife_dir = os.path.join(tmp, "rife_test_repo")
