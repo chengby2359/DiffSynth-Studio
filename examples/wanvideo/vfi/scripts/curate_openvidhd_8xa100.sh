@@ -124,6 +124,8 @@ elif [[ "${MODE}" == "full" ]]; then
     --score_jsonl "${SCORE_JSONLS}" \
     --output_dir "${MANIFEST_DIR}" \
     --preset all \
+    --max_windows_per_video "${MAX_WINDOWS_PER_VIDEO:-2}" \
+    --max_windows_per_video_hfr "${MAX_WINDOWS_PER_VIDEO_HFR:-8}" \
     --export_random_baseline \
     --videos_dir "${VIDEOS_DIR}" \
     --raw_metadata_path "${METADATA_CSV}" \
@@ -153,19 +155,38 @@ elif [[ "${MODE}" == "synth" ]]; then
     "${FLOW_ARGS[@]}"
 
 elif [[ "${MODE}" == "curriculum" ]]; then
-  MANIFEST_DIR="${CURATION_OUT_DIR}/manifests"
-  MULTI_BASE_PATH="${MULTI_BASE_PATH:-${VIDEOS_DIR}}"
-  STAGE1_OUT="${OUTPUT_PATH:-./models/train/Wan2.1-VFI-1.3B_curated_stage1}"
-  STAGE2_OUT="${STAGE2_OUTPUT_PATH:-./models/train/Wan2.1-VFI-1.3B_curated_stage2_anneal}"
-  STAGE1_STEPS="${STAGE1_STEPS:-24000}"
-  STAGE2_STEPS="${STAGE2_STEPS:-6000}"
+  MANIFEST_DIR="${MANIFEST_DIR:-${CURATION_OUT_DIR}/manifests}"
+  # Respect either MULTI_BASE_PATH or DATASET_BASE_PATH before falling back to VIDEOS_DIR
+  MULTI_BASE_PATH="${MULTI_BASE_PATH:-${DATASET_BASE_PATH:-${VIDEOS_DIR}}}"
+  BACKBONE="${BACKBONE:-5b}"
+  OFFLINE="${OFFLINE:-1}"
+  VFI_COND_MODE="${VFI_COND_MODE:-repeat}"
+  VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-linear}"
+  STAGE1_LR="${STAGE1_LR:-${LEARNING_RATE:-6e-5}}"
+  STAGE2_LR="${STAGE2_LR:-1e-5}"
+  STAGE1_STEPS="${STAGE1_STEPS:-3125}"
+  STAGE2_STEPS="${STAGE2_STEPS:-1250}"
+  if [[ "${BACKBONE,,}" == "5b" || "${BACKBONE,,}" == *"wan2.2"* ]]; then
+    DEFAULT_S1_OUT="./models/train/Wan2.2-VFI-5B_curated_stage1"
+    DEFAULT_S2_OUT="./models/train/Wan2.2-VFI-5B_curated_stage2_anneal"
+  else
+    DEFAULT_S1_OUT="./models/train/Wan2.1-VFI-1.3B_curated_stage1"
+    DEFAULT_S2_OUT="./models/train/Wan2.1-VFI-1.3B_curated_stage2_anneal"
+  fi
+  STAGE1_OUT="${OUTPUT_PATH:-${DEFAULT_S1_OUT}}"
+  STAGE2_OUT="${STAGE2_OUTPUT_PATH:-${DEFAULT_S2_OUT}}"
 
   TRAIN_EXCLUDE=()
   if [[ -f "${EXCLUDE_LIST}" ]]; then
     TRAIN_EXCLUDE+=(--exclude_videos_txt "${EXCLUDE_LIST}")
   fi
 
-  echo "[Curriculum Stage 1] Main Stratified 100K Training (${STAGE1_STEPS} steps, lr=1e-5)..."
+  echo "[Curriculum Stage 1] Backbone=${BACKBONE} | Main Stratified 100K Training (${STAGE1_STEPS} updates, lr=${STAGE1_LR})..."
+  BACKBONE="${BACKBONE}" \
+  OFFLINE="${OFFLINE}" \
+  VFI_COND_MODE="${VFI_COND_MODE}" \
+  VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE}" \
+  LEARNING_RATE="${STAGE1_LR}" \
   DATASET_BASE_PATH="${MULTI_BASE_PATH}" \
   DATASET_METADATA_PATH="${MANIFEST_DIR}/curated_main_100k.jsonl" \
   OUTPUT_PATH="${STAGE1_OUT}" \
@@ -213,13 +234,17 @@ PY
     exit 1
   fi
 
-  echo "[Curriculum Stage 2] High-Sharpness Hard/Extreme Annealing 20K (${STAGE2_STEPS} steps, lr=2e-6)..."
+  echo "[Curriculum Stage 2] Backbone=${BACKBONE} | High-Sharpness Hard/Extreme Annealing 20K (${STAGE2_STEPS} updates, lr=${STAGE2_LR})..."
+  BACKBONE="${BACKBONE}" \
+  OFFLINE="${OFFLINE}" \
+  VFI_COND_MODE="${VFI_COND_MODE}" \
+  VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE}" \
+  LEARNING_RATE="${STAGE2_LR}" \
   DATASET_BASE_PATH="${MULTI_BASE_PATH}" \
   DATASET_METADATA_PATH="${MANIFEST_DIR}/curated_anneal_20k.jsonl" \
   OUTPUT_PATH="${STAGE2_OUT}" \
   bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh \
     --resume_from_checkpoint "${STAGE1_FINAL_CKPT}" \
-    --learning_rate 2e-6 \
     --warm_up_steps 100 \
     --max_train_steps "${STAGE2_STEPS}" \
     --num_epochs 20 \

@@ -1090,6 +1090,427 @@ def test_window_level_dhash_dedup_in_long_video():
     print("  -> Passed!")
 
 
+def test_codex_hfr_remediation_and_multigpu_ingest():
+    print("[Test 9] Verifying all 12 Codex HFR remediation items, chunked shot signals & lock-free multi-rank resume...")
+    from examples.wanvideo.vfi.data_curation.build_curated_manifest import summarize_corpus_quality
+    from examples.wanvideo.vfi.data_curation.ingest_external_datasets import (
+        build_benchmark_dhash_index,
+        compute_sequence_benchmark_hit_mask,
+    )
+    from diffsynth.core.data.operators import ImageCropAndResize
+
+    permissive_gates = CurationGateConfig(
+        max_cut_peak_ratio=100.0,
+        max_hist_cut_dist=1.0,
+        max_dup_ratio=1.0,
+        max_overlay_ratio=1.0,
+        max_letterbox_ratio=1.0,
+        min_sharpness=0.0,
+        min_blur_ratio=0.0,
+        max_blockiness=100.0,
+        max_linear_psnr=100.0,
+        min_aesthetic_score=0.0,
+    )
+    scorer = VFIMotionComplexityScorer(backend="diff_proxy", device="cpu", proxy_size=(120, 208))
+
+    # 1) Chunked `compute_frame_transition_signals` exact equivalence on long (>256f) sequence
+    rng_chunk = np.random.default_rng(1234)
+    long_seq = rng_chunk.integers(0, 256, size=(320, 96, 128, 3), dtype=np.uint8)
+    ref_sig = compute_frame_transition_signals(long_seq, device="cpu", assume_255=True, chunk_frames=1024)
+    chk_sig = compute_frame_transition_signals(long_seq, device="cpu", assume_255=True, chunk_frames=64)
+    assert np.max(np.abs(ref_sig["l1_diff"] - chk_sig["l1_diff"])) < 1e-6
+    assert np.max(np.abs(ref_sig["hist_dist"] - chk_sig["hist_dist"])) < 1e-6
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 2) P1-1: 64-frame BVI-DVC zero-output Fail-Fast via CLI (and allowed with --allow_empty_output)
+        bvi64_dir = os.path.join(tmpdir, "bvi64", "seq01")
+        os.makedirs(bvi64_dir, exist_ok=True)
+        clip_65 = _make_textured_moving_clip(65, h=128, w=208, mode="clean_fg_accel")
+        for idx in range(64):
+            Image.fromarray(clip_65[idx]).save(os.path.join(bvi64_dir, f"{idx:05d}.png"))
+
+        bvi_out = os.path.join(tmpdir, "bvi_scores.jsonl")
+        proc_fail = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(os.path.dirname(__file__), "ingest_external_datasets.py"),
+                "--data_root", os.path.join(tmpdir, "bvi64"),
+                "--dataset_name", "bvi_dvc",
+                "--output_jsonl", bvi_out,
+                "--flow_backend", "diff_proxy",
+                "--device", "cpu",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_fail.returncode != 0, "Expected non-zero exit when ingesting 64-frame BVI-DVC at num_frames=65!"
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(os.path.dirname(__file__), "ingest_external_datasets.py"),
+                "--data_root", os.path.join(tmpdir, "bvi64"),
+                "--dataset_name", "bvi_dvc",
+                "--output_jsonl", bvi_out,
+                "--flow_backend", "diff_proxy",
+                "--device", "cpu",
+                "--allow_empty_output",
+            ],
+            check=True,
+        )
+        assert os.path.isfile(os.path.join(tmpdir, "bvi_scores_ingest_summary.json"))
+
+        # 3) P2-6 & P1-1: X-TRAIN dotted directory names (`occ008.320` vs `occ008.322`, 65f) yield distinct `clip_id`s
+        xtrain_root = os.path.join(tmpdir, "xtrain")
+        for sub in ("002/occ008.320", "002/occ008.322"):
+            dpath = os.path.join(xtrain_root, sub)
+            os.makedirs(dpath, exist_ok=True)
+            for idx in range(65):
+                Image.fromarray(clip_65[idx]).save(os.path.join(dpath, f"{idx:05d}.png"))
+        # Also place a `TEST12_leak` dir to verify expanded `test06_..test15_` blacklist
+        leak12_dir = os.path.join(xtrain_root, "TEST12_leak")
+        os.makedirs(leak12_dir, exist_ok=True)
+        for idx in range(65):
+            Image.fromarray(clip_65[idx]).save(os.path.join(leak12_dir, f"{idx:05d}.png"))
+
+        x_recs = ingest_and_score_external_dataset(
+            data_root=xtrain_root,
+            dataset_name="x4k1000fps_train",
+            output_jsonl=os.path.join(tmpdir, "xtrain.jsonl"),
+            motion_scorer=scorer,
+            gates=permissive_gates,
+        )
+        assert len(x_recs) == 2, f"Expected 2 distinct X-TRAIN clips (TEST12 blocked), got {len(x_recs)}"
+        assert len({r.clip_id for r in x_recs}) == 2, f"X-TRAIN dotted dir names collided: {[r.clip_id for r in x_recs]}"
+        assert all(r.sample_stride == 1 for r in x_recs)
+
+        # 4) P1-2 & P2-7: Inter4K official Train 1..800 + multi-variant master selection
+        inter_root = os.path.join(tmpdir, "inter4k_multi")
+        for rel_v in ("60fps/UHD/1.mp4", "60fps/UHD/801.mp4", "60fps/FHD/1.mp4", "50fps/FHD/1.mp4"):
+            vp = os.path.join(inter_root, rel_v)
+            os.makedirs(os.path.dirname(vp), exist_ok=True)
+            imageio.mimwrite(vp, clip_65, fps=60)
+
+        inter_recs = ingest_and_score_external_dataset(
+            data_root=inter_root,
+            dataset_name="inter4k",
+            output_jsonl=os.path.join(tmpdir, "inter4k.jsonl"),
+            motion_scorer=scorer,
+            sample_strides=[1],
+            gates=permissive_gates,
+        )
+        assert len(inter_recs) == 1, f"Expected only 60fps/UHD/1.mp4 (excluding 801 & FHD/50fps variants), got {[r.path for r in inter_recs]}"
+        assert inter_recs[0].path.replace("\\", "/") == "60fps/UHD/1.mp4"
+        assert inter_recs[0].source_video_id == "inter4k::1"
+
+        inter_all_recs = ingest_and_score_external_dataset(
+            data_root=inter_root,
+            dataset_name="inter4k",
+            output_jsonl=os.path.join(tmpdir, "inter4k_all.jsonl"),
+            motion_scorer=scorer,
+            sample_strides=[1],
+            include_all_splits=True,
+            gates=permissive_gates,
+        )
+        assert len(inter_all_recs) == 2, f"Expected 1.mp4 & 801.mp4 under include_all_splits=True, got {[r.path for r in inter_all_recs]}"
+
+        # 5) P1-3: Exact Codex stride=2 parity bug (benchmark [19..83], candidate [0..128:2] sharing 32 even frames)
+        rng_par = np.random.default_rng(2026)
+        seq_135 = rng_par.integers(0, 256, size=(135, 128, 208, 3), dtype=np.uint8)
+        cand_dir = os.path.join(tmpdir, "parity_cand", "seq0")
+        bench_dir = os.path.join(tmpdir, "parity_bench_frames")
+        os.makedirs(cand_dir, exist_ok=True)
+        os.makedirs(bench_dir, exist_ok=True)
+        for i in range(135):
+            Image.fromarray(seq_135[i]).save(os.path.join(cand_dir, f"{i:05d}.png"))
+        bench_paths = []
+        for k, f_idx in enumerate(range(19, 84)):  # 65 frames [19..83]
+            bp = os.path.join(bench_dir, f"{k:05d}.png")
+            Image.fromarray(seq_135[f_idx]).save(bp)
+            bench_paths.append(bp)
+
+        par_man_dir = os.path.join(tmpdir, "parity_manifests")
+        os.makedirs(par_man_dir, exist_ok=True)
+        with open(os.path.join(par_man_dir, "bench_odd.json"), "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "name": "bench_odd",
+                    "clips": [{"clip_id": "odd_19_83", "gt_frame_paths": bench_paths, "num_frames": 65, "fps": 60.0}],
+                },
+                mf,
+            )
+        par_recs = ingest_and_score_external_dataset(
+            data_root=os.path.join(tmpdir, "parity_cand"),
+            dataset_name="custom_hfr",
+            output_jsonl=os.path.join(tmpdir, "parity_out.jsonl"),
+            motion_scorer=scorer,
+            sample_strides=[2],
+            gates=permissive_gates,
+            benchmark_manifest_dir=par_man_dir,
+            allow_empty_output=True,
+        )
+        assert len(par_recs) == 0, f"Stride=2 even window [0..128:2] overlapping [19..83] MUST be blocked! Got {par_recs}"
+
+        # 6) P1-4: Missing manifest dir fails fast; missing clip media skips+warns by default and fails under strict=True
+        try:
+            build_benchmark_dhash_index(os.path.join(tmpdir, "does_not_exist"))
+            raise AssertionError("Expected FileNotFoundError for missing benchmark_manifest_dir")
+        except FileNotFoundError:
+            pass
+
+        partial_man_dir = os.path.join(tmpdir, "partial_manifests")
+        os.makedirs(partial_man_dir, exist_ok=True)
+        with open(os.path.join(partial_man_dir, "partial.json"), "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "name": "partial",
+                    "clips": [
+                        {"clip_id": "ok_clip", "gt_frame_paths": bench_paths[:5], "num_frames": 5},
+                        {"clip_id": "missing_clip", "gt_frame_paths": [os.path.join(tmpdir, "nope.png")], "num_frames": 1},
+                    ],
+                },
+                mf,
+            )
+        resizer_d = ImageCropAndResize(height=240, width=416, height_division_factor=8, width_division_factor=8)
+        arr_part, rep_part = build_benchmark_dhash_index(partial_man_dir, resizer=resizer_d, strict=False)
+        assert arr_part.size >= 1 and rep_part["indexed_clips"] == 1 and rep_part["failed_clips_count"] == 1
+        try:
+            build_benchmark_dhash_index(partial_man_dir, resizer=resizer_d, strict=True)
+            raise AssertionError("Expected RuntimeError when strict=True on partial benchmark manifest")
+        except RuntimeError:
+            pass
+
+        # 7) P1-5 & P2-9: Strict multi-source isolation + OpenVidHD sharded basename compat + pinned-window bounds
+        iso_x_root = os.path.join(tmpdir, "iso_x")
+        iso_i_root = os.path.join(tmpdir, "iso_i")
+        iso_ov_root = os.path.join(tmpdir, "iso_ov")
+        os.makedirs(iso_x_root, exist_ok=True)
+        os.makedirs(iso_i_root, exist_ok=True)
+        os.makedirs(os.path.join(iso_ov_root, "shard_01"), exist_ok=True)
+        imageio.mimwrite(os.path.join(iso_i_root, "001.mp4"), clip_65, fps=60)
+        imageio.mimwrite(os.path.join(iso_ov_root, "shard_01", "nested_ov.mp4"), clip_65, fps=60)
+
+        # Missing mapping key fails immediately at init
+        man_iso = os.path.join(tmpdir, "iso.jsonl")
+        save_window_records_jsonl(
+            [
+                CuratedWindowRecord(
+                    clip_id="x4k/001_s0_e64_st1",
+                    source_dataset="x4k1000fps_train",
+                    path="001.mp4",
+                    start_frame=0,
+                    end_frame=64,
+                    sample_stride=1,
+                    num_frames=65,
+                    media_type="video",
+                )
+            ],
+            man_iso,
+        )
+        try:
+            OpenVidHDVFIDataset(base_path=f"inter4k={iso_i_root}", metadata_path=man_iso)
+            raise AssertionError("Expected KeyError when source_base_map omits manifest source_dataset")
+        except KeyError:
+            pass
+
+        # Even when both keys mapped, missing x4k/001.mp4 MUST NOT cross-read inter4k/001.mp4!
+        ds_iso = OpenVidHDVFIDataset(
+            base_path=f"x4k1000fps_train={iso_x_root},inter4k={iso_i_root}",
+            metadata_path=man_iso,
+            max_retries=1,
+        )
+        try:
+            _ = ds_iso[0]
+            raise AssertionError("Dataset illegally fell back across roots to inter4k/001.mp4!")
+        except RuntimeError:
+            pass
+
+        # OpenVidHD bare filename in shard subdirectory STILL works!
+        man_ov = os.path.join(tmpdir, "ov_shard.jsonl")
+        save_window_records_jsonl(
+            [
+                CuratedWindowRecord(
+                    clip_id="openvidhd/nested_ov_s0_e64_st1",
+                    source_dataset="openvidhd",
+                    path="nested_ov.mp4",
+                    start_frame=0,
+                    end_frame=64,
+                    sample_stride=1,
+                    num_frames=65,
+                    media_type="video",
+                )
+            ],
+            man_ov,
+        )
+        ds_ov = OpenVidHDVFIDataset(
+            base_path=f"openvidhd={iso_ov_root},inter4k={iso_i_root}",
+            metadata_path=man_ov,
+            max_retries=1,
+        )
+        assert len(ds_ov[0]["video"]) == 65
+
+        # P2-9: Pinned window [60, 124] on 100-frame video MUST raise error rather than shifting to [35, 99]
+        clip_100 = _make_textured_moving_clip(100, h=128, w=208, mode="clean_fg_accel")
+        imageio.mimwrite(os.path.join(iso_i_root, "short100.mp4"), clip_100, fps=60)
+        man_oob = os.path.join(tmpdir, "oob.jsonl")
+        save_window_records_jsonl(
+            [
+                CuratedWindowRecord(
+                    clip_id="inter4k/short100_s60_e124_st1",
+                    source_dataset="inter4k",
+                    path="short100.mp4",
+                    start_frame=60,
+                    end_frame=124,
+                    sample_stride=1,
+                    num_frames=65,
+                    media_type="video",
+                )
+            ],
+            man_oob,
+        )
+        ds_oob = OpenVidHDVFIDataset(base_path=f"inter4k={iso_i_root}", metadata_path=man_oob, max_retries=1)
+        try:
+            _ = ds_oob[0]
+            raise AssertionError("Expected RuntimeError when pinned window [60, 124] exceeds 100-frame video!")
+        except RuntimeError:
+            pass
+
+        # 8) P2-8: `anneal_20k` filters preset eligibility BEFORE overlap dedup (Hard window preserved!)
+        r_easy = CuratedWindowRecord(
+            clip_id="inter4k/v1_easy",
+            source_dataset="inter4k",
+            path="v1.mp4",
+            start_frame=0,
+            end_frame=64,
+            sharpness=60.0,
+            blur_ratio=0.98,
+            vfi_quality_score=0.95,
+            motion_bucket="easy",
+        )
+        r_hard = CuratedWindowRecord(
+            clip_id="inter4k/v1_hard",
+            source_dataset="inter4k",
+            path="v1.mp4",
+            start_frame=16,
+            end_frame=80,
+            sharpness=58.0,
+            blur_ratio=0.96,
+            vfi_quality_score=0.72,
+            motion_bucket="hard",
+        )
+        ann_res = select_stratified_subset([r_easy, r_hard], PRESET_SPECS["anneal_20k"], target_size_override=5)
+        assert len(ann_res) == 1 and ann_res[0].clip_id == "inter4k/v1_hard", (
+            f"anneal_20k lost qualified Hard window to overlapping Easy window: {ann_res}"
+        )
+        sum_ann = summarize_corpus_quality(ann_res, "anneal_test")
+        assert sum_ann["source_dataset_counts"] == {"inter4k": 1}
+
+        # P2-6: `build_curated_manifest.py` detects clip_id collision across merged JSONLs
+        col_a = os.path.join(tmpdir, "col_a.jsonl")
+        col_b = os.path.join(tmpdir, "col_b.jsonl")
+        save_window_records_jsonl([r_hard], col_a)
+        r_hard_conflict = CuratedWindowRecord(
+            clip_id="inter4k/v1_hard",
+            source_dataset="inter4k",
+            path="DIFFERENT_v2.mp4",
+            start_frame=16,
+            end_frame=80,
+            sharpness=58.0,
+            blur_ratio=0.96,
+            vfi_quality_score=0.72,
+            motion_bucket="hard",
+        )
+        save_window_records_jsonl([r_hard_conflict], col_b)
+        proc_col = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(os.path.dirname(__file__), "build_curated_manifest.py"),
+                "--score_jsonl", f"{col_a},{col_b}",
+                "--output_dir", os.path.join(tmpdir, "col_out"),
+                "--preset", "custom",
+                "--target_size", "2",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_col.returncode != 0, "Expected clip_id collision across merged JSONLs to fail!"
+
+        # 9) P2-10: Single leaf frame_dir passed directly as `--data_root` stores `path="."` and reads back cleanly
+        single_leaf = os.path.join(tmpdir, "leaf_only_clip")
+        os.makedirs(single_leaf, exist_ok=True)
+        for idx in range(65):
+            Image.fromarray(clip_65[idx]).save(os.path.join(single_leaf, f"{idx:05d}.png"))
+        leaf_jsonl = os.path.join(tmpdir, "leaf.jsonl")
+        leaf_recs = ingest_and_score_external_dataset(
+            data_root=single_leaf,
+            dataset_name="custom_hfr",
+            output_jsonl=leaf_jsonl,
+            motion_scorer=scorer,
+            sample_strides=[1],
+            gates=permissive_gates,
+        )
+        assert len(leaf_recs) == 1 and leaf_recs[0].path == "."
+        ds_leaf = OpenVidHDVFIDataset(base_path=f"custom_hfr={single_leaf}", metadata_path=leaf_jsonl, max_retries=1)
+        assert len(ds_leaf[0]["video"]) == 65
+
+        # 10) P2-11: SportsSloMo 30fps slow-mo MP4 admission + capture_fps decoupling + 2-rank sharding & resume
+        sports_root = os.path.join(tmpdir, "sports_30fps")
+        os.makedirs(sports_root, exist_ok=True)
+        for nm in ("clip_0001.mp4", "clip_0002.mp4"):
+            imageio.mimwrite(os.path.join(sports_root, nm), clip_65, fps=30)
+
+        sports_out = os.path.join(tmpdir, "sports_sharded.jsonl")
+        sports_work = os.path.join(tmpdir, "sports_work")
+        shared_rid = "test_2rank_run"
+        # Worker rank 1 first, then rank 0 merges both ranks lock-free
+        ingest_and_score_external_dataset(
+            data_root=sports_root,
+            dataset_name="sportsslomo",
+            output_jsonl=sports_out,
+            motion_scorer=scorer,
+            sample_strides=[1],
+            gates=permissive_gates,
+            work_dir=sports_work,
+            rank=1,
+            world_size=2,
+            run_id=shared_rid,
+        )
+        r0_recs = ingest_and_score_external_dataset(
+            data_root=sports_root,
+            dataset_name="sportsslomo",
+            output_jsonl=sports_out,
+            motion_scorer=scorer,
+            sample_strides=[1],
+            gates=permissive_gates,
+            work_dir=sports_work,
+            rank=0,
+            world_size=2,
+            run_id=shared_rid,
+        )
+        assert len(r0_recs) == 2, f"Expected 2 merged SportsSloMo 30fps MP4 clips across 2 ranks, got {len(r0_recs)}"
+        for r in r0_recs:
+            assert abs(r.fps - 240.0) < 1e-3, f"Expected capture fps=240.0, got {r.fps}"
+            assert abs(float(r.extra["container_fps"]) - 30.0) < 1e-2
+
+        # Resume mode skips all completed sources and preserves merged output
+        resumed_recs = ingest_and_score_external_dataset(
+            data_root=sports_root,
+            dataset_name="sportsslomo",
+            output_jsonl=sports_out,
+            motion_scorer=scorer,
+            sample_strides=[1],
+            gates=permissive_gates,
+            resume=True,
+            work_dir=sports_work,
+            rank=0,
+            world_size=1,
+            run_id="resume_run",
+        )
+        assert len(resumed_recs) == 2
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
@@ -1099,4 +1520,5 @@ if __name__ == "__main__":
     test_fault_tolerant_decode_pool_and_gpu_stage1()
     test_visualize_curation_and_resume_funnel()
     test_window_level_dhash_dedup_in_long_video()
+    test_codex_hfr_remediation_and_multigpu_ingest()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

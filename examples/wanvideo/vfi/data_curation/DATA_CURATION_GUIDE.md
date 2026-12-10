@@ -172,9 +172,9 @@ flowchart TD
 
 ### Stage 3：多源分层配额精选、嵌套预设与随机对照
 
-由 [`build_curated_manifest.py`](build_curated_manifest.py) 基于 `window_scores.jsonl`（支持逗号合并多源分数表）执行纯元数据秒级精选：
-1. **源视频级去重（`_deduplicate_per_source_video`）**：按 `(vfi_quality_score, flow_residual_p95, clip_id)` 降序，每条 `source_video_id` 至多保留 2 个帧区间互不重叠的高分窗口。
-2. **预设级纯化**：按预设的 `min_blur_ratio`、允许的运动桶（如 `anneal_20k` 剔除 `easy`）以及各 `source_group` 内部的 `min_sharpness_quantile` 分位数下限二次过滤。
+由 [`build_curated_manifest.py`](build_curated_manifest.py) 基于 `window_scores.jsonl`（支持逗号合并多源分数表，并强校验 `clip_id` 无冲突）执行纯元数据秒级精选：
+1. **预设级纯化前置（先过滤、后去重）**：先按当前预设的 `min_blur_ratio`、允许的运动桶（如 `anneal_20k` 剔除 `easy`）以及各 `source_group` 内部的 `min_sharpness_quantile` 筛选合格候选，避免高分 `easy` 或低锐度窗口在去重阶段挤掉同视频的合格 `hard/extreme` 窗口。
+2. **分来源单视频去重（`_deduplicate_per_source_video`）**：在合格候选内按 `(vfi_quality_score, flow_residual_p95, clip_id)` 降序保留帧区间互不重叠的高分窗口；默认 `openvidhd` 每源视频至多保留 `2` 窗，外部多镜头长视频 `hfr` 源默认放宽至 `--max_windows_per_video_hfr 8`（可在审计报告 `source_dataset_counts` 查看各来源精确入选数）。
 3. **双层配额分配与稀缺重分配（`_allocate_quotas_with_redistribution`）**：
    - 外层按来源组优先级 `("hfr", "synthetic", "openvidhd")` 分配名额；当仅输入 `openvidhd` 时，配额自动全量回退至 `openvidhd`。
    - 内层在每个来源组内按优先级 `("hard", "extreme", "medium", "easy")` 分配四桶名额，每桶内直接取 $Q_{\text{VFI}}$ 最高的 Top-K 窗口。
@@ -193,11 +193,11 @@ flowchart TD
 
 ## 4. 多源高帧率接入与 2.5D 物理遮挡合成
 
-### 4.1 开源/自采高帧率库接入（[`ingest_external_datasets.py`](ingest_external_datasets.py)）
-- **统一发现与多步长时间扩展**：自动识别帧目录（`frame_dir`）与高清视频（`video`，默认要求 `fps >= 45`），按数据集默认步长展开多倍速运动样本：`x4k1000fps_train` `(1,2,4,8)`、`adobe240fps`/`gopro_train` `(1,2,4)`、`bvi_dvc`/`inter4k`/`sportsslomo`/`custom_hfr` `(1,2)`。
-- **双层基准防泄漏机制**：
-  1. **路径黑名单**：硬拦截 `/x-test/`, `test01_`..`test05_`, `/gopro_test/`, `/youtube_test/`, `/snu-film/test`；
-  2. **64-bit 感知哈希（dHash）**：扫描 `--benchmark_manifest_dir` 下所有评测清单片段的首/中/尾帧计算 `9×8` 灰度水平梯度 64-bit dHash，若汉明距离 $\le 5$ 直接拦截丢弃。
+### 4.1 开源/自采高帧率库接入（[`ingest_external_datasets.py`](ingest_external_datasets.py)，详细实操见 [`EXTERNAL_HFR_GUIDE.md`](EXTERNAL_HFR_GUIDE.md)）
+- **65 帧主配方与多步长时间扩展**：推荐接入 **`Inter4K`（官方 Train `1..800`）+ `X-TRAIN`（`st=1`）+ `SportsSloMo` + `Adobe240fps`**（原版 `BVI-DVC` 严格截断为 64 帧，不参与 65 帧主配方）。支持 `.mp4/.mkv/.mov/.avi/.webm/.m4v` 与 `frame_dir`（含单叶目录 `path="."`），内置 `--max_frames 0` 全片扫描、分块低内存镜头切分、Stage-1 门控前置统计、`container_fps`/`capture_fps` 语义解耦以及 `torchrun` 无 NCCL 8 卡分片与 `--resume` 断点续跑。
+- **双层基准防泄漏机制与划分治理**：
+  1. **划分与路径硬拦截**：内置 `test01_`–`test15_`、`/x-test/`、`/snu-film/test` 等路径黑名单，支持 `--include_list` / `--exclude_list`，对 `inter4k` 默认仅放行官方 Train `1..800` 且自动屏蔽多分辨率派生目录重复；
+  2. **全 GT 帧向量化 64-bit dHash**：对 `--benchmark_manifest_dir` 下所有评测清单的**全部 GT 帧**建 `uint64` 哈希库（毫秒级 popcount 查表），并对候选窗口覆盖的**整个连续原帧区间 `[w_start, w_start + span)`** 执行拦截（彻底消除步长 2 奇偶相位漏检）；单个评测 clip 缺图/解码失败时默认跳过并输出详细告警与审计报告（可加 `--strict_benchmark_index` 严格中断）。
 
 ### 4.2 2.5D 多层视差与薄遮挡合成（[`synthesize_parallax_vfi.py`](synthesize_parallax_vfi.py)）
 针对真实视频极度稀缺的“复杂多层遮挡 + 非线性加速 + 细长前景遮挡物”场景，合成无损 PNG 帧目录：
@@ -240,8 +240,8 @@ outputs/vfi_curation/
 
 ### 5.3 下游训练无缝衔接（[`OpenVidHDVFIDataset`](../dataset.py#L59-L140)）
 - 训练时直接将 `DATASET_METADATA_PATH` 指向 `curated_*.jsonl`：数据集自动以紧凑 NumPy 数组（`_win_starts`, `_win_ends`, `_win_strides`）存储窗口边界，避免 8 卡多 DataLoader worker 下的 Linux `fork` Copy-on-Write 内存放大。
-- 多源混合训练时只需传入映射字符串：`DATASET_BASE_PATH="openvidhd=/path/OpenVidHD/videos,x4k1000fps_train=/path/X4K,synth_parallax=./outputs/vfi_curation/synth_parallax"`。
-- `MODE=curriculum` 支持自动执行两阶段课程退火：**Stage 1**（`main_100k`, `24,000` 步, `lr=1e-5`）$\rightarrow$ **Stage 2**（`anneal_20k`, `6,000` 步, `lr=2e-6`, `warm_up_steps=100`）。
+- 多源混合训练时传入严格来源映射字符串：`DATASET_BASE_PATH="openvidhd=/path/OpenVidHD/videos,inter4k=/DATA/cby/data/vfi_hfr/inter4k_1080p_train,x4k1000fps_train=/DATA/cby/data/vfi_hfr/x4k1000fps_train,sportsslomo=/DATA/cby/data/vfi_hfr/sportsslomo,adobe240fps=/DATA/cby/data/vfi_hfr/adobe240fps"`（启动时强校验 `source_dataset` 键完整性，运行期严禁跨库回退读取同名文件；锁定窗口越界时直接抛 `ValueError` 重试而不前移越出审核区间）。
+- `MODE=curriculum` 已适配 `Wan2.2-TI2V-5B`（默认 `BACKBONE=5b`、`STAGE1_LR=6e-5`、`STAGE2_LR=1e-5`），支持通过 `MULTI_BASE_PATH` 或 `DATASET_BASE_PATH` 传入多源映射。
 
 ---
 

@@ -22,7 +22,8 @@ except ImportError:
     )
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
-VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v")
+OPENVIDHD_SOURCE_NAMES = frozenset({"", "openvidhd", "openvid", "openvid_1m"})
 
 
 def _parse_base_paths(base_path_spec: str) -> tuple[str, dict[str, str]]:
@@ -286,6 +287,13 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
                 for k, idx_v in src_name_to_id.items():
                     id_to_name[idx_v] = k
                 self._source_names = tuple(id_to_name)
+                if len(self.source_base_map) > 0:
+                    missing_sources = [s for s in self._source_names if s and s not in self.source_base_map]
+                    if missing_sources:
+                        raise KeyError(
+                            f"Multi-source `base_path` is missing root mapping(s) for manifest `source_dataset` "
+                            f"key(s): {missing_sources}. Configured keys: {sorted(self.source_base_map.keys())}."
+                        )
 
             if len(video_list) > 0:
                 self.sampling_weights = np.asarray(weights_list, dtype=np.float32)
@@ -354,35 +362,60 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
                     index.setdefault(fname, os.path.join(root, fname))
         return index
 
+    def _get_source_name_for_idx(self, idx: int) -> str:
+        if self._source_ids is not None:
+            return self._source_names[int(self._source_ids[idx])]
+        return ""
+
     def _get_root_for_idx(self, idx: int) -> str:
-        if self._source_ids is not None and len(self.source_base_map) > 0:
-            sname = self._source_names[int(self._source_ids[idx])]
-            if sname and sname in self.source_base_map:
-                return self.source_base_map[sname]
+        sname = self._get_source_name_for_idx(idx)
+        if sname and len(self.source_base_map) > 0:
+            if sname not in self.source_base_map:
+                raise KeyError(
+                    f"Missing `source_base_map` root for `source_dataset='{sname}'`. "
+                    f"Configured keys: {sorted(self.source_base_map.keys())}."
+                )
+            return self.source_base_map[sname]
         return self.base_path
 
     def _resolve_media_path(self, idx: int, rel_path: str, is_frame_dir: bool) -> str:
-        if os.path.isabs(rel_path) and os.path.exists(rel_path):
-            return rel_path
+        if os.path.isabs(rel_path):
+            if os.path.exists(rel_path):
+                return rel_path
+            raise FileNotFoundError(f"Absolute media path not found: `{rel_path}`.")
+
+        sname = self._get_source_name_for_idx(idx)
         root_dir = self._get_root_for_idx(idx)
         direct_path = os.path.join(root_dir, rel_path)
         if os.path.exists(direct_path):
             return direct_path
 
-        # Check other configured roots in multi-source mode
-        for alt_root in self.source_base_map.values():
-            alt_cand = os.path.join(alt_root, rel_path)
-            if os.path.exists(alt_cand):
-                return alt_cand
+        # Cross-root fallback is strictly forbidden once a curated record specifies `source_dataset`,
+        # preventing silent substitution of same-named media from another corpus.
+        if not sname and len(self.source_base_map) > 0:
+            for alt_root in self.source_base_map.values():
+                alt_cand = os.path.join(alt_root, rel_path)
+                if os.path.exists(alt_cand):
+                    return alt_cand
 
-        if not is_frame_dir:
+        # Intra-root basename lookup is retained ONLY for bare filenames in legacy/OpenVidHD video
+        # manifests (where OpenVidHD.csv stores `foo.mp4` while videos may live in shard subdirs).
+        norm_rel = rel_path.replace("\\", "/")
+        allow_basename_lookup = (
+            (not is_frame_dir)
+            and ("/" not in norm_rel)
+            and (sname in OPENVIDHD_SOURCE_NAMES)
+        )
+        if allow_basename_lookup:
             if root_dir not in self._basename_index_by_root:
                 self._basename_index_by_root[root_dir] = self._build_basename_index(root_dir)
-            basename = os.path.basename(rel_path)
+            basename = os.path.basename(norm_rel)
             if basename in self._basename_index_by_root[root_dir]:
                 return self._basename_index_by_root[root_dir][basename]
 
-        raise FileNotFoundError(f"Media path not found: `{direct_path}`.")
+        raise FileNotFoundError(
+            f"Media path not found for source `{sname or 'default'}`: `{direct_path}`."
+        )
 
     def _resolve_prompt(self, idx: int) -> str:
         if self.use_fixed_prompt:
@@ -399,11 +432,17 @@ class OpenVidHDVFIDataset(torch.utils.data.Dataset):
             w_start = int(self._win_starts[idx])
             w_end = int(self._win_ends[idx])
             if w_start >= 0 and w_end >= w_start:
-                clamped_end = min(w_end, total_frames - 1)
-                max_valid_start = clamped_end - required_span + 1
+                if w_end >= total_frames:
+                    raise ValueError(
+                        f"Pinned window [{w_start}, {w_end}] exceeds decoded total_frames={total_frames} "
+                        f"(required_span={required_span}); refusing to shift outside audited bounds."
+                    )
+                max_valid_start = w_end - required_span + 1
                 if max_valid_start < w_start:
-                    # Fallback if stored end_frame slightly exceeded decoded container count
-                    return max(0, min(w_start, total_frames - required_span))
+                    raise ValueError(
+                        f"Pinned window [{w_start}, {w_end}] is shorter than required_span={required_span} "
+                        f"(decoded total_frames={total_frames}); refusing to shift outside audited bounds."
+                    )
                 if self.random_temporal_crop and max_valid_start > w_start:
                     return int(torch.randint(w_start, max_valid_start + 1, (1,)).item())
                 return w_start

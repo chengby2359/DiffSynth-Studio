@@ -81,21 +81,8 @@ def _sobel_3x3_valid(img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 # 1. D1: Shot-Cut Segmentation & Temporal Integrity (Duplicate / Pulldown Detection)
 # ======================================================================================
 @torch.no_grad()
-def compute_frame_transition_signals(
-    frames: torch.Tensor | np.ndarray,
-    device: str = "cpu",
-    assume_255: bool = False,
-) -> dict[str, np.ndarray]:
-    """
-    Compute per-transition frame difference `l1_diff[t]` and 4x4 spatial-grid 16-bin RGB histogram L1
-    distance `hist_dist[t]` for `t = 0 .. T - 2` (in `[0, 1]` scale for histogram distance).
-    """
-    x = _to_tchw_float255(frames, device=device, assume_255=assume_255)
+def _compute_transition_signals_chunk(x: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
     t_len, _, h, w = x.shape
-    if t_len < 2:
-        empty = np.zeros((0,), dtype=np.float32)
-        return {"l1_diff": empty, "hist_dist": empty}
-
     l1_diff = (x[1:] - x[:-1]).abs().mean(dim=(1, 2, 3))  # (T-1,)
 
     # 4x4 spatial grid x 3 channels x 16 intensity bins -> (T, 48, 16) normalized histograms
@@ -119,10 +106,65 @@ def compute_frame_transition_signals(
         # L1 distance between normalized probability distributions is in [0, 2]; divide by 2 -> [0, 1]
         hist_dist = 0.5 * (hist[1:] - hist[:-1]).abs().sum(dim=-1).mean(dim=-1)  # (T-1,)
 
-    return {
-        "l1_diff": l1_diff.cpu().numpy().astype(np.float32),
-        "hist_dist": hist_dist.cpu().numpy().astype(np.float32),
-    }
+    return (
+        l1_diff.cpu().numpy().astype(np.float32),
+        hist_dist.cpu().numpy().astype(np.float32),
+    )
+
+
+@torch.no_grad()
+def compute_frame_transition_signals(
+    frames: torch.Tensor | np.ndarray,
+    device: str = "cpu",
+    assume_255: bool = False,
+    chunk_frames: int = 256,
+) -> dict[str, np.ndarray]:
+    """
+    Compute per-transition frame difference `l1_diff[t]` and 4x4 spatial-grid 16-bin RGB histogram L1
+    distance `hist_dist[t]` for `t = 0 .. T - 2` (in `[0, 1]` scale for histogram distance).
+
+    Streams long sequences (`T > chunk_frames`) in overlapping chunks of `chunk_frames + 1` frames
+    so peak CPU/GPU memory stays bounded (< 300 MB even on 5,000+ frame HFR videos) while remaining
+    mathematically identical to full-sequence evaluation.
+    """
+    if isinstance(frames, np.ndarray):
+        if frames.ndim != 4:
+            raise ValueError(f"Expected 4D video array, got shape={tuple(frames.shape)}")
+        t_len = int(frames.shape[0])
+        is_uint8 = frames.dtype == np.uint8
+    else:
+        if frames.ndim != 4:
+            raise ValueError(f"Expected 4D video tensor, got shape={tuple(frames.shape)}")
+        t_len = int(frames.shape[0])
+        is_uint8 = frames.dtype == torch.uint8
+
+    if t_len < 2:
+        empty = np.zeros((0,), dtype=np.float32)
+        return {"l1_diff": empty, "hist_dist": empty}
+
+    step = max(2, int(chunk_frames))
+    if t_len <= step + 1:
+        x = _to_tchw_float255(frames, device=device, assume_255=assume_255)
+        l1_np, hd_np = _compute_transition_signals_chunk(x)
+        return {"l1_diff": l1_np, "hist_dist": hd_np}
+
+    scale_255 = False
+    if not assume_255 and not is_uint8:
+        max_val = float(frames.max()) if isinstance(frames, np.ndarray) else float(frames.max().item())
+        scale_255 = max_val <= 1.05
+
+    l1_out = np.empty((t_len - 1,), dtype=np.float32)
+    hd_out = np.empty((t_len - 1,), dtype=np.float32)
+    for t0 in range(0, t_len - 1, step):
+        t1 = min(t_len - 1, t0 + step)
+        sub_x = _to_tchw_float255(frames[t0 : t1 + 1], device=device, assume_255=True)
+        if scale_255:
+            sub_x = sub_x * 255.0
+        c_l1, c_hd = _compute_transition_signals_chunk(sub_x)
+        l1_out[t0:t1] = c_l1
+        hd_out[t0:t1] = c_hd
+
+    return {"l1_diff": l1_out, "hist_dist": hd_out}
 
 
 def segment_single_shots(

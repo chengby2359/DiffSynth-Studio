@@ -46,6 +46,25 @@ def compute_bucket_entropy_bits(bucket_counts: dict[str, int]) -> float:
     return round(ent, 4)
 
 
+def _parse_source_ratios_arg(spec: Optional[str]) -> Optional[dict[str, float]]:
+    if not spec:
+        return None
+    out: dict[str, float] = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(
+                f"Invalid `--source_ratios` token `{part}`; expected `key=ratio` pairs like `openvidhd=0.80,hfr=0.15,synthetic=0.05`."
+            )
+        k, v = part.split("=", 1)
+        out[k.strip().lower()] = float(v.strip())
+    if not out:
+        return None
+    return out
+
+
 def _deduplicate_per_source_video(
     records: list[CuratedWindowRecord],
     max_windows_per_video: int = 2,
@@ -127,45 +146,57 @@ def select_stratified_subset(
     clean_pool: list[CuratedWindowRecord],
     spec: PresetSpec,
     max_windows_per_video: int = 2,
+    max_windows_per_video_by_group: Optional[dict[str, int]] = None,
     target_size_override: Optional[int] = None,
+    source_ratios_override: Optional[dict[str, float]] = None,
 ) -> list[CuratedWindowRecord]:
     """
     Select a stratified high-quality subset according to `PresetSpec`:
-      1) Filter by `min_blur_ratio` and `min_sharpness_quantile` within each `source_group`;
-      2) Enforce `max_windows_per_video` source diversity;
-      3) Allocate across `source_group` (`openvidhd`, `hfr`, `synthetic`) with automatic fallback
-         when only `openvidhd` is supplied;
-      4) Within each `source_group`, allocate across `motion_bucket` (`easy`, `medium`, `hard`, `extreme`)
-         taking the top `vfi_quality_score` windows in each stratum.
+      1) Filter by `allowed_buckets` (excluding zero-quota buckets like `easy` in `anneal_20k`)
+         and `min_blur_ratio` FIRST so ineligible windows cannot crowd out qualified windows
+         from the same source video;
+      2) Filter by `min_sharpness_quantile` within each `source_group`;
+      3) Enforce per-source-group `max_windows_per_video` non-overlapping deduplication ONLY
+         among preset-eligible candidates;
+      4) Allocate across `source_group` (`openvidhd`, `hfr`, `synthetic`) with automatic fallback;
+      5) Within each `source_group`, allocate across `motion_bucket` taking the top `vfi_quality_score`.
     """
     target_total = int(target_size_override) if target_size_override is not None else spec.target_size
-    deduped = _deduplicate_per_source_video(clean_pool, max_windows_per_video=max_windows_per_video)
-    if not deduped:
+    if not clean_pool or target_total <= 0:
         return []
 
-    # Per-source sharpness quantile gate & exclude zero-quota motion buckets (e.g. `easy: 0.0` in `anneal_20k`)
+    # Step 1: Preset-level bucket & blur eligibility BEFORE per-video overlap deduplication
     allowed_buckets = {b for b, ratio in spec.bucket_ratios.items() if ratio > 0.0}
     by_src_raw: dict[str, list[CuratedWindowRecord]] = defaultdict(list)
-    for r in deduped:
+    for r in clean_pool:
         if r.blur_ratio >= spec.min_blur_ratio and r.motion_bucket in allowed_buckets:
             by_src_raw[r.source_group].append(r)
 
+    # Step 2 & 3: Per-source sharpness quantile gate, followed by non-overlapping video cap
     filtered_by_src: dict[str, list[CuratedWindowRecord]] = {}
+    group_caps = max_windows_per_video_by_group or {}
     for sg, recs in by_src_raw.items():
         if not recs:
             continue
         if spec.min_sharpness_quantile > 0.0 and len(recs) >= 10:
             q_val = float(np.quantile([x.sharpness for x in recs], spec.min_sharpness_quantile))
-            kept_sg = [x for x in recs if x.sharpness >= q_val]
+            eligible_sg = [x for x in recs if x.sharpness >= q_val]
         else:
-            kept_sg = list(recs)
-        filtered_by_src[sg] = kept_sg
+            eligible_sg = list(recs)
+        sg_cap = max(1, int(group_caps.get(sg, max_windows_per_video)))
+        deduped_sg = _deduplicate_per_source_video(eligible_sg, max_windows_per_video=sg_cap)
+        if deduped_sg:
+            filtered_by_src[sg] = deduped_sg
+
+    if not filtered_by_src:
+        return []
 
     src_order = ("hfr", "synthetic", "openvidhd")
     src_avail = {sg: len(filtered_by_src.get(sg, [])) for sg in src_order}
+    desired_src_ratios = source_ratios_override if source_ratios_override is not None else spec.source_ratios
     src_quotas = _allocate_quotas_with_redistribution(
         target_total=target_total,
-        desired_ratios=spec.source_ratios,
+        desired_ratios=desired_src_ratios,
         available_counts=src_avail,
         priority_order=("hfr", "synthetic", "openvidhd"),
     )
@@ -249,6 +280,7 @@ def summarize_corpus_quality(records: list[CuratedWindowRecord], name: str) -> d
 
     bkt = Counter(r.motion_bucket for r in records)
     src = Counter(r.source_group for r in records)
+    src_ds = Counter(r.source_dataset for r in records)
     unique_vids = len({r.source_video_id for r in records})
 
     def _stat(vals: list[float]) -> dict[str, float]:
@@ -267,7 +299,8 @@ def summarize_corpus_quality(records: list[CuratedWindowRecord], name: str) -> d
         "motion_bucket_counts": {b: bkt.get(b, 0) for b in MOTION_BUCKETS},
         "motion_bucket_ratios": {b: round(bkt.get(b, 0) / len(records), 4) for b in MOTION_BUCKETS},
         "motion_bucket_entropy_bits": compute_bucket_entropy_bits(bkt),
-        "source_group_counts": dict(src),
+        "source_group_counts": dict(sorted(src.items())),
+        "source_dataset_counts": dict(sorted(src_ds.items())),
         "metrics": {
             "vfi_quality_score": _stat([r.vfi_quality_score for r in records]),
             "sharpness": _stat([r.sharpness for r in records]),
@@ -351,6 +384,27 @@ def _render_markdown_summary(audits: dict[str, dict]) -> str:
             f"{m['flow_nonlinearity']['mean']:.3f} | {m['vfi_info_gain']['mean']:.2f} |"
         )
     lines.append("")
+    all_datasets = sorted(
+        {
+            ds_name
+            for rep in audits.values()
+            for ds_name in (rep.get("source_dataset_counts") or {}).keys()
+        }
+    )
+    if all_datasets:
+        lines.append("## Per-`source_dataset` Selected Window Counts")
+        lines.append("")
+        header = "| Split / Preset | Total | " + " | ".join(f"`{d}`" for d in all_datasets) + " |"
+        sep = "| :--- | ---: | " + " | ".join("---:" for _ in all_datasets) + " |"
+        lines.append(header)
+        lines.append(sep)
+        for name, rep in audits.items():
+            if rep.get("num_windows", 0) == 0:
+                continue
+            ds_counts = rep.get("source_dataset_counts") or {}
+            cols = " | ".join(f"{int(ds_counts.get(d, 0)):,}" for d in all_datasets)
+            lines.append(f"| `{name}` | {rep['num_windows']:,} | {cols} |")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -363,7 +417,14 @@ def parse_args():
     p.add_argument("--preset", choices=["ablation_50k", "main_100k", "anneal_20k", "all", "custom"], default="all")
     p.add_argument("--target_size", type=int, default=None, help="Override target window count (e.g. `--target_size 2000` for Pilot).")
     p.add_argument("--bucket_ratios", type=str, default=None, help="Optional custom `easy,medium,hard,extreme` ratios, e.g. `0.1,0.3,0.4,0.2`.")
-    p.add_argument("--max_windows_per_video", type=int, default=2)
+    p.add_argument("--source_ratios", type=str, default=None, help="Optional custom source group ratios, e.g. `openvidhd=0.80,hfr=0.15,synthetic=0.05`.")
+    p.add_argument("--max_windows_per_video", type=int, default=2, help="Default max non-overlapping windows per source video (used for OpenVidHD).")
+    p.add_argument(
+        "--max_windows_per_video_hfr",
+        type=int,
+        default=8,
+        help="Max non-overlapping windows per source video for external `hfr` sources (default: 8 to harvest multi-shot long HFR videos).",
+    )
     p.add_argument("--exclude_list", type=str, default=None, help="Held-out benchmark/validation exclude file.")
 
     # Optional gate overrides for rapid Stage-3 re-thresholding without re-decoding videos
@@ -391,8 +452,36 @@ def main():
     excluded = load_exclude_set(args.exclude_list)
 
     all_scored: list[CuratedWindowRecord] = []
+    seen_cid_identity: dict[str, tuple] = {}
+    exact_dup_cids = 0
     for p_str in [s.strip() for s in args.score_jsonl.split(",") if s.strip()]:
-        all_scored.extend(load_window_records_jsonl(p_str))
+        for rec in load_window_records_jsonl(p_str):
+            ident = (
+                rec.source_dataset,
+                rec.path.replace("\\", "/"),
+                int(rec.start_frame),
+                int(rec.end_frame),
+                int(rec.sample_stride),
+                rec.media_type,
+            )
+            if rec.clip_id in seen_cid_identity:
+                if seen_cid_identity[rec.clip_id] != ident:
+                    raise ValueError(
+                        f"Duplicate `clip_id` collision across merged score JSONLs: `{rec.clip_id}` "
+                        f"maps to both {seen_cid_identity[rec.clip_id]} and {ident}."
+                    )
+                exact_dup_cids += 1
+                continue
+            seen_cid_identity[rec.clip_id] = ident
+            all_scored.append(rec)
+    if exact_dup_cids > 0:
+        print(f"[Manifest Builder] Deduplicated {exact_dup_cids} exact duplicate `clip_id` entries across input JSONLs.")
+
+    source_ratios_override = _parse_source_ratios_arg(args.source_ratios)
+    group_caps = {
+        "openvidhd": max(1, int(args.max_windows_per_video)),
+        "hfr": max(1, int(args.max_windows_per_video_hfr)) if args.max_windows_per_video_hfr else max(1, int(args.max_windows_per_video)),
+    }
 
     if args.recompute_composite_score:
         parts_sr = [float(x.strip()) for x in args.sharpness_norm_range.split(",") if x.strip()]
@@ -435,7 +524,12 @@ def main():
             args.target_size if (args.preset == "main_100k" and args.target_size) else main_spec.target_size
         )
         main_recs = select_stratified_subset(
-            clean_pool, main_spec, max_windows_per_video=args.max_windows_per_video, target_size_override=main_target
+            clean_pool,
+            main_spec,
+            max_windows_per_video=args.max_windows_per_video,
+            max_windows_per_video_by_group=group_caps,
+            target_size_override=main_target,
+            source_ratios_override=source_ratios_override,
         )
         if args.preset in ("all", "main_100k"):
             p_main = os.path.join(args.output_dir, "curated_main_100k.jsonl")
@@ -456,7 +550,12 @@ def main():
         ann_spec = PRESET_SPECS["anneal_20k"]
         ann_target = args.target_size if (args.preset == "anneal_20k" and args.target_size) else ann_spec.target_size
         ann_recs = select_stratified_subset(
-            clean_pool, ann_spec, max_windows_per_video=args.max_windows_per_video, target_size_override=ann_target
+            clean_pool,
+            ann_spec,
+            max_windows_per_video=args.max_windows_per_video,
+            max_windows_per_video_by_group=group_caps,
+            target_size_override=ann_target,
+            source_ratios_override=source_ratios_override,
         )
         p_ann = os.path.join(args.output_dir, "curated_anneal_20k.jsonl")
         save_window_records_jsonl(ann_recs, p_ann)
@@ -480,7 +579,13 @@ def main():
             min_sharpness_quantile=0.10,
             min_blur_ratio=args.min_blur_ratio,
         )
-        c_recs = select_stratified_subset(clean_pool, custom_spec, max_windows_per_video=args.max_windows_per_video)
+        c_recs = select_stratified_subset(
+            clean_pool,
+            custom_spec,
+            max_windows_per_video=args.max_windows_per_video,
+            max_windows_per_video_by_group=group_caps,
+            source_ratios_override=source_ratios_override,
+        )
         p_cust = os.path.join(args.output_dir, f"curated_{custom_spec.name}.jsonl")
         save_window_records_jsonl(c_recs, p_cust)
         exported_files[custom_spec.name] = p_cust
