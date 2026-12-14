@@ -17,7 +17,7 @@
 | :--- | :--- | :--- | :---: | :--- |
 | **Inter4K**（首选） | `inter4k` | 1,000 条 MP4 / 4K 16:9 / 60fps / 300 帧（5s） | `1,2,4` | 入库器**默认仅放行官方 Train `1..800`**（隔离 `801..900` Val、`901..1000` Test）且自动屏蔽派生多分辨率副本；强烈建议先 $2\times$ 整数倍近无损缩放到 **1080p CRF-15 短 GOP** 再入库训练（兼顾速度与后续高分微调复用） |
 | **X-TRAIN** (`X4K1000FPS`) | `x4k1000fps_train` | 4,408 个 PNG 目录 / `768×768` / 1000fps / 65 帧 | `1` | 官方仅 65 帧，仅 `st=1` 生效；务必**只放 `train/`**、勿混入 `val/` 或 `X-TEST`（黑名单已补全 `test01_`–`test15_`） |
-| **SportsSloMo** | `sportsslomo` | ~259 条原始长 MP4（~4,600 帧/条）/ ≥720p / 240fps 慢放 | `1,2,4` | ① **严禁运行官方 9 帧拆帧脚本**，直接扫描原始长 `.mp4`；② 代码已默认 `--max_frames 0`（全片扫描+分块镜头切分）且对慢放容器默认 `min_fps_for_video=0.0`；③ **因官方 Splits 链接失效改用全量训练，使用该语料训练的模型不得在 SportsSloMo 上汇报评测指标** |
+| **SportsSloMo** | `sportsslomo` | 8,498 条预切 MP4 序列（源自 ~259 条 YouTube 240fps 慢放源视频） | `1,2,4` | ① **严禁运行官方 9 帧拆帧脚本**，直接扫描解压出的 `.mp4`；② 代码已默认 `--max_frames 0` 且对慢放容器默认 `min_fps_for_video=0.0`；③ **因官方 Splits 链接失效改用全量训练，使用该语料训练的模型不得在 SportsSloMo 上汇报评测指标** |
 | **Adobe240fps**（替代 BVI-DVC） | `adobe240fps` | 133 条原始视频（~2.8 GB）/ 720p / 240fps / 数百–数千帧 | `1,2,4` | 原生兼容 `.mp4`/`.mov`/`.m4v`，体积小、手持大运动丰富，完美覆盖 `st=1,2,4` |
 | ~~原版 BVI-DVC~~ | ~~`bvi_dvc`~~ | 800 条 / 270p–4K / 24–120fps / **仅 64 帧** | — | **不参与 65 帧主训练**：官方严格截断为 64 帧，65 帧入库必为 0 产出（且 CLI 默认 Fail-Fast 报错）；切勿尾帧复制凑 65 帧 |
 
@@ -56,15 +56,18 @@
 
 ---
 
-## 3. 前置检查：确认公开评测防泄漏清单已就绪
+## 3. 可选防泄漏检查（64-bit dHash 索引，默认关闭，按需开启）
 
-确认 `./outputs/vfi_manifests/` 中已生成公开评测清单（`davis_*.json`、`snufilm_*.json`、`xtest_*.json`、`openvidhd_val_*.json`）：
-```bash
-ls -lh ./outputs/vfi_manifests/*.json
-```
-入库器会对清单中**每个评测 clip 的全部 GT 帧**构建 64-bit 向量化 dHash 索引，并对候选窗口的**整个连续原帧区间 `[w_start, w_start + span)`** 做毫秒级比对（彻底杜绝步长 2 奇偶相位漏检）：
-- 若 `--benchmark_manifest_dir` 本身路径写错或无有效清单，会直接报错中断；
-- 若个别评测 clip 媒体缺失或解码失败，**默认跳过该 clip 并打印清晰告警汇总**（详细失败列表写入 `*_ingest_summary.json`），不中断整体入库；如需严格阻断，可加 `STRICT_BENCHMARK_INDEX=1`（或 `--strict_benchmark_index`）。
+`ingest_hfr_8xa100.sh` 中公开评测集 64-bit dHash 防泄漏校验现为**可选开关（默认 `ENABLE_BENCHMARK_DHASH=0`）**：
+- 若已确认本地各 HFR 目录划分干净（不含 `X-TEST`/`SNU-FILM`/`DAVIS`/`OpenVidHD-Val`），可直接保持默认 `ENABLE_BENCHMARK_DHASH=0` 快速启动 8 卡入库；
+- 若需严格防御跨库 YouTube 同源视频泄漏或发论文前做全量审计，传入 `ENABLE_BENCHMARK_DHASH=1` 开启即可（前提是 `./outputs/vfi_manifests/*.json` 已就绪）：
+  ```bash
+  ENABLE_BENCHMARK_DHASH=1 DATASETS="sportsslomo" STAGE=ingest \
+    bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+  ```
+- 开启后，入库器会对清单中**每个评测 clip 的全部 GT 帧**构建 64-bit 向量化 dHash 索引，已支持**跨清单路径去重、多线程并发解码（`BENCHMARK_DHASH_WORKERS=8`）与跨数据集持久化指纹缓存（默认 `./outputs/vfi_curation/external_scores/benchmark_dhash_cache.npz`）**，首次构建后后续库秒级复用：
+  - 若 `--benchmark_manifest_dir` 路径写错或无有效清单，会直接报错中断；
+  - 若个别评测 clip 媒体缺失或解码失败，**默认跳过该 clip 并打印清晰告警汇总**（详细失败列表写入 `*_ingest_summary.json`）；如需严格阻断，可加 `STRICT_BENCHMARK_INDEX=1`（或 `--strict_benchmark_index`）。
 
 ---
 

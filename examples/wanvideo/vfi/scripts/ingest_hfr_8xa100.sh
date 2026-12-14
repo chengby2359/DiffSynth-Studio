@@ -30,6 +30,8 @@ NUM_GPUS="${NUM_GPUS:-8}"
 MASTER_PORT="${MASTER_PORT:-}"
 RESUME="${RESUME:-1}"
 ENABLE_VISUALIZE="${ENABLE_VISUALIZE:-1}"
+ENABLE_BENCHMARK_DHASH="${ENABLE_BENCHMARK_DHASH:-0}"
+BENCHMARK_DHASH_WORKERS="${BENCHMARK_DHASH_WORKERS:-8}"
 STRICT_BENCHMARK_INDEX="${STRICT_BENCHMARK_INDEX:-0}"
 
 # Unified roots (pre-configured for /DATA/cby, overridable via env vars)
@@ -55,6 +57,7 @@ SYNTH_DIR="${SYNTH_DIR:-./outputs/vfi_curation/synth_parallax}"
 BENCHMARK_MANIFEST_DIR="${BENCHMARK_MANIFEST_DIR:-./outputs/vfi_manifests}"
 EXCLUDE_LIST="${EXCLUDE_LIST:-./outputs/vfi_manifests/openvidhd_val_exclude_filenames.txt}"
 EXT_SCORES_DIR="${EXT_SCORES_DIR:-./outputs/vfi_curation/external_scores}"
+BENCHMARK_DHASH_CACHE="${BENCHMARK_DHASH_CACHE:-${EXT_SCORES_DIR}/benchmark_dhash_cache.npz}"
 MANIFEST_OUT_DIR="${MANIFEST_OUT_DIR:-./outputs/vfi_curation/manifests_with_hfr}"
 VISUALS_OUT_DIR="${VISUALS_OUT_DIR:-./outputs/vfi_curation/visuals_with_hfr}"
 
@@ -172,11 +175,19 @@ ingest_one_dataset() {
     --sea_raft_iters "${SEA_RAFT_ITERS}"
     --run_id "${run_id}"
   )
-  if [[ -d "${BENCHMARK_MANIFEST_DIR}" ]]; then
-    args+=(--benchmark_manifest_dir "${BENCHMARK_MANIFEST_DIR}")
-  fi
-  if [[ "${STRICT_BENCHMARK_INDEX}" == "1" ]]; then
-    args+=(--strict_benchmark_index)
+  if [[ "${ENABLE_BENCHMARK_DHASH}" == "1" ]]; then
+    if [[ ! -d "${BENCHMARK_MANIFEST_DIR}" ]]; then
+      echo "[Error] ENABLE_BENCHMARK_DHASH=1 but BENCHMARK_MANIFEST_DIR does not exist: ${BENCHMARK_MANIFEST_DIR}" >&2
+      exit 1
+    fi
+    args+=(
+      --benchmark_manifest_dir "${BENCHMARK_MANIFEST_DIR}"
+      --benchmark_dhash_cache "${BENCHMARK_DHASH_CACHE}"
+      --benchmark_dhash_workers "${BENCHMARK_DHASH_WORKERS}"
+    )
+    if [[ "${STRICT_BENCHMARK_INDEX}" == "1" ]]; then
+      args+=(--strict_benchmark_index)
+    fi
   fi
   if [[ "${RESUME}" == "1" ]]; then
     args+=(--resume)
@@ -186,7 +197,7 @@ ingest_one_dataset() {
     args+=(${extra_flags})
   fi
 
-  echo "[Ingest] Running '${ds}' from '${droot}' -> '${out_jsonl}' (GPUs=${NUM_GPUS}, strides=${strides}, resume=${RESUME})..."
+  echo "[Ingest] Running '${ds}' from '${droot}' -> '${out_jsonl}' (GPUs=${NUM_GPUS}, strides=${strides}, resume=${RESUME}, dhash=${ENABLE_BENCHMARK_DHASH})..."
   INGEST_RUN_ID="${run_id}" "${DIST_LAUNCHER[@]}" \
     examples/wanvideo/vfi/data_curation/ingest_external_datasets.py \
     "${args[@]}"

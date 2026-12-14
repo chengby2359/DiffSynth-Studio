@@ -1,5 +1,7 @@
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import re
@@ -162,10 +164,82 @@ def _uniform_sample_indices(length: int, max_points: int = 5) -> list[int]:
     return sorted({int(round(i * (length - 1) / float(max_points - 1))) for i in range(max_points)})
 
 
+def _compute_manifest_dir_fingerprint(abs_dir: str, json_files: list[str], strict: bool) -> str:
+    h = hashlib.sha256()
+    h.update(f"v2|strict={int(bool(strict))}|".encode("utf-8"))
+    for fn in json_files:
+        fp = os.path.join(abs_dir, fn)
+        try:
+            st = os.stat(fp)
+            h.update(f"{fn}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
+        except OSError:
+            h.update(f"{fn}:missing;".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _benchmark_cache_meta_path(cache_path: str) -> str:
+    stem, _ = os.path.splitext(os.path.abspath(cache_path))
+    return f"{stem}_meta.json"
+
+
+def _try_load_persistent_benchmark_cache(
+    cache_path: Optional[str],
+    expected_fp: str,
+) -> Optional[tuple[np.ndarray, dict]]:
+    if not cache_path:
+        return None
+    abs_npz = os.path.abspath(cache_path)
+    meta_json = _benchmark_cache_meta_path(abs_npz)
+    if not (os.path.isfile(abs_npz) and os.path.isfile(meta_json)):
+        return None
+    try:
+        with open(meta_json, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("manifest_dir_fingerprint") != expected_fp:
+            return None
+        with np.load(abs_npz) as z:
+            arr = np.ascontiguousarray(z["hashes"], dtype=np.uint64)
+        report = dict(meta.get("report") or {})
+        report["cache_hit"] = True
+        report["cache_path"] = abs_npz
+        print(
+            f"[Benchmark Anti-Leakage] Loaded cached index ({arr.size} unique 64-bit dHashes, "
+            f"{report.get('indexed_clips', '?')}/{report.get('expected_clips', '?')} clips) from `{abs_npz}`.",
+            flush=True,
+        )
+        return arr, report
+    except Exception:
+        return None
+
+
+def _save_persistent_benchmark_cache(
+    cache_path: Optional[str],
+    expected_fp: str,
+    hash_arr: np.ndarray,
+    report: dict,
+) -> None:
+    if not cache_path:
+        return
+    abs_npz = os.path.abspath(cache_path)
+    os.makedirs(os.path.dirname(abs_npz), exist_ok=True)
+    tmp_npz = f"{abs_npz}.tmp.{os.getpid()}.npz"
+    np.savez(tmp_npz, hashes=hash_arr)
+    os.replace(tmp_npz, abs_npz)
+    _atomic_write_json(
+        _benchmark_cache_meta_path(abs_npz),
+        {
+            "manifest_dir_fingerprint": expected_fp,
+            "report": report,
+        },
+    )
+
+
 def build_benchmark_dhash_index(
     manifest_dir: Optional[str],
     resizer: Optional[ImageCropAndResize] = None,
     strict: bool = False,
+    cache_path: Optional[str] = None,
+    num_workers: int = 8,
 ) -> tuple[np.ndarray, dict]:
     """
     Scan benchmark manifest JSON files (`outputs/vfi_manifests/*.json`) and compute 64-bit dHashes
@@ -175,6 +249,13 @@ def build_benchmark_dhash_index(
     Indexing every GT frame eliminates stride/parity blind spots (e.g. a stride=2 candidate sharing
     32 frames with a benchmark clip while missing 5 sparse reference points).
 
+    Performance & caching:
+      - Deduplicates identical image paths and `(source_video_path, gt_frame_indices)` tasks shared
+        across multiple manifests before decoding.
+      - Uses a `ThreadPoolExecutor` (`num_workers`) to parallelize image/video decoding.
+      - Supports an optional persistent `cache_path` (`.npz` + fingerprinted `_meta.json`) so
+        multiple HFR dataset runs reuse the same index in <50ms unless manifests change.
+
     Error handling:
       - If `manifest_dir` is None/empty: anti-leakage indexing is disabled.
       - If `manifest_dir` is explicitly given but does not exist or contains 0 valid clip manifests:
@@ -183,7 +264,7 @@ def build_benchmark_dhash_index(
         prints a clear warning summary, and records full details in `report` (set `strict=True` to
         fail fast on any partial failure).
     """
-    if not manifest_dir:
+    if not manifest_dir or not str(manifest_dir).strip():
         return np.empty((0,), dtype=np.uint64), {"enabled": False}
 
     abs_dir = os.path.abspath(manifest_dir)
@@ -196,21 +277,25 @@ def build_benchmark_dhash_index(
     if not json_files:
         raise ValueError(f"No `.json` files found under `--benchmark_manifest_dir`: `{abs_dir}`.")
 
+    manifest_fp = _compute_manifest_dir_fingerprint(abs_dir, json_files, strict=strict)
+    cached = _try_load_persistent_benchmark_cache(cache_path, manifest_fp)
+    if cached is not None:
+        return cached
+
     def _hash_pil(im: Image.Image) -> int:
         rgb = im.convert("RGB")
         if resizer is not None:
             rgb = resizer(rgb)
         return compute_image_dhash64(rgb)
 
-    hashes: set[int] = set()
+    # Pass 1: parse manifest JSONs and collect deduplicated media decode tasks
+    t_start = time.monotonic()
     manifests_with_clips = 0
     expected_clips = 0
-    indexed_clips = 0
-    indexed_frames = 0
-    failed_clips_count = 0
     failed_manifests: list[dict] = []
-    failed_clip_samples: list[dict] = []
-    per_manifest: dict[str, dict] = {}
+    parsed_manifests: list[tuple[str, list[dict]]] = []
+    unique_img_paths: set[str] = set()
+    unique_video_tasks: dict[tuple[str, tuple[int, ...]], float] = {}
 
     for fn in json_files:
         fpath = os.path.join(abs_dir, fn)
@@ -225,18 +310,119 @@ def build_benchmark_dhash_index(
             continue
 
         manifests_with_clips += 1
-        m_expected = 0
+        valid_clips = [c for c in data["clips"] if isinstance(c, dict)]
+        expected_clips += len(valid_clips)
+        parsed_manifests.append((fn, valid_clips))
+
+        for clip in valid_clips:
+            gpaths = clip.get("gt_frame_paths") or []
+            if gpaths:
+                for gp in gpaths:
+                    if isinstance(gp, str) and os.path.isfile(gp):
+                        unique_img_paths.add(gp)
+                continue
+            src_video = clip.get("source_video_path")
+            if src_video and isinstance(src_video, str) and os.path.isfile(src_video):
+                raw_indices = clip.get("gt_frame_indices") or []
+                if not raw_indices:
+                    nf = int(clip.get("num_frames") or 0)
+                    raw_indices = list(range(nf)) if nf > 0 else []
+                wanted_indices = tuple(sorted({int(x) for x in raw_indices if int(x) >= 0}))
+                if wanted_indices:
+                    vkey = (src_video, wanted_indices)
+                    if vkey not in unique_video_tasks:
+                        unique_video_tasks[vkey] = float(clip.get("fps") or 24.0)
+
+    if manifests_with_clips == 0:
+        raise ValueError(
+            f"No valid benchmark clip manifests (JSON dicts containing `clips` list) found under `{abs_dir}` "
+            f"(failed_manifests={failed_manifests})."
+        )
+
+    workers = max(1, min(int(num_workers), os.cpu_count() or 1))
+    print(
+        f"[Benchmark Anti-Leakage] Building dHash index across {manifests_with_clips} manifest(s) "
+        f"({expected_clips} clips, {len(unique_img_paths)} unique images, "
+        f"{len(unique_video_tasks)} unique video tasks, workers={workers})...",
+        flush=True,
+    )
+
+    # Pass 2: decode & hash deduplicated images in parallel
+    def _hash_image_file(gp: str) -> tuple[str, Optional[int]]:
+        try:
+            with Image.open(gp) as im:
+                return gp, _hash_pil(im)
+        except Exception:
+            return gp, None
+
+    img_hash_map: dict[str, Optional[int]] = {}
+    sorted_imgs = sorted(unique_img_paths)
+    if sorted_imgs:
+        if workers > 1 and len(sorted_imgs) > 16:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx, (gp, hv) in enumerate(pool.map(_hash_image_file, sorted_imgs), start=1):
+                    img_hash_map[gp] = hv
+                    if idx % 1000 == 0:
+                        print(
+                            f"[Benchmark Anti-Leakage] Hashed {idx}/{len(sorted_imgs)} unique images "
+                            f"({time.monotonic() - t_start:.1f}s)...",
+                            flush=True,
+                        )
+        else:
+            for gp in sorted_imgs:
+                _, hv = _hash_image_file(gp)
+                img_hash_map[gp] = hv
+
+    # Pass 3: decode & hash deduplicated video-backed benchmark clips
+    def _hash_video_task(
+        item: tuple[tuple[str, tuple[int, ...]], float],
+    ) -> tuple[tuple[str, tuple[int, ...]], Optional[list[int]], Optional[str]]:
+        (src_video, wanted_tuple), default_fps = item
+        try:
+            frames, _ = read_video_indices_passthrough(
+                src_video,
+                list(wanted_tuple),
+                default_fps=default_fps,
+            )
+            return (src_video, wanted_tuple), [_hash_pil(im) for im in frames], None
+        except Exception as e:
+            return (src_video, wanted_tuple), None, str(e)
+
+    video_hash_map: dict[tuple[str, tuple[int, ...]], tuple[Optional[list[int]], Optional[str]]] = {}
+    sorted_vtasks = sorted(unique_video_tasks.items(), key=lambda kv: kv[0])
+    if sorted_vtasks:
+        vid_workers = max(1, min(4, workers))
+        if vid_workers > 1 and len(sorted_vtasks) > 2:
+            with ThreadPoolExecutor(max_workers=vid_workers) as pool:
+                for idx, (vkey, hvals, err) in enumerate(pool.map(_hash_video_task, sorted_vtasks), start=1):
+                    video_hash_map[vkey] = (hvals, err)
+                    if idx % 50 == 0:
+                        print(
+                            f"[Benchmark Anti-Leakage] Decoded {idx}/{len(sorted_vtasks)} unique benchmark videos "
+                            f"({time.monotonic() - t_start:.1f}s)...",
+                            flush=True,
+                        )
+        else:
+            for item in sorted_vtasks:
+                vkey, hvals, err = _hash_video_task(item)
+                video_hash_map[vkey] = (hvals, err)
+
+    # Pass 4: assemble exact per-manifest accounting and aggregate hash bank
+    hashes: set[int] = set()
+    indexed_clips = 0
+    indexed_frames = 0
+    failed_clips_count = 0
+    failed_clip_samples: list[dict] = []
+    per_manifest: dict[str, dict] = {}
+
+    for fn, valid_clips in parsed_manifests:
+        m_expected = len(valid_clips)
         m_indexed = 0
         m_frames = 0
         m_failed = 0
 
-        for clip_idx, clip in enumerate(data["clips"]):
-            if not isinstance(clip, dict):
-                continue
-            m_expected += 1
-            expected_clips += 1
+        for clip_idx, clip in enumerate(valid_clips):
             clip_id = str(clip.get("clip_id") or f"clip_{clip_idx}")
-
             try:
                 gpaths = clip.get("gt_frame_paths") or []
                 if gpaths:
@@ -244,15 +430,15 @@ def build_benchmark_dhash_index(
                     missing_paths = 0
                     open_errors = 0
                     for gp in gpaths:
-                        if not isinstance(gp, str) or not os.path.isfile(gp):
+                        if not isinstance(gp, str) or gp not in img_hash_map:
                             missing_paths += 1
                             continue
-                        try:
-                            with Image.open(gp) as im:
-                                hashes.add(_hash_pil(im))
-                            clip_ok_frames += 1
-                        except Exception:
+                        hv = img_hash_map[gp]
+                        if hv is None:
                             open_errors += 1
+                        else:
+                            hashes.add(hv)
+                            clip_ok_frames += 1
 
                     m_frames += clip_ok_frames
                     indexed_frames += clip_ok_frames
@@ -277,7 +463,7 @@ def build_benchmark_dhash_index(
 
                 src_video = clip.get("source_video_path")
                 if src_video:
-                    if not os.path.isfile(src_video):
+                    if not isinstance(src_video, str) or not os.path.isfile(src_video):
                         m_failed += 1
                         failed_clips_count += 1
                         if len(failed_clip_samples) < 25:
@@ -294,8 +480,8 @@ def build_benchmark_dhash_index(
                     if not raw_indices:
                         nf = int(clip.get("num_frames") or 0)
                         raw_indices = list(range(nf)) if nf > 0 else []
-                    wanted_indices = sorted({int(x) for x in raw_indices if int(x) >= 0})
-                    if not wanted_indices:
+                    wanted_tuple = tuple(sorted({int(x) for x in raw_indices if int(x) >= 0}))
+                    if not wanted_tuple:
                         m_failed += 1
                         failed_clips_count += 1
                         if len(failed_clip_samples) < 25:
@@ -308,15 +494,20 @@ def build_benchmark_dhash_index(
                             )
                         continue
 
-                    frames, _ = read_video_indices_passthrough(
-                        src_video,
-                        wanted_indices,
-                        default_fps=float(clip.get("fps") or 24.0),
-                    )
-                    for im in frames:
-                        hashes.add(_hash_pil(im))
-                    m_frames += len(frames)
-                    indexed_frames += len(frames)
+                    hvals, err = video_hash_map.get((src_video, wanted_tuple), (None, "video task missing"))
+                    if hvals is None:
+                        m_failed += 1
+                        failed_clips_count += 1
+                        if len(failed_clip_samples) < 25:
+                            failed_clip_samples.append(
+                                {"manifest": fn, "clip_id": clip_id, "reason": f"decode_error: {err}"}
+                            )
+                        continue
+
+                    for hv in hvals:
+                        hashes.add(hv)
+                    m_frames += len(hvals)
+                    indexed_frames += len(hvals)
                     m_indexed += 1
                     indexed_clips += 1
                     continue
@@ -346,26 +537,25 @@ def build_benchmark_dhash_index(
             "indexed_frames": m_frames,
         }
 
-    if manifests_with_clips == 0:
-        raise ValueError(
-            f"No valid benchmark clip manifests (JSON dicts containing `clips` list) found under `{abs_dir}` "
-            f"(failed_manifests={failed_manifests})."
-        )
-
     hash_arr = (
         np.ascontiguousarray(np.fromiter(sorted(hashes), dtype=np.uint64, count=len(hashes)))
         if hashes
         else np.empty((0,), dtype=np.uint64)
     )
+    elapsed_s = round(time.monotonic() - t_start, 2)
     report = {
         "enabled": True,
+        "cache_hit": False,
         "manifest_dir": abs_dir,
         "manifests_scanned": manifests_with_clips,
         "expected_clips": expected_clips,
         "indexed_clips": indexed_clips,
         "failed_clips_count": failed_clips_count,
         "indexed_frames": indexed_frames,
+        "unique_images_decoded": len(unique_img_paths),
+        "unique_videos_decoded": len(unique_video_tasks),
         "unique_hashes": int(hash_arr.size),
+        "build_seconds": elapsed_s,
         "failed_manifests": failed_manifests,
         "failed_clip_samples": failed_clip_samples,
         "per_manifest": per_manifest,
@@ -373,8 +563,9 @@ def build_benchmark_dhash_index(
 
     print(
         f"[Benchmark Anti-Leakage] Indexed {indexed_clips}/{expected_clips} clips "
-        f"({indexed_frames} GT frames -> {hash_arr.size} unique 64-bit dHashes) "
-        f"across {manifests_with_clips} manifest(s) in `{abs_dir}`.",
+        f"({indexed_frames} GT frames -> {hash_arr.size} unique 64-bit dHashes, "
+        f"{len(unique_img_paths)} unique imgs + {len(unique_video_tasks)} unique vids) "
+        f"across {manifests_with_clips} manifest(s) in {elapsed_s:.1f}s.",
         flush=True,
     )
     if failed_manifests or failed_clips_count > 0:
@@ -395,6 +586,7 @@ def build_benchmark_dhash_index(
                 f"{len(failed_manifests)} failed manifest(s) under `{abs_dir}`."
             )
 
+    _save_persistent_benchmark_cache(cache_path, manifest_fp, hash_arr, report)
     return hash_arr, report
 
 
@@ -1085,7 +1277,7 @@ def _wait_for_benchmark_cache_from_rank0(
     cache_npz: str,
     report_json: str,
     error_json: str,
-    timeout_sec: float = 1800.0,
+    timeout_sec: float = 3600.0,
 ) -> tuple[np.ndarray, dict]:
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout_sec:
@@ -1100,7 +1292,10 @@ def _wait_for_benchmark_cache_from_rank0(
                 rep = json.load(f)
             return arr, rep
         time.sleep(0.5)
-    raise TimeoutError(f"Timed out waiting for Rank 0 benchmark dHash cache `{cache_npz}`.")
+    raise TimeoutError(
+        f"Timed out after {timeout_sec:.0f}s waiting for Rank 0 benchmark dHash cache `{cache_npz}`. "
+        f"Check Rank 0 logs or disable optional dHash anti-leakage (omit `--benchmark_manifest_dir` / set `ENABLE_BENCHMARK_DHASH=0`)."
+    )
 
 
 def _wait_for_all_ranks_done(
@@ -1193,6 +1388,8 @@ def ingest_and_score_external_dataset(
     window_step: int = 32,
     gates: CurationGateConfig = CurationGateConfig(),
     benchmark_manifest_dir: Optional[str] = None,
+    benchmark_dhash_cache: Optional[str] = None,
+    benchmark_dhash_workers: int = 8,
     min_fps_for_video: Optional[float] = None,
     max_frames: int = 0,
     capture_fps: Optional[float] = None,
@@ -1250,8 +1447,8 @@ def ingest_and_score_external_dataset(
             resolved_work_dir = os.path.join(out_dir, f".ingest_work_{out_stem}")
         os.makedirs(resolved_work_dir, exist_ok=True)
 
-    # Benchmark anti-leakage index (shared via Rank-0 cache when multi-GPU to avoid 8x redundant I/O)
-    if benchmark_manifest_dir:
+    # Benchmark anti-leakage index (optional; shared via persistent cache + Rank-0 handoff to avoid redundant I/O)
+    if benchmark_manifest_dir and str(benchmark_manifest_dir).strip():
         if world_size > 1 and resolved_work_dir is not None:
             cache_npz = os.path.join(resolved_work_dir, f"benchmark_dhashes_{resolved_run_id}.npz")
             rep_json = os.path.join(resolved_work_dir, f"benchmark_report_{resolved_run_id}.json")
@@ -1259,7 +1456,11 @@ def ingest_and_score_external_dataset(
             if rank == 0:
                 try:
                     bench_u64, bench_report = build_benchmark_dhash_index(
-                        benchmark_manifest_dir, resizer=resizer, strict=strict_benchmark_index
+                        benchmark_manifest_dir,
+                        resizer=resizer,
+                        strict=strict_benchmark_index,
+                        cache_path=benchmark_dhash_cache,
+                        num_workers=benchmark_dhash_workers,
                     )
                     tmp_npz = cache_npz + f".tmp.{os.getpid()}.npz"
                     np.savez(tmp_npz, hashes=bench_u64)
@@ -1272,11 +1473,20 @@ def ingest_and_score_external_dataset(
                 bench_u64, bench_report = _wait_for_benchmark_cache_from_rank0(cache_npz, rep_json, err_json)
         else:
             bench_u64, bench_report = build_benchmark_dhash_index(
-                benchmark_manifest_dir, resizer=resizer, strict=strict_benchmark_index
+                benchmark_manifest_dir,
+                resizer=resizer,
+                strict=strict_benchmark_index,
+                cache_path=benchmark_dhash_cache,
+                num_workers=benchmark_dhash_workers,
             )
     else:
         bench_u64 = np.empty((0,), dtype=np.uint64)
         bench_report = {"enabled": False}
+        if rank == 0:
+            print(
+                "[Benchmark Anti-Leakage] Disabled (optional `--benchmark_manifest_dir` not set).",
+                flush=True,
+            )
 
     raw_sources = _discover_sources(abs_root, min_frames=num_frames)
     sources, discovery_stats = _filter_discovered_sources(
@@ -1604,7 +1814,19 @@ def parse_args():
         "--benchmark_manifest_dir",
         type=str,
         default=None,
-        help="Optional `outputs/vfi_manifests` dir for full-GT-frame 64-bit dHash anti-leakage check.",
+        help="Optional `outputs/vfi_manifests` dir for full-GT-frame 64-bit dHash anti-leakage check (omit to disable).",
+    )
+    p.add_argument(
+        "--benchmark_dhash_cache",
+        type=str,
+        default=None,
+        help="Optional persistent `.npz` cache path for benchmark dHashes shared across datasets/runs.",
+    )
+    p.add_argument(
+        "--benchmark_dhash_workers",
+        type=int,
+        default=8,
+        help="Worker threads used on Rank 0 when building the benchmark dHash index (default: 8).",
     )
     p.add_argument(
         "--strict_benchmark_index",
@@ -1667,6 +1889,8 @@ def main():
         max_windows_per_source=args.max_windows_per_source,
         window_step=args.window_step,
         benchmark_manifest_dir=args.benchmark_manifest_dir,
+        benchmark_dhash_cache=args.benchmark_dhash_cache,
+        benchmark_dhash_workers=args.benchmark_dhash_workers,
         min_fps_for_video=args.min_fps_for_video,
         max_frames=args.max_frames,
         capture_fps=args.capture_fps,

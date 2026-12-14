@@ -1280,6 +1280,47 @@ def test_codex_hfr_remediation_and_multigpu_ingest():
         except RuntimeError:
             pass
 
+        # 6b) Optional disabled dHash + cross-manifest deduplication + persistent fingerprinted cache
+        arr_off, rep_off = build_benchmark_dhash_index(None, resizer=resizer_d)
+        assert arr_off.size == 0 and rep_off["enabled"] is False
+        arr_blank, rep_blank = build_benchmark_dhash_index("   ", resizer=resizer_d)
+        assert arr_blank.size == 0 and rep_blank["enabled"] is False
+
+        dedup_man_dir = os.path.join(tmpdir, "dedup_manifests")
+        os.makedirs(dedup_man_dir, exist_ok=True)
+        for m_name in ("m1.json", "m2.json"):
+            with open(os.path.join(dedup_man_dir, m_name), "w", encoding="utf-8") as mf:
+                json.dump(
+                    {
+                        "name": m_name,
+                        "clips": [{"clip_id": f"{m_name}_c0", "gt_frame_paths": bench_paths[:6], "num_frames": 6}],
+                    },
+                    mf,
+                )
+        cache_npz_path = os.path.join(tmpdir, "shared_bench_cache.npz")
+        arr_c1, rep_c1 = build_benchmark_dhash_index(
+            dedup_man_dir, resizer=resizer_d, cache_path=cache_npz_path, num_workers=2
+        )
+        assert rep_c1["cache_hit"] is False
+        assert rep_c1["indexed_frames"] == 12 and rep_c1["unique_images_decoded"] == 6
+        arr_c2, rep_c2 = build_benchmark_dhash_index(
+            dedup_man_dir, resizer=resizer_d, cache_path=cache_npz_path, num_workers=2
+        )
+        assert rep_c2["cache_hit"] is True and np.array_equal(arr_c1, arr_c2)
+        # Modifying a manifest JSON invalidates the cache automatically
+        with open(os.path.join(dedup_man_dir, "m2.json"), "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "name": "m2.json",
+                    "clips": [{"clip_id": "m2_c0", "gt_frame_paths": bench_paths[:8], "num_frames": 8}],
+                },
+                mf,
+            )
+        arr_c3, rep_c3 = build_benchmark_dhash_index(
+            dedup_man_dir, resizer=resizer_d, cache_path=cache_npz_path, num_workers=2
+        )
+        assert rep_c3["cache_hit"] is False and rep_c3["unique_images_decoded"] == 8 and arr_c3.size >= arr_c1.size
+
         # 7) P1-5 & P2-9: Strict multi-source isolation + OpenVidHD sharded basename compat + pinned-window bounds
         iso_x_root = os.path.join(tmpdir, "iso_x")
         iso_i_root = os.path.join(tmpdir, "iso_i")
