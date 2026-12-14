@@ -587,7 +587,11 @@ class WanVideoUnit_VFIEmbedder(PipelineUnit):
                 tile_size=tile_size,
                 tile_stride=tile_stride,
             ).to(dtype=pipe.torch_dtype, device=pipe.device)
-            z_cond = align_framewise_latents_to_target(z_fw, target_latent_t=target_latent_t)
+            z_cond = align_framewise_latents_to_target(
+                z_fw,
+                target_latent_t=target_latent_t,
+                vfi_stride=vfi_stride,
+            )
         else:
             raise ValueError(
                 f"Unsupported `vfi_cond_mode='{vfi_cond_mode}'`. Expected 'repeat', 'pre_interp', or 'framewise'."

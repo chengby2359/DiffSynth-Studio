@@ -1708,6 +1708,193 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_vfi_rife_ckpt_paths(repo_dir=rife_dir, ckpt_path=custom_p)
 
+    def test_15_wan_vfi_2x_via_4x_subsampling_and_skip_guard(self):
+        """
+        Regression test for the 2x triplet OOD/truncation bug on 4x-trained `wan_vfi` models:
+          1) `resolve_wan_vfi_exec_stride` adapts `2x` -> `4x[::2]`, keeps `4x` untouched,
+             rejects non-divisor `<4x` (`3x`) under `auto`, and leaves `>=4x` single-pass.
+          2) `_run_wan_vfi_on_padded` on 2-frame triplets (`SNU-FILM` 2x) and chunked 2x sequences
+             calls `pipe(..., vfi_stride=4)` and returns exact `[0, 50, 100]` (never `[0, 25, 50]`).
+          3) `build_benchmark_infer_config` preserves identical hash on existing `4x` dirs while
+             strictly rejecting stale pre-fix `2x` `run_meta.json` under `--skip_existing`.
+        """
+        import warnings
+        from types import SimpleNamespace
+        from diffsynth.models.wan_video_vfi import (
+            resolve_vfi_cond_config,
+            resolve_wan_vfi_exec_stride,
+            save_vfi_model_config,
+        )
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            BenchmarkClipTask,
+            BenchmarkManifest,
+            validate_skip_existing_run_meta,
+        )
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import (
+            _run_wan_vfi_on_padded,
+            build_benchmark_infer_config,
+        )
+
+        # 1) Pure stride resolver contract
+        spec_2x = resolve_wan_vfi_exec_stride(target_stride=2, trained_stride=4, policy="auto")
+        self.assertEqual(spec_2x["exec_stride"], 4)
+        self.assertEqual(spec_2x["subsample"], 2)
+        self.assertTrue(spec_2x["adapted"])
+
+        spec_4x = resolve_wan_vfi_exec_stride(target_stride=4, trained_stride=4, policy="auto")
+        self.assertEqual(spec_4x["exec_stride"], 4)
+        self.assertEqual(spec_4x["subsample"], 1)
+        self.assertFalse(spec_4x["adapted"])
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            spec_8x = resolve_wan_vfi_exec_stride(target_stride=8, trained_stride=4, policy="auto", warn_on_exceed=True)
+        self.assertEqual(spec_8x["exec_stride"], 8)
+        self.assertEqual(spec_8x["subsample"], 1)
+        self.assertFalse(spec_8x["adapted"])
+        self.assertGreaterEqual(len(caught), 1)
+
+        with self.assertRaises(ValueError):
+            resolve_wan_vfi_exec_stride(target_stride=3, trained_stride=4, policy="auto")
+        spec_3x_direct = resolve_wan_vfi_exec_stride(target_stride=3, trained_stride=4, policy="direct")
+        self.assertEqual((spec_3x_direct["exec_stride"], spec_3x_direct["subsample"], spec_3x_direct["adapted"]), (3, 1, False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # `resolve_vfi_cond_config` surfaces `vfi_stride` from sibling `vfi_model_config.json`
+            save_vfi_model_config(tmp, vfi_cond_mode="framewise", vfi_use_mask=True, vfi_stride=8, base_in_dim=48)
+            sibling_ckpt_path = os.path.join(tmp, "step-12500.safetensors")
+            cfg_meta = resolve_vfi_cond_config(dit_checkpoint=sibling_ckpt_path)
+            self.assertEqual(cfg_meta["vfi_stride"], 8)
+            self.assertEqual(resolve_vfi_cond_config()["vfi_stride"], 4)
+
+            # 2) `_run_wan_vfi_on_padded` with a 4x-native linear-intensity stub pipe
+            class _Native4xStubPipe:
+                vfi_rife_interpolator = None
+
+                def __init__(self):
+                    self.seen_strides = []
+
+                def __call__(self, **kwargs):
+                    s = int(kwargs["vfi_stride"])
+                    self.seen_strides.append(s)
+                    kf = kwargs["vfi_video"]
+                    h, w = int(kwargs["height"]), int(kwargs["width"])
+                    out = []
+                    for i in range(len(kf) - 1):
+                        v0 = float(np.asarray(kf[i])[0, 0, 0])
+                        v1 = float(np.asarray(kf[i + 1])[0, 0, 0])
+                        for step_k in range(s):
+                            val = int(round(v0 + (v1 - v0) * (step_k / float(s))))
+                            out.append(Image.fromarray(np.full((h, w, 3), val, dtype=np.uint8)))
+                    out.append(kf[-1])
+                    ts = kwargs.get("timing_stats")
+                    if isinstance(ts, dict):
+                        ts["encoder_s"] = 0.05
+                        ts["dit_s"] = 0.20
+                        ts["decoder_s"] = 0.04
+                    return out
+
+            base_args = SimpleNamespace(
+                method="wan_vfi",
+                spatial_protocol="resize_crop_480p",
+                height=32,
+                width=32,
+                dit_checkpoint=None,
+                lora_checkpoint=None,
+                lora_alpha=1.0,
+                base_dit_path=None,
+                vae_path=None,
+                vfi_base_in_dim=48,
+                vfi_in_dim=100,
+                vfi_cond_mode="framewise",
+                vfi_pre_interp_mode="linear",
+                vfi_use_mask=True,
+                vfi_channel_order="latent_first",
+                vfi_trained_stride=4,
+                vfi_stride_policy="auto",
+                vfi_rife_scale=1.0,
+                vfi_rife_repo_dir=None,
+                vfi_rife_ckpt_path=None,
+                cached_prompt_emb_path=None,
+                chunk_low_frames=17,
+                prompt="p",
+                inp_prompt="",
+                negative_prompt="",
+                cfg_scale=1.0,
+                num_inference_steps=10,
+                sigma_shift=5.0,
+                seed=0,
+                tiled=False,
+                tile_size_h=30,
+                tile_size_w=52,
+                tile_stride_h=15,
+                tile_stride_w=26,
+                replace_keyframes=False,
+                low_vram=False,
+                fp8_offload=False,
+                vram_limit=None,
+            )
+
+            # 2a) SNU-FILM 2x triplet `[0, 100]` -> must call pipe with `vfi_stride=4` and yield `[0, 50, 100]`
+            pipe_2x = _Native4xStubPipe()
+            kf_triplet = [
+                Image.fromarray(np.full((32, 32, 3), 0, dtype=np.uint8)),
+                Image.fromarray(np.full((32, 32, 3), 100, dtype=np.uint8)),
+            ]
+            out_2x, nfe_2x, _ = _run_wan_vfi_on_padded(pipe_2x, kf_triplet, interp_factor=2, args=base_args, show_progress=False)
+            self.assertEqual(pipe_2x.seen_strides, [4], "2x triplet MUST run in-distribution at vfi_stride=4!")
+            self.assertEqual(nfe_2x, 10)
+            self.assertEqual([int(np.asarray(im)[0, 0, 0]) for im in out_2x], [0, 50, 100])
+
+            # 2b) Multi-chunk 2x sequence (`5` keyframes with `chunk_low_frames=3`) -> exact `[0, 20, ..., 160]`
+            pipe_chunk = _Native4xStubPipe()
+            chunk_args = SimpleNamespace(**vars(base_args))
+            chunk_args.chunk_low_frames = 3
+            kf_5 = [Image.fromarray(np.full((32, 32, 3), v, dtype=np.uint8)) for v in (0, 40, 80, 120, 160)]
+            out_chunk, nfe_chunk, _ = _run_wan_vfi_on_padded(pipe_chunk, kf_5, interp_factor=2, args=chunk_args, show_progress=False)
+            self.assertEqual(pipe_chunk.seen_strides, [4, 4])
+            self.assertEqual(nfe_chunk, 20)
+            self.assertEqual([int(np.asarray(im)[0, 0, 0]) for im in out_chunk], [0, 20, 40, 60, 80, 100, 120, 140, 160])
+
+            # 2c) Native 4x remains exact `[0, 25, 50, 75, 100]`
+            pipe_4x = _Native4xStubPipe()
+            out_4x, _, _ = _run_wan_vfi_on_padded(pipe_4x, kf_triplet, interp_factor=4, args=base_args, show_progress=False)
+            self.assertEqual(pipe_4x.seen_strides, [4])
+            self.assertEqual([int(np.asarray(im)[0, 0, 0]) for im in out_4x], [0, 25, 50, 75, 100])
+
+            # 3) `infer_config` & `--skip_existing` backward-compat (4x) + stale-2x fail-fast guard
+            dummy_clip_4x = BenchmarkClipTask(
+                clip_id="c4", dataset="davis_seq", subset="val", interp_factor=4,
+                num_frames=5, keyframe_positions=[0, 4], interp_positions=[1, 2, 3], gt_frame_paths=["a.png"] * 5,
+            )
+            dummy_clip_2x = BenchmarkClipTask(
+                clip_id="c2", dataset="snu_film_splits", subset="hard", interp_factor=2,
+                num_frames=3, keyframe_positions=[0, 2], interp_positions=[1], gt_frame_paths=["a.png"] * 3,
+            )
+            m4 = BenchmarkManifest(name="m4", dataset="davis_seq", subset="val", interp_factor=4, clips=[dummy_clip_4x])
+            m2 = BenchmarkManifest(name="m2", dataset="snu_film_splits", subset="hard", interp_factor=2, clips=[dummy_clip_2x])
+
+            cfg_4x = build_benchmark_infer_config(base_args, m4)
+            self.assertNotIn("vfi_exec_stride", cfg_4x, "4x config must keep legacy keys unchanged for `--skip_existing`!")
+            self.assertNotIn("vfi_output_subsample", cfg_4x)
+
+            cfg_2x_fixed = build_benchmark_infer_config(base_args, m2)
+            self.assertEqual(cfg_2x_fixed.get("vfi_exec_stride"), 4)
+            self.assertEqual(cfg_2x_fixed.get("vfi_output_subsample"), 2)
+
+            direct_args = SimpleNamespace(**vars(base_args))
+            direct_args.vfi_stride_policy = "direct"
+            cfg_2x_old_buggy = build_benchmark_infer_config(direct_args, m2)
+            self.assertNotIn("vfi_exec_stride", cfg_2x_old_buggy)
+
+            stale_2x_dir = os.path.join(tmp, "stale_2x_run")
+            os.makedirs(stale_2x_dir, exist_ok=True)
+            with open(os.path.join(stale_2x_dir, "run_meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"status": "completed", "method": "wan_vfi", "infer_config": cfg_2x_old_buggy}, f)
+            with self.assertRaises(RuntimeError) as guard_err:
+                validate_skip_existing_run_meta(stale_2x_dir, cfg_2x_fixed)
+            self.assertIn("vfi_exec_stride", str(guard_err.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

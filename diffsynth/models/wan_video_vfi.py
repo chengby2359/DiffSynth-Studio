@@ -5,6 +5,7 @@ import math
 import os
 import sys
 import types
+import warnings
 from typing import Callable, Optional, Union
 
 import torch
@@ -35,6 +36,7 @@ DEFAULT_VFI_NEGATIVE_PROMPT = (
 VFI_COND_MODES = ("repeat", "pre_interp", "framewise")
 VFI_PRE_INTERP_MODES = ("linear", "nearest", "zero", "rife")
 VFI_CHANNEL_ORDERS = ("latent_first", "mask_first")
+VFI_STRIDE_POLICIES = ("auto", "direct")
 VFI_SUPPORTED_BASE_IN_DIMS = (16, 48)
 VFI_SUPPORTED_IN_DIMS = (32, 36, 96, 100)
 VFI_CHANNEL_SPEC_BY_IN_DIM = {
@@ -73,6 +75,88 @@ def compute_vfi_in_dim(base_in_dim: int = 16, use_mask: bool = True) -> int:
             f"Unsupported `base_in_dim={base_in_dim}`; expected one of {VFI_SUPPORTED_BASE_IN_DIMS}."
         )
     return 2 * base_ch + (4 if use_mask else 0)
+
+
+def resolve_wan_vfi_exec_stride(
+    target_stride: int,
+    trained_stride: int = 4,
+    policy: str = "auto",
+    warn_on_exceed: bool = False,
+) -> dict:
+    """
+    Resolve how a `wan_vfi` model trained at `trained_stride` (default `4x`) should execute
+    inference for a requested `target_stride`:
+
+      - `target_stride == trained_stride` (e.g. `4x` on a `4x` model):
+          native single-pass `exec_stride = 4, subsample = 1, adapted = False`.
+      - `policy == "auto"` and `1 < target_stride < trained_stride` with `trained_stride % target_stride == 0`
+        (specifically `2x` on a `4x` model, matching ArbInterp Sec. 4.3 / `wan_fun_inp`):
+          run native in-distribution `exec_stride = trained_stride` (`4x`) and uniformly subsample
+          `[::subsample]` (`[::2]`), avoiding OOD `mask=[0,1,0,1]`, `framewise` `[:3]` phase truncation,
+          and `pre_interp` frozen-tail `[I2, I2, I2]` conflicts with zero extra latent frames on triplets.
+      - `policy == "auto"` and `1 < target_stride < trained_stride` not dividing `trained_stride` (e.g. `3x`):
+          raise `ValueError` instead of silently producing OOD phase-corrupted frames.
+      - `target_stride > trained_stride` (e.g. `>= 8x`):
+          pass through single-pass `exec_stride = target_stride, subsample = 1` (reserved for future
+          native single-pass `>= 4x` sparse-slot models), optionally emitting a warning when run on
+          a lower `trained_stride` checkpoint.
+      - `policy == "direct"`:
+          always execute `exec_stride = target_stride, subsample = 1, adapted = False`.
+    """
+    tgt = int(target_stride)
+    trn = int(trained_stride)
+    pol = str(policy or "auto")
+    if tgt < 1:
+        raise ValueError(f"`target_stride` must be >= 1, got {target_stride}.")
+    if trn < 1:
+        raise ValueError(f"`trained_stride` must be >= 1, got {trained_stride}.")
+    if pol not in VFI_STRIDE_POLICIES:
+        raise ValueError(
+            f"Unsupported `vfi_stride_policy='{policy}'`. Expected one of {VFI_STRIDE_POLICIES}."
+        )
+
+    if pol == "direct" or tgt == trn or tgt == 1:
+        return {
+            "target_stride": tgt,
+            "trained_stride": trn,
+            "exec_stride": tgt,
+            "subsample": 1,
+            "adapted": False,
+            "policy": pol,
+        }
+
+    if tgt < trn:
+        if trn % tgt == 0:
+            return {
+                "target_stride": tgt,
+                "trained_stride": trn,
+                "exec_stride": trn,
+                "subsample": trn // tgt,
+                "adapted": True,
+                "policy": pol,
+            }
+        raise ValueError(
+            f"Target VFI stride `{tgt}x` is smaller than checkpoint `trained_stride={trn}x` and does not divide "
+            f"`{trn}`, so it cannot be cleanly covered by `{trn}x -> [::k]` subsampling. Use a divisor (e.g. `2x` "
+            f"for a `4x` model) or pass `--vfi_stride_policy direct` explicitly."
+        )
+
+    if warn_on_exceed:
+        warnings.warn(
+            f"Requested VFI stride `{tgt}x` exceeds checkpoint `trained_stride={trn}x`; executing single-pass "
+            f"`vfi_stride={tgt}` directly. Single-pass `>{trn}x` inference requires a checkpoint trained with "
+            "native multi-stride sparse keyframe support.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return {
+        "target_stride": tgt,
+        "trained_stride": trn,
+        "exec_stride": tgt,
+        "subsample": 1,
+        "adapted": False,
+        "policy": pol,
+    }
 
 
 def infer_wan_dit_base_in_dim(dit: WanModel) -> int:
@@ -231,20 +315,22 @@ def build_vfi_phase_mask(
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str = "cpu",
     vfi_stride: int = 4,
+    keyframe_positions: Optional[list[int]] = None,
 ) -> torch.Tensor:
     """
-    Build the 4-channel keyframe phase mask of shape (B, 4, T, h, w) for Wan2.1 VAE (temporal factor = 4).
+    Build the 4-channel keyframe phase mask of shape (B, 4, T, h, w) for Wan 3D VAE (temporal factor = 4).
 
-    When vfi_stride == 4 (keyframes at pixel indices 0, 4, 8, ..., 4*(T-1)):
+    When `keyframe_positions is None` and `vfi_stride == 4` (keyframes at pixel indices 0, 4, 8, ..., 4*(T-1)):
       - t = 0 corresponds to frame 0 replicated 4x in Wan causal VAE mask convention -> [1, 1, 1, 1]
       - t >= 1 corresponds to 4-frame chunks [4t-3, 4t-2, 4t-1, 4t], where only the 4th frame (4t)
         is a keyframe -> [0, 0, 0, 1]
-    For general vfi_stride >= 1, constructs the exact pixel-level keyframe indicator of length
-    4*(T-1) + 1 and folds it into (B, 4, T, h, w).
+    For general `vfi_stride >= 1` or explicit `keyframe_positions`, constructs the exact pixel-level
+    keyframe indicator of length `4*(T-1) + 1` and folds it into `(B, 4, T, h, w)` (empty latent slots
+    become `[0, 0, 0, 0]`).
     """
     if latent_t < 1:
         raise ValueError(f"latent_t must be >= 1, got {latent_t}.")
-    if vfi_stride == 4:
+    if keyframe_positions is None and vfi_stride == 4:
         mask = torch.zeros((batch_size, 4, latent_t, lat_h, lat_w), dtype=dtype, device=device)
         mask[:, :, 0, :, :] = 1.0
         if latent_t > 1:
@@ -253,7 +339,16 @@ def build_vfi_phase_mask(
 
     num_pixel_frames = (latent_t - 1) * 4 + 1
     frame_indicator = torch.zeros((batch_size, num_pixel_frames, lat_h, lat_w), dtype=dtype, device=device)
-    frame_indicator[:, 0::vfi_stride, :, :] = 1.0
+    if keyframe_positions is not None:
+        for p in keyframe_positions:
+            idx = int(p)
+            if idx < 0 or idx >= num_pixel_frames:
+                raise ValueError(
+                    f"Keyframe position `{idx}` out of bounds for `num_pixel_frames={num_pixel_frames}` (latent_t={latent_t})."
+                )
+            frame_indicator[:, idx, :, :] = 1.0
+    else:
+        frame_indicator[:, 0::vfi_stride, :, :] = 1.0
     folded = torch.cat(
         [torch.repeat_interleave(frame_indicator[:, 0:1], repeats=4, dim=1), frame_indicator[:, 1:]],
         dim=1,
@@ -655,23 +750,89 @@ def encode_vfi_keyframes_framewise(
             vae.model.clear_cache()
 
 
-def align_framewise_latents_to_target(z_fw: torch.Tensor, target_latent_t: int) -> torch.Tensor:
+def align_framewise_latents_to_target(
+    z_fw: torch.Tensor,
+    target_latent_t: int,
+    vfi_stride: Optional[int] = None,
+    keyframe_positions: Optional[list[int]] = None,
+) -> torch.Tensor:
     """
-    For standard 4x VFI (`vfi_stride == 4`, e.g. `17 -> 65`), `z_fw.shape[2] == target_latent_t`
-    holds identically and `z_fw` is returned untouched without any duplication or resampling.
-    When evaluating non-4x manifests (e.g. 2x or 8x where `N_low != target_latent_t`),
-    smoothly resamples along T to `target_latent_t`.
+    Place framewise-encoded keyframe latents `z_fw` of shape `(B, C, N_low, h, w)` into the
+    target 3D-VAE latent timeline `(B, C, target_latent_t, h, w)` using **exact sparse slot
+    placement + zero-filling empty slots** (matching Wan 3D VAE's zero-centered normalized latent
+    space and Wan I2V/FLF2V zero-padding convention, avoiding latent-space linear double-exposure):
+
+      - Standard 4x (`vfi_stride == 4`, `N_low == target_latent_t`, `keyframe_positions is None`):
+        fast-path returns `z_fw` untouched without allocation or copy.
+      - Arbitrary `>= 4x` (`8x`, `16x`, `5x/6x`, or explicit sparse `keyframe_positions` with
+        inter-keyframe spacing >= 4): maps each pixel keyframe index `p` to its exact 3D-VAE
+        latent slot `slot = 0 if p == 0 else (p - 1) // 4 + 1`, writes `z_fw[:, :, k]` into
+        `z_out[:, :, slot]`, and leaves all non-keyframe slots strictly `0.0` (aligned with
+        `mask = [0, 0, 0, 0]`).
+      - Raises `ValueError` if two keyframes collide in the same 4-frame latent slot (e.g. `< 4x`
+        such as `2x`/`3x`, where `2x` should be executed via `4x -> [::2]` subsampling instead).
     """
-    if z_fw.shape[2] == target_latent_t:
+    if z_fw.ndim != 5:
+        raise ValueError(f"Expected 5D latent tensor (B, C, N_low, h, w), got shape {tuple(z_fw.shape)}.")
+    target_latent_t = int(target_latent_t)
+    if target_latent_t < 1:
+        raise ValueError(f"`target_latent_t` must be >= 1, got {target_latent_t}.")
+
+    b, c, n_low, h, w = z_fw.shape
+    if keyframe_positions is None and vfi_stride in (None, 4) and n_low == target_latent_t:
         return z_fw
-    if target_latent_t == 1:
-        return z_fw[:, :, :1]
-    return F.interpolate(
-        z_fw.float(),
-        size=(target_latent_t, z_fw.shape[3], z_fw.shape[4]),
-        mode="trilinear",
-        align_corners=True,
-    ).to(dtype=z_fw.dtype)
+
+    num_pixel_frames = (target_latent_t - 1) * 4 + 1
+    if keyframe_positions is not None:
+        positions = [int(p) for p in keyframe_positions]
+        if len(positions) != n_low:
+            raise ValueError(
+                f"Length mismatch: `len(keyframe_positions)={len(positions)}` != `z_fw.shape[2]={n_low}`."
+            )
+    else:
+        if vfi_stride is not None:
+            stride = int(vfi_stride)
+            if stride < 1:
+                raise ValueError(f"`vfi_stride` must be >= 1, got {vfi_stride}.")
+            positions = [k * stride for k in range(n_low)]
+        elif n_low == 1:
+            positions = [0]
+        else:
+            total_span = num_pixel_frames - 1
+            if total_span % (n_low - 1) != 0:
+                raise ValueError(
+                    f"Cannot infer uniform `vfi_stride` for `n_low={n_low}` and `target_latent_t={target_latent_t}` "
+                    f"(pixel span {total_span} is not divisible by {n_low - 1}); pass `vfi_stride` or `keyframe_positions`."
+                )
+            inferred_stride = total_span // (n_low - 1)
+            positions = [k * inferred_stride for k in range(n_low)]
+
+    slots: list[int] = []
+    seen_slots: dict[int, int] = {}
+    for p in positions:
+        if p < 0 or p >= num_pixel_frames:
+            raise ValueError(
+                f"Keyframe pixel index `{p}` out of bounds for `target_latent_t={target_latent_t}` "
+                f"(`num_pixel_frames={num_pixel_frames}`)."
+            )
+        slot = 0 if p == 0 else ((p - 1) // 4 + 1)
+        if slot in seen_slots:
+            raise ValueError(
+                f"Framewise latent slot collision at `slot={slot}` between pixel keyframes `{seen_slots[slot]}` "
+                f"and `{p}`: Wan 3D VAE compresses 4 frames per slot, so `framewise` channel-concat requires "
+                "inter-keyframe spacing >= 4 (for `2x`, run `4x -> [::2]` via `--vfi_stride_policy auto`)."
+            )
+        seen_slots[slot] = p
+        slots.append(slot)
+
+    # Fast-path if all slots are exact identity `[0, 1, ..., target_latent_t - 1]`
+    if len(slots) == target_latent_t and slots == list(range(target_latent_t)):
+        return z_fw
+
+    z_out = torch.zeros((b, c, target_latent_t, h, w), dtype=z_fw.dtype, device=z_fw.device)
+    slot_idx = torch.tensor(slots, dtype=torch.long, device=z_fw.device)
+    z_out[:, :, slot_idx, :, :] = z_fw
+    return z_out
 
 
 def assemble_vfi_condition_y(
@@ -679,6 +840,7 @@ def assemble_vfi_condition_y(
     vfi_stride: int = 4,
     channel_order: str = "latent_first",
     use_mask: bool = True,
+    keyframe_positions: Optional[list[int]] = None,
 ) -> torch.Tensor:
     """
     Assemble condition tensor `y` from temporally aligned `z_cond` of shape `(B, C_z, T, h, w)`
@@ -700,6 +862,7 @@ def assemble_vfi_condition_y(
         dtype=z_cond.dtype,
         device=z_cond.device,
         vfi_stride=vfi_stride,
+        keyframe_positions=keyframe_positions,
     )
     if channel_order == "mask_first":
         return torch.cat([mask, z_cond], dim=1)
@@ -1065,6 +1228,14 @@ def resolve_vfi_cond_config(
             f"Unsupported `vfi_channel_order='{resolved_order}'`. Expected one of {VFI_CHANNEL_ORDERS}."
         )
 
+    raw_trained_stride = sibling_meta.get("vfi_stride", 4)
+    try:
+        resolved_trained_stride = int(raw_trained_stride)
+        if resolved_trained_stride < 1:
+            resolved_trained_stride = 4
+    except (TypeError, ValueError):
+        resolved_trained_stride = 4
+
     return {
         "base_in_dim": base_in_dim,
         "in_dim": in_dim,
@@ -1072,6 +1243,7 @@ def resolve_vfi_cond_config(
         "vfi_cond_mode": resolved_cond_mode,
         "vfi_pre_interp_mode": resolved_pre_interp,
         "vfi_channel_order": resolved_order,
+        "vfi_stride": resolved_trained_stride,
         "is_direct_vfi_ckpt": is_direct_vfi_ckpt,
         "metadata_source": meta_source,
         "spatial_divisor": backbone_defaults["spatial_divisor"],

@@ -26,6 +26,7 @@ from diffsynth.models.wan_video_vfi import (
     VFI_COND_MODES,
     VFI_PRE_INTERP_MODES,
     VFI_RIFEPreInterpolator,
+    VFI_STRIDE_POLICIES,
     VFI_SUPPORTED_IN_DIMS,
     discover_local_wan_asset,
     expand_wan_dit_for_vfi,
@@ -33,6 +34,7 @@ from diffsynth.models.wan_video_vfi import (
     load_vfi_lora_and_patch_embedding,
     resolve_vfi_cond_config,
     resolve_vfi_rife_ckpt_paths,
+    resolve_wan_vfi_exec_stride,
     validate_vfi_vae_compatibility,
 )
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
@@ -210,6 +212,10 @@ def apply_resolved_wan_vfi_config(args) -> dict:
     args.vfi_cond_mode = resolved["vfi_cond_mode"]
     args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
     args.vfi_channel_order = resolved["vfi_channel_order"]
+    explicit_trained_stride = getattr(args, "vfi_trained_stride", None)
+    args.vfi_trained_stride = (
+        int(explicit_trained_stride) if explicit_trained_stride is not None else int(resolved.get("vfi_stride", 4))
+    )
     args.vfi_spatial_divisor = resolved["spatial_divisor"]
     args.vfi_default_base_model_id = resolved["default_base_model_id"]
     args.vfi_default_vae_filename = resolved["default_vae_filename"]
@@ -461,6 +467,13 @@ def _run_wan_vfi_on_padded(
     vfi_pre_interp_mode = getattr(args, "vfi_pre_interp_mode", "linear")
     vfi_use_mask = getattr(args, "vfi_use_mask", True)
     rife_interp = getattr(pipe, "vfi_rife_interpolator", None)
+    stride_spec = resolve_wan_vfi_exec_stride(
+        target_stride=interp_factor,
+        trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+        policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
+    )
+    exec_stride = int(stride_spec["exec_stride"])
+    subsample = int(stride_spec["subsample"])
 
     if chunk_size is None or chunk_size <= 0 or len(padded_keyframes) <= chunk_size:
         stage_stats: dict = {}
@@ -468,7 +481,7 @@ def _run_wan_vfi_on_padded(
             prompt=args.prompt,
             negative_prompt=args.negative_prompt,
             vfi_video=padded_keyframes,
-            vfi_stride=interp_factor,
+            vfi_stride=exec_stride,
             vfi_channel_order=args.vfi_channel_order,
             vfi_cond_mode=vfi_cond_mode,
             vfi_pre_interp_mode=vfi_pre_interp_mode,
@@ -486,6 +499,8 @@ def _run_wan_vfi_on_padded(
             progress_bar_cmd=pbar,
             timing_stats=stage_stats,
         )
+        if subsample > 1:
+            out_frames = out_frames[::subsample]
         nfe = int(args.num_inference_steps * cfg_mult)
         return out_frames, nfe, stage_stats
 
@@ -503,7 +518,7 @@ def _run_wan_vfi_on_padded(
             prompt=args.prompt,
             negative_prompt=args.negative_prompt,
             vfi_video=sub_low,
-            vfi_stride=interp_factor,
+            vfi_stride=exec_stride,
             vfi_channel_order=args.vfi_channel_order,
             vfi_cond_mode=vfi_cond_mode,
             vfi_pre_interp_mode=vfi_pre_interp_mode,
@@ -521,6 +536,8 @@ def _run_wan_vfi_on_padded(
             progress_bar_cmd=pbar,
             timing_stats=sub_stats,
         )
+        if subsample > 1:
+            sub_out = sub_out[::subsample]
         for k in ("encoder_s", "dit_s", "decoder_s"):
             agg_stage[k] += float(sub_stats.get(k, 0.0))
         total_nfe += int(args.num_inference_steps * cfg_mult)
@@ -741,6 +758,18 @@ def parse_args():
     parser.add_argument("--vfi_rife_repo_dir", type=str, default=None)
     parser.add_argument("--vfi_rife_ckpt_path", type=str, default=None)
     parser.add_argument("--vfi_rife_scale", type=float, default=1.0)
+    parser.add_argument(
+        "--vfi_trained_stride",
+        type=int,
+        default=None,
+        help="Optional override for checkpoint's native trained stride (default: auto from `vfi_model_config.json`, else 4).",
+    )
+    parser.add_argument(
+        "--vfi_stride_policy",
+        choices=list(VFI_STRIDE_POLICIES),
+        default="auto",
+        help="`auto` (default) executes `< trained_stride` divisor factors (e.g. `2x`) via native `4x -> [::2]` subsampling; `direct` passes `interp_factor` directly.",
+    )
     parser.add_argument("--chunk_low_frames", type=int, default=17)
     parser.add_argument("--prompt", type=str, default=DEFAULT_VFI_FIXED_PROMPT)
     parser.add_argument("--inp_prompt", type=str, default="", help="Prompt for `wan_fun_inp` (RDVFI uses blank prompt '').")
@@ -844,6 +873,18 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         "fp8_offload": bool(args.fp8_offload) if uses_vae else False,
         "vram_limit": float(args.vram_limit) if (uses_vae and args.vram_limit is not None) else None,
     }
+    if is_wan_vfi:
+        stride_spec = resolve_wan_vfi_exec_stride(
+            target_stride=manifest.interp_factor,
+            trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+            policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
+        )
+        # Only extend `infer_config` when stride adaptation is active (e.g. `2x` via `4x -> [::2]`)
+        # so existing native `4x` directories preserve identical `infer_config_hash`, while stale
+        # pre-fix `2x` directories are strictly rejected by `--skip_existing`.
+        if stride_spec["adapted"]:
+            cfg["vfi_exec_stride"] = int(stride_spec["exec_stride"])
+            cfg["vfi_output_subsample"] = int(stride_spec["subsample"])
     return cfg
 
 
@@ -860,6 +901,15 @@ def _build_run_meta_payload(
     status: str,
     clip_meta_version: Optional[int] = CLIP_META_VERSION,
 ) -> dict:
+    stride_spec = (
+        resolve_wan_vfi_exec_stride(
+            target_stride=manifest.interp_factor,
+            trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+            policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
+        )
+        if args.method == "wan_vfi"
+        else None
+    )
     payload = {
         "status": status,
         "method": args.method,
@@ -869,6 +919,9 @@ def _build_run_meta_payload(
         "dataset": manifest.dataset,
         "subset": manifest.subset,
         "interp_factor": manifest.interp_factor,
+        "vfi_trained_stride": int(stride_spec["trained_stride"]) if stride_spec else None,
+        "vfi_exec_stride": int(stride_spec["exec_stride"]) if stride_spec else None,
+        "vfi_output_subsample": int(stride_spec["subsample"]) if stride_spec else None,
         "spatial_protocol": args.spatial_protocol,
         "target_480p_size": f"{args.width}x{args.height}" if args.spatial_protocol == "resize_crop_480p" else "native",
         "offline": is_offline_mode(args.offline),
@@ -955,10 +1008,27 @@ def main():
         vfi_desc = ""
         if args.method == "wan_vfi":
             pre_desc = f"({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
+            stride_spec = resolve_wan_vfi_exec_stride(
+                target_stride=manifest.interp_factor,
+                trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+                policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
+            )
+            stride_desc = (
+                f", stride={manifest.interp_factor}x via {stride_spec['exec_stride']}x[::"
+                f"{stride_spec['subsample']}]"
+                if stride_spec["adapted"]
+                else ""
+            )
             vfi_desc = (
                 f" | VFI Cond: `{args.vfi_cond_mode}{pre_desc}` "
-                f"({args.vfi_in_dim}ch, base={args.vfi_base_in_dim}ch, divisor={args.vfi_spatial_divisor})"
+                f"({args.vfi_in_dim}ch, base={args.vfi_base_in_dim}ch, divisor={args.vfi_spatial_divisor}{stride_desc})"
             )
+            if manifest.interp_factor > int(stride_spec["trained_stride"]):
+                print(
+                    f"[BenchInfer] WARNING: Manifest interp_factor={manifest.interp_factor}x exceeds checkpoint "
+                    f"trained_stride={stride_spec['trained_stride']}x; running single-pass `vfi_stride={manifest.interp_factor}` "
+                    "directly (native single-pass >=4x requires a multi-stride trained checkpoint)."
+                )
         print(
             f"[BenchInfer] Manifest: `{manifest.name}` ({len(all_clips)} clips, {manifest.interp_factor}x) | "
             f"Protocol: `{args.spatial_protocol}` | Method: `{method_tag}`{vfi_desc} | GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"

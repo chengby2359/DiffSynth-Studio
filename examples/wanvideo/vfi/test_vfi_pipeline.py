@@ -611,10 +611,70 @@ def test_pre_interp_framewise_32ch_and_config_autoresolve():
             f"Unexpected `y` shape for {cond_mode}/{pre_mode}/mask={use_mask}: {e_out['y'].shape}"
         )
 
-    # Non-4x (`8x`: 9 keyframes -> 65 frames -> T_gt=17) compatibility for `framewise`
+    # Sparse >=4x (`8x`, `16x`, `5x`, arbitrary keyframes) zero-filled slot alignment & <4x collision guard
     z_9 = torch.randn(1, 16, 9, 4, 4)
-    assert align_framewise_latents_to_target(z_9, 9) is z_9
-    assert align_framewise_latents_to_target(z_9, 17).shape == (1, 16, 17, 4, 4)
+    assert align_framewise_latents_to_target(z_9, 9) is z_9  # 4x fast-path identity
+    z_8x = align_framewise_latents_to_target(z_9, 17, vfi_stride=8)
+    assert z_8x.shape == (1, 16, 17, 4, 4)
+    assert torch.equal(z_8x[:, :, 0::2], z_9), "8x keyframes must land untouched on even latent slots 0,2,...,16!"
+    assert float(z_8x[:, :, 1::2].abs().max().item()) == 0.0, "8x empty odd slots must be strictly zero-filled!"
+    # Backward-compatible 2-arg call infers 8x uniform stride and matches explicit vfi_stride=8
+    assert torch.equal(align_framewise_latents_to_target(z_9, 17), z_8x)
+    y_8x = assemble_vfi_condition_y(z_8x, vfi_stride=8, use_mask=True)
+    assert y_8x.shape == (1, 20, 17, 4, 4)
+    assert float(y_8x[:, 16:, 1::2].abs().max().item()) == 0.0, "8x empty slots must have mask=[0,0,0,0]!"
+    assert torch.equal(y_8x[:, 16:, 2, 0, 0], torch.tensor([[0.0, 0.0, 0.0, 1.0]]))
+
+    # 16x (5 keyframes -> 65f -> T=17): slots 0,4,8,12,16 filled, all other 12 slots strictly zero
+    z_5 = torch.randn(1, 16, 5, 4, 4)
+    z_16x = align_framewise_latents_to_target(z_5, 17, vfi_stride=16)
+    assert torch.equal(z_16x[:, :, 0::4], z_5)
+    for empty_t in [t for t in range(17) if t % 4 != 0]:
+        assert float(z_16x[:, :, empty_t].abs().max().item()) == 0.0
+
+    # Non-multiple-of-4 (`5x`: 5 keyframes at 0,5,10,15,20 -> 21f -> T=6): slots [0,2,3,4,5], slot 1 empty
+    z_5x = align_framewise_latents_to_target(z_5, 6, vfi_stride=5)
+    assert torch.equal(z_5x[:, :, [0, 2, 3, 4, 5]], z_5)
+    assert float(z_5x[:, :, 1].abs().max().item()) == 0.0
+    m_5x = build_vfi_phase_mask(1, 6, 4, 4, dtype=torch.float32, vfi_stride=5)
+    assert float(m_5x[:, :, 1].abs().max().item()) == 0.0
+    assert torch.equal(m_5x[0, :, 2, 0, 0], torch.tensor([1.0, 0.0, 0.0, 0.0]))
+    assert torch.equal(m_5x[0, :, 3, 0, 0], torch.tensor([0.0, 1.0, 0.0, 0.0]))
+    assert torch.equal(m_5x[0, :, 4, 0, 0], torch.tensor([0.0, 0.0, 1.0, 0.0]))
+    assert torch.equal(m_5x[0, :, 5, 0, 0], torch.tensor([0.0, 0.0, 0.0, 1.0]))
+
+    # Arbitrary non-uniform sparse keyframes (e.g. [0, 16, 64] -> slots [0, 4, 16])
+    z_3 = torch.randn(1, 16, 3, 4, 4)
+    z_sparse = align_framewise_latents_to_target(z_3, 17, keyframe_positions=[0, 16, 64])
+    assert torch.equal(z_sparse[:, :, [0, 4, 16]], z_3)
+    for empty_t in [t for t in range(17) if t not in (0, 4, 16)]:
+        assert float(z_sparse[:, :, empty_t].abs().max().item()) == 0.0
+    y_sparse = assemble_vfi_condition_y(z_sparse, use_mask=True, keyframe_positions=[0, 16, 64])
+    assert torch.equal(y_sparse[0, 16:, 4, 0, 0], torch.tensor([0.0, 0.0, 0.0, 1.0]))
+    assert float(y_sparse[:, 16:, 8].abs().max().item()) == 0.0
+
+    # `< 4x` (`2x` / `3x`) slot collision MUST raise ValueError rather than silently overwriting/interpolating
+    for bad_stride, n_bad, t_bad in ((2, 3, 2), (3, 5, 4)):
+        z_bad = torch.randn(1, 16, n_bad, 4, 4)
+        raised_col = False
+        try:
+            align_framewise_latents_to_target(z_bad, t_bad, vfi_stride=bad_stride)
+        except ValueError:
+            raised_col = True
+        assert raised_col, f"Expected slot collision ValueError for framewise vfi_stride={bad_stride}!"
+
+    # End-to-end Pipeline units check for `framewise` @ `8x` (9 keyframes -> 65f -> T=17, odd slots strictly 0)
+    kf_9 = dummy_kf[::2]
+    s_8x = shape_unit.process(pipe, kf_9, 8, "framewise", None, 32, 32, 65)
+    assert s_8x["num_frames"] == 65 and s_8x["vfi_target_num_frames"] == 65
+    e_8x = emb_unit.process(
+        pipe, s_8x["vfi_video"], 8, "latent_first", "framewise", "linear", True, None,
+        s_8x["num_frames"], 32, 32, False, (4, 4), (2, 2),
+    )
+    assert e_8x["y"].shape == (1, 20, 17, 4, 4)
+    assert float(e_8x["y"][:, :, 1::2].abs().max().item()) == 0.0, "Pipeline framewise 8x odd slots must be strictly 0!"
+    assert float(e_8x["y"][:, :16, 0::2].abs().max().item()) > 0.0
+
     assert assemble_vfi_condition_y(torch.randn(1, 16, 17, 4, 4), use_mask=False).shape == (1, 16, 17, 4, 4)
 
     # 4) 32-channel maskless DiT zero-init equivalence, Full step, and LoRA + 32ch `patch_embedding` reload
@@ -1657,6 +1717,53 @@ def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
         assert abs(lat["decoder_s"] - 0.50) < 1e-6, f"Unexpected chunked decoder_s: {lat}"
         assert lat["num_inference_steps"] == 20
         assert abs(lat["dit_per_step_s"] - 0.08) < 1e-6
+
+        # 4) `infer_vfi.py` 2x-via-4x[::2] subsampling (single-window & chunked) + config hash isolation
+        from examples.wanvideo.vfi.infer_vfi import run_vfi_inference_preprocessed
+
+        class _Linear4xPipe:
+            vfi_rife_interpolator = None
+
+            def __init__(self):
+                self.seen_strides = []
+
+            def __call__(self, **kwargs):
+                s = int(kwargs["vfi_stride"])
+                self.seen_strides.append(s)
+                kf = kwargs["vfi_video"]
+                h, w = int(kwargs["height"]), int(kwargs["width"])
+                out = []
+                for i in range(len(kf) - 1):
+                    v0 = float(np.asarray(kf[i])[0, 0, 0])
+                    v1 = float(np.asarray(kf[i + 1])[0, 0, 0])
+                    for k in range(s):
+                        val = int(round(v0 + (v1 - v0) * (k / float(s))))
+                        out.append(Image.fromarray(np.full((h, w, 3), val, dtype=np.uint8)))
+                out.append(kf[-1])
+                return out
+
+        args_2x = SimpleNamespace(**vars(chunk_args))
+        args_2x.vfi_stride = 2
+        args_2x.vfi_trained_stride = 4
+        args_2x.vfi_stride_policy = "auto"
+        args_2x.chunk_low_frames = 3
+
+        p2x_single = _Linear4xPipe()
+        kf_2 = [Image.fromarray(np.full((32, 32, 3), v, dtype=np.uint8)) for v in (0, 100)]
+        res_2x_single = run_vfi_inference_preprocessed(p2x_single, kf_2, (0, 0, 0, 0), args_2x, show_progress=False)
+        assert p2x_single.seen_strides == [4]
+        assert [int(np.asarray(im)[0, 0, 0]) for im in res_2x_single] == [0, 50, 100]
+
+        p2x_chunk = _Linear4xPipe()
+        kf_5 = [Image.fromarray(np.full((32, 32, 3), v, dtype=np.uint8)) for v in (0, 40, 80, 120, 160)]
+        res_2x_chunk = run_vfi_inference_preprocessed(p2x_chunk, kf_5, (0, 0, 0, 0), args_2x, show_progress=False)
+        assert p2x_chunk.seen_strides == [4, 4]
+        assert [int(np.asarray(im)[0, 0, 0]) for im in res_2x_chunk] == [0, 20, 40, 60, 80, 100, 120, 140, 160]
+
+        cfg_2x = build_infer_run_config(args_2x)
+        assert cfg_2x.get("vfi_exec_stride") == 4 and cfg_2x.get("vfi_output_subsample") == 2
+        cfg_4x = build_infer_run_config(chunk_args)
+        assert "vfi_exec_stride" not in cfg_4x and "vfi_output_subsample" not in cfg_4x
     print("  -> Passed!")
 
 

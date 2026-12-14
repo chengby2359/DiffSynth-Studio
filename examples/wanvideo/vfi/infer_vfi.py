@@ -36,6 +36,7 @@ from diffsynth.models.wan_video_vfi import (
     VFI_COND_MODES,
     VFI_PRE_INTERP_MODES,
     VFI_RIFEPreInterpolator,
+    VFI_STRIDE_POLICIES,
     VFI_SUPPORTED_IN_DIMS,
     discover_local_wan_asset,
     expand_wan_dit_for_vfi,
@@ -43,6 +44,7 @@ from diffsynth.models.wan_video_vfi import (
     load_vfi_lora_and_patch_embedding,
     resolve_vfi_cond_config,
     resolve_vfi_rife_ckpt_paths,
+    resolve_wan_vfi_exec_stride,
     validate_vfi_vae_compatibility,
 )
 from diffsynth.pipelines.wan_video import (
@@ -184,7 +186,13 @@ def build_infer_run_config(args) -> dict:
     is_gt_mode = getattr(args, "gt_video", None) is not None
     cfg_scale = float(getattr(args, "cfg_scale", 1.0))
     prompt_cache_path = resolve_infer_prompt_cache_path(args)
-    return {
+    target_stride = int(getattr(args, "vfi_stride", 4))
+    stride_spec = resolve_wan_vfi_exec_stride(
+        target_stride=target_stride,
+        trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+        policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
+    )
+    cfg = {
         "mode": "gt" if is_gt_mode else "low_fps",
         "dit_checkpoint": os.path.abspath(args.dit_checkpoint) if getattr(args, "dit_checkpoint", None) else None,
         "dit_checkpoint_fp": _build_infer_file_fingerprint(getattr(args, "dit_checkpoint", None)),
@@ -200,7 +208,7 @@ def build_infer_run_config(args) -> dict:
         ),
         "vfi_use_mask": getattr(args, "vfi_use_mask", None),
         "vfi_channel_order": getattr(args, "vfi_channel_order", None),
-        "vfi_stride": int(getattr(args, "vfi_stride", 4)),
+        "vfi_stride": target_stride,
         "vfi_rife_scale": float(getattr(args, "vfi_rife_scale", 1.0)) if uses_rife else None,
         "vfi_rife_ckpt_dir": rife_paths["ckpt_dir"] if rife_paths else None,
         "vfi_rife_flownet_fp": _build_infer_file_fingerprint(rife_paths["flownet_path"]) if rife_paths else None,
@@ -223,6 +231,10 @@ def build_infer_run_config(args) -> dict:
         "replace_keyframes": bool(getattr(args, "replace_keyframes", False)),
         "tiled": bool(getattr(args, "tiled", False)),
     }
+    if stride_spec["adapted"]:
+        cfg["vfi_exec_stride"] = int(stride_spec["exec_stride"])
+        cfg["vfi_output_subsample"] = int(stride_spec["subsample"])
+    return cfg
 
 
 def compute_infer_run_config_hash(infer_cfg: dict) -> str:
@@ -694,6 +706,10 @@ def apply_resolved_vfi_config(args) -> dict:
     args.vfi_cond_mode = resolved["vfi_cond_mode"]
     args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
     args.vfi_channel_order = resolved["vfi_channel_order"]
+    explicit_trained_stride = getattr(args, "vfi_trained_stride", None)
+    args.vfi_trained_stride = (
+        int(explicit_trained_stride) if explicit_trained_stride is not None else int(resolved.get("vfi_stride", 4))
+    )
     args.vfi_spatial_divisor = resolved["spatial_divisor"]
     args.vfi_default_base_model_id = resolved["default_base_model_id"]
     args.vfi_default_vae_filename = resolved["default_vae_filename"]
@@ -901,13 +917,20 @@ def run_vfi_inference_preprocessed(
     vfi_pre_interp_mode = getattr(args, "vfi_pre_interp_mode", "linear")
     vfi_use_mask = getattr(args, "vfi_use_mask", True)
     rife_interp = getattr(pipe, "vfi_rife_interpolator", None)
+    stride_spec = resolve_wan_vfi_exec_stride(
+        target_stride=int(args.vfi_stride),
+        trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+        policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
+    )
+    exec_stride = int(stride_spec["exec_stride"])
+    subsample = int(stride_spec["subsample"])
 
     if chunk_size is None or chunk_size <= 0 or len(proc_frames) <= chunk_size:
         out_frames = pipe(
             prompt=args.prompt,
             negative_prompt=args.negative_prompt,
             vfi_video=proc_frames,
-            vfi_stride=args.vfi_stride,
+            vfi_stride=exec_stride,
             vfi_channel_order=args.vfi_channel_order,
             vfi_cond_mode=vfi_cond_mode,
             vfi_pre_interp_mode=vfi_pre_interp_mode,
@@ -925,6 +948,8 @@ def run_vfi_inference_preprocessed(
             progress_bar_cmd=pbar,
             timing_stats=timing_stats,
         )
+        if subsample > 1:
+            out_frames = out_frames[::subsample]
         return unpad_frames(out_frames, pads)
 
     if chunk_size < 2:
@@ -948,7 +973,7 @@ def run_vfi_inference_preprocessed(
             prompt=args.prompt,
             negative_prompt=args.negative_prompt,
             vfi_video=sub_low,
-            vfi_stride=args.vfi_stride,
+            vfi_stride=exec_stride,
             vfi_channel_order=args.vfi_channel_order,
             vfi_cond_mode=vfi_cond_mode,
             vfi_pre_interp_mode=vfi_pre_interp_mode,
@@ -966,6 +991,8 @@ def run_vfi_inference_preprocessed(
             progress_bar_cmd=pbar,
             timing_stats=sub_stats,
         )
+        if subsample > 1:
+            sub_out = sub_out[::subsample]
         if sub_stats is not None:
             agg_encoder_s += float(sub_stats.get("encoder_s", 0.0))
             agg_dit_s += float(sub_stats.get("dit_s", 0.0))
@@ -1541,6 +1568,18 @@ def parse_args():
     # Generation & 480p VFI options
     parser.add_argument("--vfi_stride", type=int, default=4, help="Frame interpolation factor (default: 4).")
     parser.add_argument(
+        "--vfi_trained_stride",
+        type=int,
+        default=None,
+        help="Optional override for checkpoint's native trained stride (default: auto from `vfi_model_config.json`, else 4).",
+    )
+    parser.add_argument(
+        "--vfi_stride_policy",
+        choices=list(VFI_STRIDE_POLICIES),
+        default="auto",
+        help="`auto` (default) executes `< trained_stride` divisor factors (e.g. `2x`) via native `4x -> [::2]` subsampling; `direct` passes `--vfi_stride` directly.",
+    )
+    parser.add_argument(
         "--vfi_channel_order",
         choices=["auto", "mask_first", "latent_first"],
         default="auto",
@@ -1663,9 +1702,20 @@ def main():
             if args.skip_existing
             else ""
         )
+        stride_spec = resolve_wan_vfi_exec_stride(
+            target_stride=int(args.vfi_stride),
+            trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+            policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
+        )
+        stride_str = (
+            f" | Stride: {args.vfi_stride}x (via {stride_spec['exec_stride']}x[::"
+            f"{stride_spec['subsample']}])"
+            if stride_spec["adapted"]
+            else f" | Stride: {args.vfi_stride}x"
+        )
         print(
             f"[VFI] Mode: {mode_str} | Ckpt tag: {ckpt_tag} | Cond: {args.vfi_cond_mode}{pre_str} "
-            f"(in_dim={args.vfi_in_dim}, mask={args.vfi_use_mask}) | Frame limit: {limit_str} | "
+            f"(in_dim={args.vfi_in_dim}, mask={args.vfi_use_mask}){stride_str} | Frame limit: {limit_str} | "
             f"Total videos: {len(all_tasks)}{skip_str} | World size: {world_size} GPUs | Output dir: `{out_dir}`",
             flush=True,
         )
