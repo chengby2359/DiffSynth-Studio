@@ -4,8 +4,8 @@ set -euo pipefail
 # ==============================================================================
 # Pure-Offline Single-Checkpoint VFI Benchmark Evaluator & Leaderboard Updater
 # ==============================================================================
-# Runs the 3-step incremental workflow for a single Wan2.1 (36/32ch) or Wan2.2-TI2V-5B (100/96ch) VFI checkpoint:
-#   0) (Auto for Wan2.2 96/100ch when missing) Evaluate `wan2.2_vae_oracle` upper-bound anchor
+# Runs the 3-step incremental workflow for a single Wan2.1 (16/32/36ch) or Wan2.2-TI2V-5B (48/96/100ch / LoRA) VFI checkpoint:
+#   0) (Auto for Wan2.2 base_in_dim=48 when missing) Evaluate `wan2.2_vae_oracle` upper-bound anchor
 #   1) Inference only on this checkpoint (`run_benchmark_infer.py`, fresh timing by default)
 #   2) Multi-metric evaluation only on this checkpoint (`evaluate_benchmark.py`)
 #   3) Re-export unified leaderboard merging all evaluated methods under `${EVAL_ROOT}/${MANIFEST_STEM}`
@@ -108,17 +108,37 @@ else
   LAUNCHER=(python)
 fi
 
-CKPT_IN_DIM="$(python -c "
+RESOLVED_BASE_IN_DIM="$(python -c "
 import sys
-from diffsynth.models.wan_video_vfi import detect_vfi_checkpoint_in_dim
-ch, _ = detect_vfi_checkpoint_in_dim(sys.argv[1] or None, sys.argv[2] or None)
-print('' if ch is None else ch)
-" "${DIT_CKPT}" "${LORA_CKPT}" 2>/dev/null || true)"
+from diffsynth.models.wan_video_vfi import resolve_vfi_cond_config
+
+def _parse_tri_bool(raw):
+    s = (raw or '').strip().lower()
+    if s in ('', 'auto', 'none'):
+        return None
+    if s in ('1', 'true', 'yes', 'on'):
+        return True
+    if s in ('0', 'false', 'no', 'off'):
+        return False
+    raise ValueError('Invalid tri-state bool VFI_USE_MASK=' + repr(raw))
+
+cfg = resolve_vfi_cond_config(
+    dit_checkpoint=sys.argv[1] or None,
+    lora_checkpoint=sys.argv[2] or None,
+    vfi_cond_mode=sys.argv[3] or 'auto',
+    vfi_pre_interp_mode=sys.argv[4] or 'auto',
+    vfi_use_mask=_parse_tri_bool(sys.argv[5]),
+    vfi_channel_order=sys.argv[6] or 'auto',
+    base_dit_path=sys.argv[7] or None,
+    vae_path=sys.argv[8] or None,
+)
+print(cfg['base_in_dim'])
+" "${DIT_CKPT}" "${LORA_CKPT}" "${VFI_COND_MODE}" "${VFI_PRE_INTERP_MODE}" "${VFI_USE_MASK}" "${VFI_CHANNEL_ORDER}" "${BASE_DIT_PATH:-}" "${VAE_PATH}" 2>/dev/null || true)"
 
 SHOULD_RUN_WAN22_ORACLE=0
 if [[ "${RUN_WAN22_VAE_ORACLE}" == "1" || "${RUN_WAN22_VAE_ORACLE,,}" == "true" ]]; then
   SHOULD_RUN_WAN22_ORACLE=1
-elif [[ "${RUN_WAN22_VAE_ORACLE,,}" == "auto" && ( "${CKPT_IN_DIM}" == "96" || "${CKPT_IN_DIM}" == "100" ) ]]; then
+elif [[ "${RUN_WAN22_VAE_ORACLE,,}" == "auto" && "${RESOLVED_BASE_IN_DIM}" == "48" ]]; then
   SHOULD_RUN_WAN22_ORACLE=1
 fi
 
@@ -128,7 +148,7 @@ VAE_ARGS=()
 ORACLE_VAE_ARGS=()
 if [[ -n "${WAN22_VAE_PATH:-}" ]]; then
   ORACLE_VAE_ARGS+=(--vae_path "${WAN22_VAE_PATH}")
-elif [[ -n "${VAE_PATH}" && ( "${CKPT_IN_DIM}" == "96" || "${CKPT_IN_DIM}" == "100" ) ]]; then
+elif [[ -n "${VAE_PATH}" && "${RESOLVED_BASE_IN_DIM}" == "48" ]]; then
   ORACLE_VAE_ARGS+=(--vae_path "${VAE_PATH}")
 fi
 

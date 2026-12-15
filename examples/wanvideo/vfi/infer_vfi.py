@@ -33,6 +33,7 @@ from diffsynth.diffusion.base_pipeline import PipelineUnit
 from diffsynth.models.wan_video_vfi import (
     DEFAULT_VFI_FIXED_PROMPT,
     DEFAULT_VFI_NEGATIVE_PROMPT,
+    VFI_ALL_SUPPORTED_IN_DIMS,
     VFI_COND_MODES,
     VFI_PRE_INTERP_MODES,
     VFI_RIFEPreInterpolator,
@@ -40,6 +41,7 @@ from diffsynth.models.wan_video_vfi import (
     VFI_SUPPORTED_IN_DIMS,
     discover_local_wan_asset,
     expand_wan_dit_for_vfi,
+    is_vfi_token_cond_mode,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
     resolve_vfi_cond_config,
@@ -207,7 +209,11 @@ def build_infer_run_config(args) -> dict:
             else None
         ),
         "vfi_use_mask": getattr(args, "vfi_use_mask", None),
-        "vfi_channel_order": getattr(args, "vfi_channel_order", None),
+        "vfi_channel_order": (
+            None
+            if is_vfi_token_cond_mode(getattr(args, "vfi_cond_mode", None))
+            else getattr(args, "vfi_channel_order", None)
+        ),
         "vfi_stride": target_stride,
         "vfi_rife_scale": float(getattr(args, "vfi_rife_scale", 1.0)) if uses_rife else None,
         "vfi_rife_ckpt_dir": rife_paths["ckpt_dir"] if rife_paths else None,
@@ -744,7 +750,7 @@ def _prepare_model_configs_for_inference(args, cached_context: Optional[torch.Te
         keys_dict = load_keys_dict(args.dit_checkpoint)
         if (
             "patch_embedding.weight" in keys_dict
-            and int(list(keys_dict["patch_embedding.weight"])[1]) in VFI_SUPPORTED_IN_DIMS
+            and int(list(keys_dict["patch_embedding.weight"])[1]) in VFI_ALL_SUPPORTED_IN_DIMS
         ):
             direct_vfi_ckpt = True
 
@@ -857,7 +863,12 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
             for u in pipe.units
         ]
 
-    expand_wan_dit_for_vfi(pipe.dit, in_dim=args.vfi_in_dim, base_in_dim=base_in_dim)
+    expand_wan_dit_for_vfi(
+        pipe.dit,
+        in_dim=args.vfi_in_dim,
+        base_in_dim=base_in_dim,
+        vfi_cond_mode=args.vfi_cond_mode,
+    )
 
     if args.dit_checkpoint is not None and not direct_vfi_ckpt:
         state_dict = load_state_dict(args.dit_checkpoint, torch_dtype=torch.bfloat16, device="cpu")
@@ -875,6 +886,7 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
             checkpoint=args.lora_checkpoint,
             alpha=args.lora_alpha,
             in_dim=args.vfi_in_dim,
+            vfi_cond_mode=args.vfi_cond_mode,
             verbose=(1 if rank == 0 else 0),
         )
 

@@ -42,9 +42,9 @@ DATASET_BASE_PATH="${DATASET_BASE_PATH:-./data/OpenVidHD/videos}"
 DATASET_METADATA_PATH="${DATASET_METADATA_PATH:-./data/OpenVidHD/OpenVidHD.csv}"
 OUTPUT_PATH="${OUTPUT_PATH:-${DEFAULT_OUTPUT_PATH}}"
 
-VFI_COND_MODE="${VFI_COND_MODE:-repeat}"             # "repeat" (default), "pre_interp", or "framewise"
+VFI_COND_MODE="${VFI_COND_MODE:-repeat}"             # "repeat" (default), "pre_interp", "framewise", or "framewise_token"
 VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-linear}" # "linear" (default), "nearest", "zero", or "rife"
-VFI_USE_MASK="${VFI_USE_MASK:-1}"                    # 1/true -> 36ch/100ch with 4ch mask; 0/false -> 32ch/96ch (--no_vfi_mask)
+VFI_USE_MASK="${VFI_USE_MASK:-1}"                    # 1/true -> 36ch/100ch with 4ch mask; 0/false -> 32ch/96ch (--no_vfi_mask); auto-disabled for framewise_token
 VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-latent_first}"
 VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR:-}"
 VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH:-}"
@@ -54,6 +54,7 @@ WARM_UP_STEPS="${WARM_UP_STEPS:-200}"
 GRADIENT_ACCUMULATION_STEPS="${GRADIENT_ACCUMULATION_STEPS:-4}"
 SAVE_STEPS="${SAVE_STEPS:-2000}"
 MAX_TRAIN_STEPS="${MAX_TRAIN_STEPS:-}"
+LOG_TRAIN_STATS="${LOG_TRAIN_STATS:-0}"              # 1/true -> log CUDA-synced update latency, peak VRAM & all-rank finiteness
 DATASET_NUM_WORKERS="${DATASET_NUM_WORKERS:-4}"
 EXCLUDE_VIDEOS_TXT="${EXCLUDE_VIDEOS_TXT:-}"
 CACHED_PROMPT_EMB_PATH="${CACHED_PROMPT_EMB_PATH:-}"
@@ -69,8 +70,11 @@ if [[ -z "${NUM_EPOCHS:-}" ]]; then
 fi
 
 VFI_EXTRA_ARGS=()
-if [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
+if [[ "${VFI_COND_MODE}" == "framewise_token" || "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
   VFI_EXTRA_ARGS+=(--no_vfi_mask)
+fi
+if [[ "${LOG_TRAIN_STATS}" == "1" || "${LOG_TRAIN_STATS,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--log_train_stats)
 fi
 if [[ -n "${VFI_RIFE_REPO_DIR}" ]]; then
   VFI_EXTRA_ARGS+=(--vfi_rife_repo_dir "${VFI_RIFE_REPO_DIR}")

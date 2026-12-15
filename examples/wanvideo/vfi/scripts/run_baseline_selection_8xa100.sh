@@ -19,6 +19,7 @@ set -euo pipefail
 #   - STAGE=repeat           Run & eval only `repeat`
 #   - STAGE=pre_interp_rife  Run & eval only `pre_interp(rife)`
 #   - STAGE=framewise        Run & eval only `framewise`
+#   - STAGE=framewise_token  Run & eval only `framewise_token` (48ch/16ch token-concat, aligned 3D RoPE, t_cond=0)
 #   - STAGE=oracle_cross     Run `wan2.2_vae_oracle` on CROSS_MANIFEST_JSON (DAVIS already done)
 #   - STAGE=eval_only        Skip training; evaluate all existing checkpoints & update leaderboards
 # ======================================================================================
@@ -204,6 +205,11 @@ eval_checkpoint_on_manifest() {
     prompt_cache_arg="${SHARED_PROMPT_CACHE}"
   fi
 
+  local effective_use_mask="${VFI_USE_MASK}"
+  if [[ "${cond_mode}" == "framewise_token" ]]; then
+    effective_use_mask="auto"
+  fi
+
   DIT_CKPT="${ckpt_path}" \
   METHOD_TAG="${method_tag}" \
   MANIFEST_JSON="${manifest}" \
@@ -216,7 +222,7 @@ eval_checkpoint_on_manifest() {
   VFI_COND_MODE="${cond_mode}" \
   VFI_PRE_INTERP_MODE="${pre_mode}" \
   VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER}" \
-  VFI_USE_MASK="${VFI_USE_MASK}" \
+  VFI_USE_MASK="${effective_use_mask}" \
   VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR}" \
   VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH}" \
   PROMPT_CACHE="${prompt_cache_arg}" \
@@ -317,6 +323,11 @@ run_one_method() {
     t0="$(date +%s)"
     log_timing "TRAIN START | method=${method_key} | backbone=${BACKBONE} | updates=${MAX_TRAIN_STEPS}"
 
+    local effective_train_use_mask="${VFI_USE_MASK}"
+    if [[ "${cond_mode}" == "framewise_token" ]]; then
+      effective_train_use_mask="0"
+    fi
+
     BACKBONE="${BACKBONE}" \
     OFFLINE="${OFFLINE}" \
     DATASET_BASE_PATH="${VIDEOS_DIR}" \
@@ -324,7 +335,7 @@ run_one_method() {
     OUTPUT_PATH="${out_dir}" \
     VFI_COND_MODE="${cond_mode}" \
     VFI_PRE_INTERP_MODE="${pre_mode}" \
-    VFI_USE_MASK="${VFI_USE_MASK}" \
+    VFI_USE_MASK="${effective_train_use_mask}" \
     VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER}" \
     VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR}" \
     VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH}" \
@@ -334,6 +345,7 @@ run_one_method() {
     SAVE_STEPS="${SAVE_STEPS}" \
     MAX_TRAIN_STEPS="${MAX_TRAIN_STEPS}" \
     NUM_EPOCHS="${NUM_EPOCHS}" \
+    LOG_TRAIN_STATS="${LOG_TRAIN_STATS:-0}" \
     EXCLUDE_VIDEOS_TXT="${EXCLUDE_VIDEOS_TXT}" \
     CACHED_PROMPT_EMB_PATH="${SHARED_PROMPT_CACHE}" \
     bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
@@ -423,6 +435,10 @@ case "${STAGE}" in
     preflight_check 1 0
     run_one_method "framewise" "framewise" "linear"
     ;;
+  framewise_token)
+    preflight_check 1 0
+    run_one_method "framewise_token" "framewise_token" "linear"
+    ;;
   oracle_cross)
     run_oracle_on_cross
     ;;
@@ -431,9 +447,12 @@ case "${STAGE}" in
     eval_method_checkpoints "repeat" "repeat" "linear"
     eval_method_checkpoints "preinterp_rife" "pre_interp" "rife"
     eval_method_checkpoints "framewise" "framewise" "linear"
+    if [[ -d "${EXP_ROOT}/framewise_token" ]]; then
+      eval_method_checkpoints "framewise_token" "framewise_token" "linear"
+    fi
     ;;
   *)
-    echo "[Error] Unknown STAGE='${STAGE}'. Choose from: run_all | repeat | pre_interp_rife | framewise | oracle_cross | eval_only" >&2
+    echo "[Error] Unknown STAGE='${STAGE}'. Choose from: run_all | repeat | pre_interp_rife | framewise | framewise_token | oracle_cross | eval_only" >&2
     exit 1
     ;;
 esac

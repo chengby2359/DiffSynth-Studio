@@ -12,7 +12,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .wan_video_dit import WanModel
+from .wan_video_dit import (
+    WanModel,
+    apply_vfi_token_cond_embeddings,
+    build_vfi_aligned_3d_rope_freqs,
+    build_vfi_separated_t_mod_seq,
+    validate_vfi_token_cond_inputs,
+)
 from ..core.loader import load_state_dict
 from ..core.loader.file import load_keys_dict
 from ..core.vram.layers import AutoWrappedModule
@@ -33,12 +39,14 @@ DEFAULT_VFI_NEGATIVE_PROMPT = (
     "warping, inconsistent lighting, blurry details, low quality, compression artifacts"
 )
 
-VFI_COND_MODES = ("repeat", "pre_interp", "framewise")
+VFI_COND_MODES = ("repeat", "pre_interp", "framewise", "framewise_token")
+VFI_TOKEN_COND_MODES = ("framewise_token",)
 VFI_PRE_INTERP_MODES = ("linear", "nearest", "zero", "rife")
 VFI_CHANNEL_ORDERS = ("latent_first", "mask_first")
 VFI_STRIDE_POLICIES = ("auto", "direct")
 VFI_SUPPORTED_BASE_IN_DIMS = (16, 48)
 VFI_SUPPORTED_IN_DIMS = (32, 36, 96, 100)
+VFI_ALL_SUPPORTED_IN_DIMS = VFI_SUPPORTED_BASE_IN_DIMS + VFI_SUPPORTED_IN_DIMS
 VFI_CHANNEL_SPEC_BY_IN_DIM = {
     32: (16, False),   # Wan2.1 (z_dim=16): [latents_noisy(16), z_cond(16)]
     36: (16, True),    # Wan2.1 (z_dim=16): [latents_noisy(16), z_cond(16), mask(4)]
@@ -46,6 +54,11 @@ VFI_CHANNEL_SPEC_BY_IN_DIM = {
     100: (48, True),   # Wan2.2-TI2V-5B (z_dim=48): [latents_noisy(48), z_cond(48), mask(4)]
 }
 VFI_MODEL_CONFIG_FILENAME = "vfi_model_config.json"
+
+
+def is_vfi_token_cond_mode(vfi_cond_mode: Optional[str]) -> bool:
+    """Return True when `vfi_cond_mode` injects keyframes via token-dimension concatenation."""
+    return str(vfi_cond_mode or "") in VFI_TOKEN_COND_MODES
 
 
 def infer_vfi_channel_spec(in_dim: int) -> tuple[int, bool]:
@@ -64,16 +77,23 @@ def infer_vfi_channel_spec(in_dim: int) -> tuple[int, bool]:
     return VFI_CHANNEL_SPEC_BY_IN_DIM[ch]
 
 
-def compute_vfi_in_dim(base_in_dim: int = 16, use_mask: bool = True) -> int:
+def compute_vfi_in_dim(
+    base_in_dim: int = 16,
+    use_mask: bool = True,
+    vfi_cond_mode: str = "repeat",
+) -> int:
     """
     Compute VFI DiT input channel count from base VAE/DiT latent channel count:
-      `2 * base_in_dim + (4 if use_mask else 0)`.
+      - Token-concat modes (`framewise_token`): preserves native `base_in_dim` (`16` or `48`).
+      - Channel-concat modes (`repeat`/`pre_interp`/`framewise`): `2 * base_in_dim + (4 if use_mask else 0)`.
     """
     base_ch = int(base_in_dim)
     if base_ch not in VFI_SUPPORTED_BASE_IN_DIMS:
         raise ValueError(
             f"Unsupported `base_in_dim={base_in_dim}`; expected one of {VFI_SUPPORTED_BASE_IN_DIMS}."
         )
+    if is_vfi_token_cond_mode(vfi_cond_mode):
+        return base_ch
     return 2 * base_ch + (4 if use_mask else 0)
 
 
@@ -835,6 +855,102 @@ def align_framewise_latents_to_target(
     return z_out
 
 
+def compute_vfi_cond_frame_indices(
+    num_cond_frames: int,
+    target_latent_t: int,
+    vfi_stride: Optional[int] = 4,
+    keyframe_positions: Optional[list[int]] = None,
+    require_slot_aligned: bool = True,
+) -> torch.Tensor:
+    """
+    Compute the exact 3D-VAE target latent temporal slot index `t_k` for each framewise-encoded
+    condition keyframe in `framewise_token` mode (`slot = 0 if p == 0 else (p - 1) // 4 + 1`).
+
+    When `require_slot_aligned=True` (default for the maskless v1 `framewise_token` architecture):
+      - Requires `vfi_stride >= 4` and `vfi_stride % 4 == 0` (e.g. `4x`, `8x`, `12x`, `16x`), or
+        explicit `keyframe_positions` with every `p % 4 == 0`, strictly increasing, and collision-free.
+      - Guarantees no two keyframes collide into the same 4-frame causal VAE slot and guarantees
+        `vfi_stride * (num_cond_frames - 1)` is divisible by 4 (preventing duplicate tail frames
+        from entering the condition sequence).
+      - `2x` evaluation continues to run via `resolve_wan_vfi_exec_stride(..., policy="auto")`
+        (`4x -> [::2]`), which is natively slot-aligned.
+    """
+    n_low = int(num_cond_frames)
+    tgt_t = int(target_latent_t)
+    if n_low < 1:
+        raise ValueError(f"`num_cond_frames` must be >= 1, got {num_cond_frames}.")
+    if tgt_t < 1:
+        raise ValueError(f"`target_latent_t` must be >= 1, got {target_latent_t}.")
+
+    num_pixel_frames = (tgt_t - 1) * 4 + 1
+    if keyframe_positions is not None:
+        positions: list[int] = []
+        for p in keyframe_positions:
+            if isinstance(p, bool) or not isinstance(p, int):
+                raise ValueError(f"`keyframe_positions` entries must be integers, got {type(p).__name__}: {p!r}.")
+            positions.append(int(p))
+        if len(positions) != n_low:
+            raise ValueError(
+                f"Length mismatch: `len(keyframe_positions)={len(positions)}` != `num_cond_frames={n_low}`."
+            )
+    else:
+        if vfi_stride is not None:
+            stride = int(vfi_stride)
+            if stride < 1:
+                raise ValueError(f"`vfi_stride` must be >= 1, got {vfi_stride}.")
+            if require_slot_aligned and (stride < 4 or stride % 4 != 0):
+                raise ValueError(
+                    f"Maskless `framewise_token` requires slot-aligned `vfi_stride` (>= 4 and divisible by 4, "
+                    f"e.g. 4x/8x/16x), got `vfi_stride={stride}`. For `2x`, use `--vfi_stride_policy auto` "
+                    "which runs native `4x -> [::2]` subsampling."
+                )
+            positions = [k * stride for k in range(n_low)]
+        elif n_low == 1:
+            positions = [0]
+        else:
+            total_span = num_pixel_frames - 1
+            if total_span % (n_low - 1) != 0:
+                raise ValueError(
+                    f"Cannot infer uniform `vfi_stride` for `num_cond_frames={n_low}` and "
+                    f"`target_latent_t={tgt_t}` (pixel span {total_span} is not divisible by {n_low - 1})."
+                )
+            inferred_stride = total_span // (n_low - 1)
+            if require_slot_aligned and (inferred_stride < 4 or inferred_stride % 4 != 0):
+                raise ValueError(
+                    f"Inferred `vfi_stride={inferred_stride}` is not slot-aligned (requires >= 4 and divisible by 4)."
+                )
+            positions = [k * inferred_stride for k in range(n_low)]
+
+    slots: list[int] = []
+    seen_slots: dict[int, int] = {}
+    for p in positions:
+        if p < 0 or p >= num_pixel_frames:
+            raise ValueError(
+                f"Keyframe pixel index `{p}` out of bounds for `target_latent_t={tgt_t}` "
+                f"(`num_pixel_frames={num_pixel_frames}`)."
+            )
+        if require_slot_aligned and (p % 4 != 0):
+            raise ValueError(
+                f"Keyframe pixel index `{p}` is not aligned to Wan 3D VAE 4-frame slot boundaries (`p % 4 == 0`); "
+                "maskless `framewise_token` requires slot-aligned keyframe positions."
+            )
+        slot = 0 if p == 0 else ((p - 1) // 4 + 1)
+        if slot in seen_slots:
+            raise ValueError(
+                f"Temporal slot collision at `slot={slot}` between pixel keyframes `{seen_slots[slot]}` and `{p}`: "
+                "maskless `framewise_token` forbids multiple keyframes sharing the same 3D RoPE slot."
+            )
+        if slots and slot <= slots[-1]:
+            raise ValueError(
+                f"Keyframe slot indices must be strictly increasing, got `{slot}` after `{slots[-1]}` "
+                f"(positions={positions})."
+            )
+        seen_slots[slot] = p
+        slots.append(slot)
+
+    return torch.tensor(slots, dtype=torch.long)
+
+
 def assemble_vfi_condition_y(
     z_cond: torch.Tensor,
     vfi_stride: int = 4,
@@ -895,30 +1011,55 @@ def expand_wan_dit_for_vfi(
     in_dim: Optional[int] = None,
     base_in_dim: Optional[int] = None,
     use_mask: bool = True,
+    vfi_cond_mode: Optional[str] = None,
 ) -> WanModel:
     """
-    Expand Wan DiT `patch_embedding` from `base_in_dim` (`16` for Wan2.1 or `48` for Wan2.2-TI2V-5B)
-    to `in_dim` (`36`/`32` for Wan2.1, or `100`/`96` for Wan2.2-TI2V-5B):
-      - Preserves pretrained weights in `[:, :base_in_dim]` and bias.
-      - Zero-initializes newly added channels `[:, base_in_dim:]` so step-0 forward is identical to base model.
+    Configure Wan DiT input embedding for VFI:
+      - Channel-concat modes (`36`/`32` for Wan2.1, `100`/`96` for Wan2.2-TI2V-5B):
+        expands `patch_embedding` from `base_in_dim` to `in_dim`, preserving pretrained weights in
+        `[:, :base_in_dim]` and zero-initializing newly added channels `[:, base_in_dim:]`; sets
+        `require_vae_embedding = True`, `require_clip_embedding = False`, `fuse_vae_embedding_in_latents = False`.
+      - Token-concat mode (`framewise_token`, `in_dim == base_in_dim` = `16` or `48`):
+        keeps pretrained `patch_embedding` completely untouched (zero new parameters); sets
+        `require_vae_embedding = False`, `require_clip_embedding = False`, `fuse_vae_embedding_in_latents = False`.
       - Handles both raw `nn.Conv3d` and VRAM-managed `AutoWrappedModule(nn.Conv3d)`.
-      - Configures `require_vae_embedding = True`, `require_clip_embedding = False`,
-        and `fuse_vae_embedding_in_latents = False`.
     """
-    dit.require_vae_embedding = True
-    dit.require_clip_embedding = False
-    dit.fuse_vae_embedding_in_latents = False
-
     if base_in_dim is None:
         if in_dim is not None and int(in_dim) in VFI_CHANNEL_SPEC_BY_IN_DIM:
             base_in_dim = VFI_CHANNEL_SPEC_BY_IN_DIM[int(in_dim)][0]
+        elif in_dim is not None and int(in_dim) in VFI_SUPPORTED_BASE_IN_DIMS:
+            base_in_dim = int(in_dim)
         else:
             base_in_dim = infer_wan_dit_base_in_dim(dit)
     base_in_dim = int(base_in_dim)
 
     if in_dim is None:
-        in_dim = compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=use_mask)
+        in_dim = compute_vfi_in_dim(
+            base_in_dim=base_in_dim,
+            use_mask=use_mask,
+            vfi_cond_mode=vfi_cond_mode or "repeat",
+        )
     in_dim = int(in_dim)
+
+    is_token_mode = (in_dim == base_in_dim) or is_vfi_token_cond_mode(vfi_cond_mode)
+    if is_token_mode:
+        if in_dim != base_in_dim:
+            raise ValueError(
+                f"Token-concat VFI mode requires `in_dim == base_in_dim` ({base_in_dim}), got `in_dim={in_dim}`."
+            )
+        if int(dit.in_dim) != base_in_dim:
+            raise ValueError(
+                f"Cannot configure WanModel with `in_dim={dit.in_dim}` for token-concat VFI; "
+                f"expected native base `in_dim={base_in_dim}`."
+            )
+        dit.require_vae_embedding = False
+        dit.require_clip_embedding = False
+        dit.fuse_vae_embedding_in_latents = False
+        return dit
+
+    dit.require_vae_embedding = True
+    dit.require_clip_embedding = False
+    dit.fuse_vae_embedding_in_latents = False
 
     if dit.in_dim == in_dim:
         return dit
@@ -980,12 +1121,15 @@ def load_vfi_lora_and_patch_embedding(
     alpha: float = 1.0,
     hotload: Optional[bool] = None,
     in_dim: Optional[int] = None,
+    vfi_cond_mode: Optional[str] = None,
     verbose: int = 1,
 ):
     """
-    Load a VFI LoRA checkpoint that jointly stores:
-      1) VFI-expanded `patch_embedding.{weight,bias}` (`36`/`32` ch for Wan2.1, `100`/`96` ch for Wan2.2-TI2V-5B)
-      2) LoRA adapter weights (`lora_A` / `lora_B`) on `pipe.dit`.
+    Load a VFI LoRA checkpoint that stores:
+      1) For channel-concat VFI (`36`/`32` ch Wan2.1, `100`/`96` ch Wan2.2-TI2V-5B):
+         expanded `patch_embedding.{weight,bias}` + LoRA adapter weights (`lora_A` / `lora_B`).
+      2) For token-concat VFI (`framewise_token`, native `16`/`48` ch):
+         pure LoRA adapter weights on `pipe.dit` (leaving pretrained `patch_embedding` untouched).
     """
     state_dict = (
         load_state_dict(checkpoint, torch_dtype=pipe.torch_dtype, device=pipe.device)
@@ -997,10 +1141,17 @@ def load_vfi_lora_and_patch_embedding(
     if in_dim is None:
         if "weight" in patch_sd:
             in_dim = int(patch_sd["weight"].shape[1])
+        elif is_vfi_token_cond_mode(vfi_cond_mode):
+            in_dim = base_in_dim
         else:
             in_dim = compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=True)
 
-    expand_wan_dit_for_vfi(pipe.dit, in_dim=in_dim, base_in_dim=base_in_dim)
+    expand_wan_dit_for_vfi(
+        pipe.dit,
+        in_dim=in_dim,
+        base_in_dim=base_in_dim,
+        vfi_cond_mode=vfi_cond_mode,
+    )
     if len(patch_sd) > 0:
         target_conv = (
             pipe.dit.patch_embedding.module
@@ -1014,7 +1165,7 @@ def load_vfi_lora_and_patch_embedding(
         target_conv.load_state_dict(patch_sd, strict=False)
         if verbose >= 1:
             print(f"[VFI] Loaded {in_dim}-channel `patch_embedding` ({list(patch_sd.keys())}) from checkpoint.")
-    else:
+    elif int(in_dim) != int(base_in_dim):
         if verbose >= 1:
             print(
                 f"[VFI] Warning: No `patch_embedding` keys found in LoRA checkpoint; "
@@ -1039,15 +1190,25 @@ def save_vfi_model_config(
     """
     os.makedirs(os.path.abspath(output_dir), exist_ok=True)
     save_path = os.path.join(output_dir, VFI_MODEL_CONFIG_FILENAME)
+    is_token = is_vfi_token_cond_mode(vfi_cond_mode)
+    effective_use_mask = False if is_token else bool(vfi_use_mask)
     payload = {
         "base_in_dim": int(base_in_dim),
-        "in_dim": compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=bool(vfi_use_mask)),
+        "in_dim": compute_vfi_in_dim(
+            base_in_dim=base_in_dim,
+            use_mask=effective_use_mask,
+            vfi_cond_mode=vfi_cond_mode,
+        ),
         "vfi_cond_mode": vfi_cond_mode,
         "vfi_pre_interp_mode": vfi_pre_interp_mode,
-        "vfi_use_mask": bool(vfi_use_mask),
+        "vfi_use_mask": effective_use_mask,
         "vfi_channel_order": vfi_channel_order,
         "vfi_stride": int(vfi_stride),
     }
+    if is_token:
+        # Reserved future ablation flags for token-level Phase Mask / Stream Embedding
+        payload["vfi_token_use_mask"] = False
+        payload["vfi_token_use_stream_emb"] = False
     tmp_path = save_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
@@ -1062,8 +1223,8 @@ def detect_vfi_checkpoint_in_dim(
     """
     Inspect `patch_embedding.weight` shape from `dit_checkpoint` or `lora_checkpoint` header.
     Returns `(ckpt_in_dim, is_direct_vfi_dit_ckpt)` where `is_direct_vfi_dit_ckpt` is True when
-    `dit_checkpoint` directly matches a registered unprefixed VFI `WanModel` state_dict
-    (`32`/`36` ch for Wan2.1, `96`/`100` ch for Wan2.2-TI2V-5B).
+    `dit_checkpoint` directly matches a registered unprefixed `WanModel` state_dict
+    (`16`/`32`/`36` ch for Wan2.1, `48`/`96`/`100` ch for Wan2.2-TI2V-5B).
     """
     candidate_keys = (
         "patch_embedding.weight",
@@ -1076,7 +1237,7 @@ def detect_vfi_checkpoint_in_dim(
         for k in candidate_keys:
             if k in kd:
                 ch = int(list(kd[k])[1])
-                is_direct = (k == "patch_embedding.weight") and (ch in VFI_SUPPORTED_IN_DIMS)
+                is_direct = (k == "patch_embedding.weight") and (ch in VFI_ALL_SUPPORTED_IN_DIMS)
                 return ch, is_direct
 
     if lora_checkpoint is not None and os.path.isfile(lora_checkpoint):
@@ -1102,10 +1263,13 @@ def _load_sibling_vfi_metadata(
                 try:
                     with open(candidate, "r", encoding="utf-8") as f:
                         data = json.load(f)
-                    if isinstance(data, dict):
-                        return data, candidate
-                except Exception:
-                    continue
+                except Exception as exc:
+                    raise ValueError(f"Corrupted VFI metadata JSON `{candidate}`: {exc}") from exc
+                if not isinstance(data, dict):
+                    raise ValueError(
+                        f"Corrupted VFI metadata JSON `{candidate}`: expected a JSON object, got {type(data).__name__}."
+                    )
+                return data, candidate
     return {}, None
 
 
@@ -1162,20 +1326,56 @@ def resolve_vfi_cond_config(
 
     ckpt_base_in_dim: Optional[int] = None
     ckpt_use_mask: Optional[bool] = None
+    ckpt_is_token_dim: Optional[bool] = None
     if ckpt_in_dim is not None:
         if ckpt_in_dim in VFI_CHANNEL_SPEC_BY_IN_DIM:
             ckpt_base_in_dim, ckpt_use_mask = VFI_CHANNEL_SPEC_BY_IN_DIM[ckpt_in_dim]
+            ckpt_is_token_dim = False
+        elif ckpt_in_dim in VFI_SUPPORTED_BASE_IN_DIMS:
+            ckpt_base_in_dim = int(ckpt_in_dim)
+            ckpt_use_mask = False
+            ckpt_is_token_dim = True
         else:
             raise ValueError(
-                f"Unsupported `patch_embedding` input channels `{ckpt_in_dim}` in checkpoint; expected one of {VFI_SUPPORTED_IN_DIMS}."
+                f"Unsupported `patch_embedding` input channels `{ckpt_in_dim}` in checkpoint; "
+                f"expected one of {VFI_ALL_SUPPORTED_IN_DIMS}."
             )
+
+    meta_base_in_dim: Optional[int] = None
+    if sibling_meta.get("base_in_dim") is not None:
+        raw_mb = int(sibling_meta["base_in_dim"])
+        if raw_mb not in VFI_SUPPORTED_BASE_IN_DIMS:
+            raise ValueError(
+                f"Invalid `base_in_dim={raw_mb}` in `{meta_source}`; expected one of {VFI_SUPPORTED_BASE_IN_DIMS}."
+            )
+        meta_base_in_dim = raw_mb
+    if sibling_meta.get("in_dim") is not None:
+        raw_mi = int(sibling_meta["in_dim"])
+        if raw_mi in VFI_CHANNEL_SPEC_BY_IN_DIM:
+            inferred_from_mi = VFI_CHANNEL_SPEC_BY_IN_DIM[raw_mi][0]
+        elif raw_mi in VFI_SUPPORTED_BASE_IN_DIMS:
+            inferred_from_mi = raw_mi
+        else:
+            raise ValueError(
+                f"Invalid `in_dim={raw_mi}` in `{meta_source}`; expected one of {VFI_ALL_SUPPORTED_IN_DIMS}."
+            )
+        if meta_base_in_dim is not None and inferred_from_mi != meta_base_in_dim:
+            raise ValueError(
+                f"Corrupted metadata in `{meta_source}`: `base_in_dim={meta_base_in_dim}` conflicts with `in_dim={raw_mi}`."
+            )
+        if meta_base_in_dim is None:
+            meta_base_in_dim = inferred_from_mi
+
+    if ckpt_base_in_dim is not None and meta_base_in_dim is not None and ckpt_base_in_dim != meta_base_in_dim:
+        raise ValueError(
+            f"Checkpoint base latent channels (`{ckpt_base_in_dim}` from `{ckpt_in_dim}ch`) conflicts with "
+            f"`base_in_dim={meta_base_in_dim}` in `{meta_source}`."
+        )
 
     if ckpt_base_in_dim is not None:
         base_in_dim = ckpt_base_in_dim
-    elif sibling_meta.get("base_in_dim") in VFI_SUPPORTED_BASE_IN_DIMS:
-        base_in_dim = int(sibling_meta["base_in_dim"])
-    elif sibling_meta.get("in_dim") in VFI_CHANNEL_SPEC_BY_IN_DIM:
-        base_in_dim = VFI_CHANNEL_SPEC_BY_IN_DIM[int(sibling_meta["in_dim"])][0]
+    elif meta_base_in_dim is not None:
+        base_in_dim = meta_base_in_dim
     else:
         base_in_dim = _infer_base_in_dim_from_hints(
             base_dit_path=base_dit_path,
@@ -1183,32 +1383,100 @@ def resolve_vfi_cond_config(
             vae_path=vae_path,
         )
 
-    if vfi_use_mask is None:
-        if ckpt_use_mask is not None:
-            resolved_use_mask = ckpt_use_mask
-        elif "vfi_use_mask" in sibling_meta:
-            resolved_use_mask = bool(sibling_meta["vfi_use_mask"])
-        elif sibling_meta.get("in_dim") in VFI_CHANNEL_SPEC_BY_IN_DIM:
-            resolved_use_mask = VFI_CHANNEL_SPEC_BY_IN_DIM[int(sibling_meta["in_dim"])][1]
-        else:
-            resolved_use_mask = True
-    else:
-        resolved_use_mask = bool(vfi_use_mask)
-        if ckpt_use_mask is not None and resolved_use_mask != ckpt_use_mask:
+    meta_cond_mode = sibling_meta.get("vfi_cond_mode")
+    if meta_cond_mode is not None:
+        meta_cond_mode = str(meta_cond_mode)
+        if meta_cond_mode not in VFI_COND_MODES:
             raise ValueError(
-                f"Checkpoint `patch_embedding` has {ckpt_in_dim} channels (`vfi_use_mask={ckpt_use_mask}`), "
-                f"which conflicts with explicit `vfi_use_mask={resolved_use_mask}`."
+                f"Invalid `vfi_cond_mode='{meta_cond_mode}'` in `{meta_source}`; expected one of {VFI_COND_MODES}."
             )
 
-    in_dim = compute_vfi_in_dim(base_in_dim=base_in_dim, use_mask=resolved_use_mask)
-    backbone_defaults = get_wan_vfi_backbone_defaults(base_in_dim)
+    explicit_cond_mode = None if vfi_cond_mode in (None, "auto") else str(vfi_cond_mode)
+    if explicit_cond_mode is not None and explicit_cond_mode not in VFI_COND_MODES:
+        raise ValueError(f"Unsupported `vfi_cond_mode='{explicit_cond_mode}'`. Expected one of {VFI_COND_MODES}.")
 
-    if vfi_cond_mode in (None, "auto"):
-        resolved_cond_mode = str(sibling_meta.get("vfi_cond_mode", "repeat"))
+    if explicit_cond_mode is not None:
+        resolved_cond_mode = explicit_cond_mode
+    elif meta_cond_mode is not None:
+        resolved_cond_mode = meta_cond_mode
+    elif ckpt_is_token_dim is True:
+        raise ValueError(
+            f"Checkpoint has native base input channels (`{ckpt_in_dim}ch`), which shares the exact structure/model_hash "
+            "with the pretrained base Wan DiT. Refusing to auto-infer `framewise_token` without sibling "
+            f"`{VFI_MODEL_CONFIG_FILENAME}` metadata; pass `--vfi_cond_mode framewise_token` explicitly or provide "
+            f"`{VFI_MODEL_CONFIG_FILENAME}`."
+        )
+    elif ckpt_in_dim is None and lora_checkpoint is not None:
+        raise ValueError(
+            f"Pure LoRA checkpoint `{lora_checkpoint}` contains no `patch_embedding.weight` and has no sibling "
+            f"`{VFI_MODEL_CONFIG_FILENAME}` with `vfi_cond_mode`; refusing to guess VFI conditioning mode. "
+            "Pass `--vfi_cond_mode framewise_token` explicitly or provide `vfi_model_config.json`."
+        )
     else:
-        resolved_cond_mode = str(vfi_cond_mode)
-    if resolved_cond_mode not in VFI_COND_MODES:
-        raise ValueError(f"Unsupported `vfi_cond_mode='{resolved_cond_mode}'`. Expected one of {VFI_COND_MODES}.")
+        resolved_cond_mode = "repeat"
+
+    is_token_mode = is_vfi_token_cond_mode(resolved_cond_mode)
+
+    if ckpt_is_token_dim is True and not is_token_mode:
+        raise ValueError(
+            f"Checkpoint has `{ckpt_in_dim}ch` native input channels, which is incompatible with channel-concat "
+            f"`vfi_cond_mode='{resolved_cond_mode}'` (expected token-concat mode such as `framewise_token`)."
+        )
+    if ckpt_is_token_dim is False and is_token_mode:
+        raise ValueError(
+            f"Checkpoint has `{ckpt_in_dim}ch` channel-concat input channels, which is incompatible with "
+            f"token-concat `vfi_cond_mode='{resolved_cond_mode}'` (expected native `{base_in_dim}ch`)."
+        )
+
+    if explicit_cond_mode is None and meta_cond_mode is not None and sibling_meta.get("in_dim") is not None:
+        meta_in_dim = int(sibling_meta["in_dim"])
+        if is_token_mode and meta_in_dim != base_in_dim:
+            raise ValueError(
+                f"Corrupted metadata in `{meta_source}`: `vfi_cond_mode='{resolved_cond_mode}'` expects "
+                f"`in_dim={base_in_dim}`, but found `in_dim={meta_in_dim}`."
+            )
+        if (not is_token_mode) and meta_in_dim not in VFI_CHANNEL_SPEC_BY_IN_DIM:
+            raise ValueError(
+                f"Corrupted metadata in `{meta_source}`: channel-concat `vfi_cond_mode='{resolved_cond_mode}'` "
+                f"cannot have `in_dim={meta_in_dim}`."
+            )
+
+    if is_token_mode:
+        if vfi_use_mask is True:
+            raise ValueError(
+                f"Token-concat `vfi_cond_mode='{resolved_cond_mode}'` uses native pretrained `{base_in_dim}ch` "
+                "patch_embedding without channel phase mask (`vfi_use_mask=False`); cannot combine with `--vfi_use_mask`."
+            )
+        if explicit_cond_mode is None and sibling_meta.get("vfi_use_mask") is True:
+            raise ValueError(
+                f"Corrupted metadata in `{meta_source}`: `vfi_cond_mode='{resolved_cond_mode}'` cannot have "
+                "`vfi_use_mask=True`."
+            )
+        resolved_use_mask = False
+    else:
+        if vfi_use_mask is None:
+            if ckpt_use_mask is not None:
+                resolved_use_mask = ckpt_use_mask
+            elif "vfi_use_mask" in sibling_meta:
+                resolved_use_mask = bool(sibling_meta["vfi_use_mask"])
+            elif sibling_meta.get("in_dim") in VFI_CHANNEL_SPEC_BY_IN_DIM:
+                resolved_use_mask = VFI_CHANNEL_SPEC_BY_IN_DIM[int(sibling_meta["in_dim"])][1]
+            else:
+                resolved_use_mask = True
+        else:
+            resolved_use_mask = bool(vfi_use_mask)
+            if ckpt_use_mask is not None and resolved_use_mask != ckpt_use_mask:
+                raise ValueError(
+                    f"Checkpoint `patch_embedding` has {ckpt_in_dim} channels (`vfi_use_mask={ckpt_use_mask}`), "
+                    f"which conflicts with explicit `vfi_use_mask={resolved_use_mask}`."
+                )
+
+    in_dim = compute_vfi_in_dim(
+        base_in_dim=base_in_dim,
+        use_mask=resolved_use_mask,
+        vfi_cond_mode=resolved_cond_mode,
+    )
+    backbone_defaults = get_wan_vfi_backbone_defaults(base_in_dim)
 
     if vfi_pre_interp_mode in (None, "auto"):
         resolved_pre_interp = str(sibling_meta.get("vfi_pre_interp_mode", "linear"))

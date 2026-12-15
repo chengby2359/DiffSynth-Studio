@@ -41,10 +41,13 @@ from diffsynth.models.wan_video_vfi import (
     assemble_vfi_condition_y,
     build_vfi_condition_y,
     build_vfi_phase_mask,
+    compute_vfi_cond_frame_indices,
     compute_vfi_in_dim,
+    detect_vfi_checkpoint_in_dim,
     encode_vfi_keyframes_framewise,
     expand_wan_dit_for_vfi,
     infer_vfi_channel_spec,
+    is_vfi_token_cond_mode,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
     pre_interpolate_vfi_pixel,
@@ -56,6 +59,8 @@ from diffsynth.models.wan_video_vfi import (
 from diffsynth.models.wan_video_vae import VideoVAE_, WanVideoVAE
 from diffsynth.pipelines.wan_video import (
     WanVideoPipeline,
+    WanVideoUnit_CfgMerger,
+    WanVideoUnit_ImageEmbedderFused,
     WanVideoUnit_VFIEmbedder,
     WanVideoUnit_VFIShapeInitializer,
     model_fn_wan_video,
@@ -1767,6 +1772,558 @@ def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
     print("  -> Passed!")
 
 
+def test_framewise_token_concat_mode():
+    print("[Test 13] Verifying `framewise_token` (token-concat VFI: aligned 3D RoPE, t_cond=0 hook, B=2->4 CFG, pure LoRA & strict resolver)...")
+    import json
+    from types import SimpleNamespace
+    from safetensors.torch import save_file as st_save_file
+    from diffsynth.diffusion import DiffusionTrainingModule
+    from diffsynth.models.wan_video_dit import sinusoidal_embedding_1d
+
+    # 1) Slot-aligned `compute_vfi_cond_frame_indices` + collision & non-aligned rejection
+    idx_4x = compute_vfi_cond_frame_indices(num_cond_frames=17, target_latent_t=17, vfi_stride=4)
+    assert idx_4x.tolist() == list(range(17)), f"Unexpected 4x indices: {idx_4x.tolist()}"
+    idx_8x = compute_vfi_cond_frame_indices(num_cond_frames=9, target_latent_t=17, vfi_stride=8)
+    assert idx_8x.tolist() == [0, 2, 4, 6, 8, 10, 12, 14, 16], f"Unexpected 8x indices: {idx_8x.tolist()}"
+    idx_2x_via_4x = compute_vfi_cond_frame_indices(num_cond_frames=2, target_latent_t=2, vfi_stride=4)
+    assert idx_2x_via_4x.tolist() == [0, 1]
+    idx_explicit = compute_vfi_cond_frame_indices(
+        num_cond_frames=3, target_latent_t=17, keyframe_positions=[0, 8, 24]
+    )
+    assert idx_explicit.tolist() == [0, 2, 6]
+
+    for bad_kwargs in (
+        {"num_cond_frames": 3, "target_latent_t": 2, "vfi_stride": 2},
+        {"num_cond_frames": 3, "target_latent_t": 3, "vfi_stride": 3},
+        {"num_cond_frames": 3, "target_latent_t": 4, "vfi_stride": 6},
+        {"num_cond_frames": 3, "target_latent_t": 5, "keyframe_positions": [0, 2, 4]},
+        {"num_cond_frames": 3, "target_latent_t": 5, "keyframe_positions": [0, 4, 4]},
+        {"num_cond_frames": 3, "target_latent_t": 5, "keyframe_positions": [0, 8, 4]},
+        {"num_cond_frames": 2, "target_latent_t": 2, "keyframe_positions": [0, 8]},
+    ):
+        try:
+            compute_vfi_cond_frame_indices(**bad_kwargs)
+            raise AssertionError(f"Expected ValueError for {bad_kwargs}")
+        except ValueError:
+            pass
+
+    # 2) `VFIShapeInitializer` & `VFIEmbedder`: no duplicate tail frames, sparse N_low tokens, no `first_frame_latents`
+    shape_unit = WanVideoUnit_VFIShapeInitializer()
+    kf_5 = [Image.fromarray(np.full((32, 32, 3), i * 30, dtype=np.uint8)) for i in range(5)]
+    out_init_8x = shape_unit.process(
+        pipe=None, vfi_video=kf_5, vfi_stride=8, vfi_cond_mode="framewise_token",
+        input_video=None, height=32, width=32, num_frames=None,
+    )
+    assert len(out_init_8x["vfi_video"]) == 5, "Must NOT append duplicate tail frames!"
+    assert out_init_8x["num_frames"] == 33 and out_init_8x["vfi_target_num_frames"] == 33
+
+    for bad_stride in (2, 3, 6):
+        try:
+            shape_unit.process(
+                pipe=None, vfi_video=kf_5[:2], vfi_stride=bad_stride, vfi_cond_mode="framewise_token",
+                input_video=None, height=32, width=32, num_frames=None,
+            )
+            raise AssertionError(f"VFIShapeInitializer must reject non-slot-aligned stride={bad_stride}")
+        except ValueError:
+            pass
+
+    class _DummyFramewiseVAE48:
+        z_dim = 48
+        upsampling_factor = 16
+
+        class _Model:
+            z_dim = 48
+
+            def clear_cache(self):
+                pass
+
+        model = _Model()
+
+        def single_encode(self, frames_bt, device):
+            b_n, _, t, h, w = frames_bt.shape
+            assert t == 1
+            return frames_bt.mean(dim=(1, 3, 4), keepdim=True).expand(b_n, 48, 1, h // 16, w // 16).clone()
+
+    stub_pipe = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    stub_pipe.vae = _DummyFramewiseVAE48()
+    stub_pipe.dit = _make_mini_wan_dit(
+        in_dim=48, out_dim=48, seperated_timestep=True, fuse_vae_embedding_in_latents=True, require_vae_embedding=False
+    )
+    expand_wan_dit_for_vfi(stub_pipe.dit, in_dim=48, base_in_dim=48, vfi_cond_mode="framewise_token")
+    assert stub_pipe.dit.in_dim == 48
+    assert stub_pipe.dit.require_vae_embedding is False
+    assert stub_pipe.dit.fuse_vae_embedding_in_latents is False
+
+    embed_unit = WanVideoUnit_VFIEmbedder()
+    embed_out = embed_unit.process(
+        pipe=stub_pipe, vfi_video=kf_5, vfi_stride=8, vfi_channel_order="latent_first",
+        vfi_cond_mode="framewise_token", vfi_pre_interp_mode="linear", vfi_use_mask=False,
+        vfi_rife_interpolator=None, num_frames=33, height=32, width=32,
+        tiled=False, tile_size=(30, 52), tile_stride=(15, 26),
+    )
+    assert embed_out["y"] is None
+    assert embed_out["vfi_cond_latents"].shape == (1, 48, 5, 2, 2)
+    assert embed_out["vfi_cond_frame_indices"].tolist() == [0, 2, 4, 6, 8]
+    assert "first_frame_latents" not in embed_out
+
+    fused_unit = WanVideoUnit_ImageEmbedderFused()
+    fused_out = fused_unit.process(
+        pipe=stub_pipe, input_image=kf_5[0], latents=torch.zeros(1, 48, 9, 2, 2),
+        height=32, width=32, tiled=False, tile_size=(30, 52), tile_stride=(15, 26),
+    )
+    assert fused_out == {}, "fuse_vae_embedding_in_latents=False must prevent `first_frame_latents` injection!"
+
+    # 3) Direct `DiTBlock[0]` forward_pre_hook verification (t_mod_seq & aligned 3D RoPE) + model_fn == WanModel.forward
+    torch.manual_seed(77)
+    for base_ch, sep_ts in ((16, False), (48, True)):
+        dit_tok = _make_mini_wan_dit(
+            in_dim=base_ch, out_dim=base_ch, seperated_timestep=sep_ts,
+            fuse_vae_embedding_in_latents=False, require_vae_embedding=False,
+        ).eval()
+        expand_wan_dit_for_vfi(dit_tok, in_dim=base_ch, base_in_dim=base_ch, vfi_cond_mode="framewise_token")
+
+        latents = torch.randn(1, base_ch, 5, 4, 4)
+        cond_lat = torch.randn(1, base_ch, 3, 4, 4)
+        cond_idx = torch.tensor([0, 2, 4], dtype=torch.long)
+        context = torch.randn(1, 6, 64)
+        ts = torch.tensor([450.0])
+
+        captured = {}
+
+        def _hook(module, args, kwargs):
+            captured["x"] = args[0].detach().clone()
+            captured["t_mod_pos"] = args[2]
+            captured["freqs"] = args[3].detach().clone()
+            captured["t_mod_seq"] = kwargs.get("t_mod_seq").detach().clone() if kwargs.get("t_mod_seq") is not None else None
+
+        handle = dit_tok.blocks[0].register_forward_pre_hook(_hook, with_kwargs=True)
+        try:
+            with torch.no_grad():
+                out_fn = model_fn_wan_video(
+                    dit=dit_tok, latents=latents, timestep=ts, context=context,
+                    vfi_cond_mode="framewise_token", vfi_cond_latents=cond_lat, vfi_cond_frame_indices=cond_idx,
+                )
+        finally:
+            handle.remove()
+
+        L_tgt = 5 * 2 * 2
+        L_cond = 3 * 2 * 2
+        assert out_fn.shape == latents.shape
+        assert captured["x"].shape == (1, L_tgt + L_cond, dit_tok.dim)
+        assert captured["t_mod_pos"] is None, "DiTBlock must receive 4D `t_mod_seq`, not 3D `t_mod`!"
+        assert captured["t_mod_seq"] is not None and captured["t_mod_seq"].shape == (1, L_tgt + L_cond, 6, dit_tok.dim)
+
+        with torch.no_grad():
+            t_exp_tgt = dit_tok.time_projection(
+                dit_tok.time_embedding(sinusoidal_embedding_1d(dit_tok.freq_dim, ts).to(latents.dtype))
+            ).unflatten(1, (6, dit_tok.dim))
+            t_exp_zero = dit_tok.time_projection(
+                dit_tok.time_embedding(sinusoidal_embedding_1d(dit_tok.freq_dim, torch.zeros_like(ts)).to(latents.dtype))
+            ).unflatten(1, (6, dit_tok.dim))
+        assert torch.allclose(captured["t_mod_seq"][:, :L_tgt], t_exp_tgt.unsqueeze(1).expand(-1, L_tgt, -1, -1), atol=1e-6)
+        assert torch.allclose(captured["t_mod_seq"][:, L_tgt:], t_exp_zero.unsqueeze(1).expand(-1, L_cond, -1, -1), atol=1e-6)
+        assert (t_exp_tgt - t_exp_zero).abs().max().item() > 1e-4, "Target & cond AdaLN modulations must differ for t > 0!"
+
+        # Check aligned 3D RoPE exact equality with target slots [0, 2, 4]
+        freqs_tgt = captured["freqs"][:L_tgt].view(5, 2, 2, -1)
+        freqs_cond = captured["freqs"][L_tgt:].view(3, 2, 2, -1)
+        assert torch.equal(freqs_cond[0], freqs_tgt[0])
+        assert torch.equal(freqs_cond[1], freqs_tgt[2])
+        assert torch.equal(freqs_cond[2], freqs_tgt[4])
+
+        # Verify `WanModel.forward` == `model_fn_wan_video`
+        with torch.no_grad():
+            out_direct = dit_tok(
+                latents, ts, context,
+                vfi_cond_latents=cond_lat, vfi_cond_frame_indices=cond_idx,
+            )
+            assert (out_fn - out_direct).abs().max().item() < 1e-6
+
+            # Conditioning content & RoPE slot sensitivity
+            out_alt_lat = model_fn_wan_video(
+                dit=dit_tok, latents=latents, timestep=ts, context=context,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=torch.randn_like(cond_lat),
+                vfi_cond_frame_indices=cond_idx,
+            )
+            out_alt_idx = model_fn_wan_video(
+                dit=dit_tok, latents=latents, timestep=ts, context=context,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_lat,
+                vfi_cond_frame_indices=torch.tensor([0, 1, 3], dtype=torch.long),
+            )
+            assert (out_fn - out_alt_lat).abs().max().item() > 1e-5
+            assert (out_fn - out_alt_idx).abs().max().item() > 1e-5
+
+    # 4) Fail-fast guards (missing cond/indices, non-None y, first_frame_latents, USP/TeaCache/sliding_window)
+    #    + native Wan2.2 TI2V `fuse_vae_embedding_in_latents=True` untouched path
+    dit_48 = _make_mini_wan_dit(
+        in_dim=48, out_dim=48, seperated_timestep=True, fuse_vae_embedding_in_latents=False, require_vae_embedding=False
+    ).eval()
+    lat_1 = torch.randn(1, 48, 5, 4, 4)
+    cond_1 = torch.randn(1, 48, 5, 4, 4)
+    idx_1 = torch.arange(5, dtype=torch.long)
+    ctx_1 = torch.randn(1, 6, 64)
+    ts_1 = torch.tensor([300.0])
+
+    for bad_call, exc_type in (
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=None, vfi_cond_frame_indices=None), ValueError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=None), ValueError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=None, vfi_cond_frame_indices=idx_1), ValueError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1, y=torch.zeros_like(lat_1)), ValueError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1, first_frame_latents=lat_1[:, :, :1]), ValueError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1, use_unified_sequence_parallel=True), NotImplementedError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1, tea_cache=object()), NotImplementedError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1, sliding_window_size=3, sliding_window_stride=1), NotImplementedError),
+        (dict(vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1, fuse_vae_embedding_in_latents=True), NotImplementedError),
+    ):
+        try:
+            with torch.no_grad():
+                model_fn_wan_video(dit=dit_48, latents=lat_1, timestep=ts_1, context=ctx_1, **bad_call)
+            raise AssertionError(f"Expected {exc_type.__name__} for {bad_call}")
+        except exc_type:
+            pass
+
+    # Verify native Wan2.2 TI2V per-token timestep path (`fuse_vae_embedding_in_latents=True`, no VFI token cond) still works!
+    dit_native_ti2v = _make_mini_wan_dit(
+        in_dim=48, out_dim=48, seperated_timestep=True, fuse_vae_embedding_in_latents=True, require_vae_embedding=False
+    ).eval()
+    with torch.no_grad():
+        out_native = model_fn_wan_video(
+            dit=dit_native_ti2v, latents=lat_1, timestep=ts_1, context=ctx_1, fuse_vae_embedding_in_latents=True
+        )
+    assert out_native.shape == lat_1.shape
+
+    # 5) CFG merge `B=2 -> B=4` numerical equivalence + `cfg_scale=1.0` CFG Merge boundary check
+    torch.manual_seed(123)
+    lat_b2 = torch.randn(2, 48, 5, 4, 4)
+    cond_b2 = torch.randn(2, 48, 3, 4, 4)
+    idx_b2 = torch.tensor([0, 2, 4], dtype=torch.long)
+    ts_b2 = torch.tensor([200.0, 750.0])
+    ctx_posi_b2 = torch.randn(2, 6, 64)
+    ctx_nega_b2 = torch.randn(2, 6, 64)
+    ctx_merged_b4 = torch.cat([ctx_posi_b2, ctx_nega_b2], dim=0)
+
+    with torch.no_grad():
+        out_posi = model_fn_wan_video(
+            dit=dit_48, latents=lat_b2, timestep=ts_b2, context=ctx_posi_b2,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_b2, vfi_cond_frame_indices=idx_b2,
+        )
+        out_nega = model_fn_wan_video(
+            dit=dit_48, latents=lat_b2, timestep=ts_b2, context=ctx_nega_b2,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_b2, vfi_cond_frame_indices=idx_b2,
+        )
+        out_merged = model_fn_wan_video(
+            dit=dit_48, latents=lat_b2, timestep=ts_b2, context=ctx_merged_b4,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_b2, vfi_cond_frame_indices=idx_b2,
+        )
+    assert out_merged.shape == (4, 48, 5, 4, 4)
+    assert (out_merged - torch.cat([out_posi, out_nega], dim=0)).abs().max().item() < 1e-5
+
+    # `WanVideoUnit_CfgMerger` boundary: `cfg_scale=5.0` merges `vfi_cond_latents`, `cfg_scale=1.0` keeps batch unchanged
+    merger = WanVideoUnit_CfgMerger()
+    sh_cfg5, pos_cfg5, neg_cfg5 = merger.process(
+        None,
+        inputs_shared={"cfg_merge": True, "cfg_scale": 5.0, "vfi_cond_latents": cond_b2},
+        inputs_posi={"context": ctx_posi_b2},
+        inputs_nega={"context": ctx_nega_b2},
+    )
+    assert sh_cfg5["context"].shape == (4, 6, 64)
+    assert sh_cfg5["vfi_cond_latents"].shape == (4, 48, 3, 4, 4)
+    assert pos_cfg5 == {} and neg_cfg5 == {}
+
+    sh_cfg1, pos_cfg1, neg_cfg1 = merger.process(
+        None,
+        inputs_shared={"cfg_merge": True, "cfg_scale": 1.0, "vfi_cond_latents": cond_b2},
+        inputs_posi={"context": ctx_posi_b2},
+        inputs_nega={"context": ctx_posi_b2},
+    )
+    assert "context" not in sh_cfg1 and pos_cfg1["context"].shape == (2, 6, 64)
+    assert sh_cfg1["vfi_cond_latents"].shape == (2, 48, 3, 4, 4), "cfg_scale=1.0 must NOT double vfi_cond_latents!"
+    with torch.no_grad():
+        out_cfg1_merged_flag = model_fn_wan_video(
+            dit=dit_48, latents=lat_b2, timestep=ts_b2,
+            vfi_cond_mode="framewise_token", vfi_cond_frame_indices=idx_b2,
+            **sh_cfg1, **pos_cfg1,
+        )
+    assert out_cfg1_merged_flag.shape == (2, 48, 5, 4, 4)
+    assert (out_cfg1_merged_flag - out_posi).abs().max().item() < 1e-6
+
+    # 6) Full & pure LoRA `FlowMatchSFTLoss` + frame-0 noise/loss supervision check + decoupled LoRA resume/reload
+    pipe_full = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_full.scheduler.set_timesteps(1000, training=True)
+    pipe_full.dit = copy.deepcopy(dit_48).train()
+    pipe_full.dit.requires_grad_(True)
+
+    inp_lat = torch.randn(1, 48, 5, 4, 4)
+    train_inputs = {
+        "input_latents": inp_lat,
+        "vfi_cond_mode": "framewise_token",
+        "vfi_cond_latents": cond_1,
+        "vfi_cond_frame_indices": idx_1,
+        "context": ctx_1,
+        "use_gradient_checkpointing": True,
+        "use_gradient_checkpointing_offload": False,
+    }
+    assert "first_frame_latents" not in train_inputs
+    # Prove frame 0 participates in FlowMatchSFTLoss (perturbing frame 0 with identical seed MUST change loss)
+    torch.manual_seed(999)
+    loss_a = FlowMatchSFTLoss(pipe_full, **copy.deepcopy(train_inputs))
+    inp_lat_f0 = inp_lat.clone()
+    inp_lat_f0[:, :, 0:1] += 2.0
+    train_inputs_f0 = dict(train_inputs, input_latents=inp_lat_f0)
+    torch.manual_seed(999)
+    loss_b = FlowMatchSFTLoss(pipe_full, **copy.deepcopy(train_inputs_f0))
+    assert abs(loss_a.item() - loss_b.item()) > 1e-4, "Target frame 0 MUST participate in FlowMatchSFTLoss!"
+
+    opt_full = torch.optim.AdamW(pipe_full.dit.parameters(), lr=1e-3)
+    loss_full = FlowMatchSFTLoss(pipe_full, **copy.deepcopy(train_inputs))
+    assert torch.isfinite(loss_full).item()
+    loss_full.backward()
+    assert pipe_full.dit.patch_embedding.weight.grad.abs().sum().item() > 0.0
+    assert pipe_full.dit.time_embedding[0].weight.grad.abs().sum().item() > 0.0
+    assert pipe_full.dit.time_projection[1].weight.grad.abs().sum().item() > 0.0
+    assert pipe_full.dit.head.head.weight.grad.abs().sum().item() > 0.0
+    opt_full.step()
+
+    # Pure LoRA on 48ch `framewise_token` (patch_embedding stays frozen; decoupled LoRA export + reload)
+    tm = DiffusionTrainingModule()
+    pipe_lora = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_lora.scheduler.set_timesteps(1000, training=True)
+    pipe_lora.dit = copy.deepcopy(dit_48)
+    tm.pipe = pipe_lora
+    tm.switch_pipe_to_training_mode(
+        pipe_lora,
+        trainable_models=None,
+        lora_base_model="dit",
+        lora_target_modules="q,k,v,o,ffn.0,ffn.2",
+        lora_rank=4,
+    )
+    assert not pipe_lora.dit.patch_embedding.weight.requires_grad, "Pure LoRA `framewise_token` keeps patch_embedding frozen!"
+    opt_lora = torch.optim.AdamW(tm.trainable_modules(), lr=1e-3)
+    loss_lora = FlowMatchSFTLoss(pipe_lora, **copy.deepcopy(train_inputs))
+    loss_lora.backward()
+    assert pipe_lora.dit.patch_embedding.weight.grad is None
+    opt_lora.step()
+
+    exported_lora_sd = tm.export_trainable_state_dict(tm.state_dict(), remove_prefix="pipe.dit.")
+    assert "patch_embedding.weight" not in exported_lora_sd, "Pure LoRA export should not contain frozen patch_embedding!"
+    assert any("lora_A" in k for k in exported_lora_sd)
+
+    # Reload pure LoRA for inference via `load_vfi_lora_and_patch_embedding`
+    pipe_reload = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_reload.dit = copy.deepcopy(dit_48)
+    load_vfi_lora_and_patch_embedding(
+        pipe_reload, checkpoint=exported_lora_sd, alpha=1.0,
+        vfi_cond_mode="framewise_token", verbose=0,
+    )
+    assert pipe_reload.dit.in_dim == 48 and pipe_reload.dit.require_vae_embedding is False
+    pipe_lora.dit.eval()
+    pipe_reload.dit.eval()
+    with torch.no_grad():
+        out_lora_trained = model_fn_wan_video(
+            dit=pipe_lora.dit, latents=lat_1, timestep=ts_1, context=ctx_1,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1,
+        )
+        out_lora_reloaded = model_fn_wan_video(
+            dit=pipe_reload.dit, latents=lat_1, timestep=ts_1, context=ctx_1,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1,
+        )
+    assert (out_lora_trained - out_lora_reloaded).abs().max().item() < 1e-5
+
+    # Verify decoupled LoRA resume (`WanVFITrainingModule._load_lora_and_patch_checkpoint`) works with pure LoRA
+    from train_vfi import WanVFITrainingModule
+    pipe_resume = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_resume.dit = copy.deepcopy(dit_48)
+    resume_tm = WanVFITrainingModule.__new__(WanVFITrainingModule)
+    torch.nn.Module.__init__(resume_tm)
+    resume_tm.pipe = pipe_resume
+    resume_tm.switch_pipe_to_training_mode(
+        pipe_resume, trainable_models=None, lora_base_model="dit",
+        lora_target_modules="q,k,v,o,ffn.0,ffn.2", lora_rank=4,
+    )
+    resume_tm._load_lora_and_patch_checkpoint(exported_lora_sd)
+    pipe_resume.dit.eval()
+    with torch.no_grad():
+        out_lora_resumed = model_fn_wan_video(
+            dit=pipe_resume.dit, latents=lat_1, timestep=ts_1, context=ctx_1,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_1, vfi_cond_frame_indices=idx_1,
+        )
+    assert (out_lora_trained - out_lora_resumed).abs().max().item() < 1e-5
+
+    # 7) Strict config resolver: 48ch/16ch no-auto-infer without metadata, pure LoRA with/without metadata, corrupted metadata
+    with tempfile.TemporaryDirectory() as tmp:
+        # 7a) 48ch Full ckpt WITHOUT vfi_model_config.json -> auto MUST raise ValueError; explicit succeeds
+        dir_no_meta = os.path.join(tmp, "no_meta_48")
+        os.makedirs(dir_no_meta, exist_ok=True)
+        ckpt_48 = os.path.join(dir_no_meta, "step-40.safetensors")
+        st_save_file({"patch_embedding.weight": torch.zeros(3072, 48, 1, 2, 2)}, ckpt_48)
+        ch, is_direct = detect_vfi_checkpoint_in_dim(dit_checkpoint=ckpt_48)
+        assert ch == 48 and is_direct is True
+
+        try:
+            resolve_vfi_cond_config(dit_checkpoint=ckpt_48, vfi_cond_mode="auto")
+            raise AssertionError("48ch ckpt without metadata MUST NOT auto-infer framewise_token!")
+        except ValueError:
+            pass
+
+        cfg_exp = resolve_vfi_cond_config(dit_checkpoint=ckpt_48, vfi_cond_mode="framewise_token")
+        assert cfg_exp["base_in_dim"] == 48 and cfg_exp["in_dim"] == 48
+        assert cfg_exp["vfi_use_mask"] is False and cfg_exp["spatial_divisor"] == 32
+        assert cfg_exp["is_direct_vfi_ckpt"] is True
+
+        # Reject explicit channel-concat mode or explicit use_mask=True on 48ch ckpt
+        for bad_kw in (
+            dict(dit_checkpoint=ckpt_48, vfi_cond_mode="framewise"),
+            dict(dit_checkpoint=ckpt_48, vfi_cond_mode="framewise_token", vfi_use_mask=True),
+        ):
+            try:
+                resolve_vfi_cond_config(**bad_kw)
+                raise AssertionError(f"Expected ValueError for {bad_kw}")
+            except ValueError:
+                pass
+
+        # 7b) 48ch Full ckpt WITH valid vfi_model_config.json -> auto resolves cleanly
+        dir_with_meta = os.path.join(tmp, "with_meta_48")
+        os.makedirs(dir_with_meta, exist_ok=True)
+        ckpt_48_m = os.path.join(dir_with_meta, "step-40.safetensors")
+        st_save_file({"patch_embedding.weight": torch.zeros(3072, 48, 1, 2, 2)}, ckpt_48_m)
+        cfg_path = save_vfi_model_config(
+            dir_with_meta, vfi_cond_mode="framewise_token", vfi_use_mask=True, base_in_dim=48
+        )
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            saved_json = json.load(f)
+        assert saved_json["in_dim"] == 48 and saved_json["vfi_use_mask"] is False
+        assert saved_json["vfi_token_use_mask"] is False and saved_json["vfi_token_use_stream_emb"] is False
+
+        cfg_auto = resolve_vfi_cond_config(dit_checkpoint=ckpt_48_m, vfi_cond_mode="auto")
+        assert cfg_auto["vfi_cond_mode"] == "framewise_token" and cfg_auto["in_dim"] == 48 and cfg_auto["vfi_use_mask"] is False
+
+        # 7c) Pure LoRA (no patch_embedding.weight) WITH & WITHOUT vfi_model_config.json
+        dir_lora_nometa = os.path.join(tmp, "lora_no_meta")
+        os.makedirs(dir_lora_nometa, exist_ok=True)
+        lora_pure = os.path.join(dir_lora_nometa, "step-40.safetensors")
+        st_save_file({"blocks.0.self_attn.q.lora_A.default.weight": torch.zeros(4, 3072)}, lora_pure)
+        try:
+            resolve_vfi_cond_config(lora_checkpoint=lora_pure, vfi_cond_mode="auto")
+            raise AssertionError("Pure LoRA without metadata MUST NOT guess vfi_cond_mode in auto mode!")
+        except ValueError:
+            pass
+        cfg_lora_exp = resolve_vfi_cond_config(
+            lora_checkpoint=lora_pure, vfi_cond_mode="framewise_token", vae_path="/models/Wan2.2_VAE.pth"
+        )
+        assert cfg_lora_exp["base_in_dim"] == 48 and cfg_lora_exp["in_dim"] == 48 and cfg_lora_exp["vfi_use_mask"] is False
+
+        dir_lora_meta = os.path.join(tmp, "lora_with_meta")
+        os.makedirs(dir_lora_meta, exist_ok=True)
+        lora_pure_m = os.path.join(dir_lora_meta, "step-40.safetensors")
+        st_save_file({"blocks.0.self_attn.q.lora_A.default.weight": torch.zeros(4, 3072)}, lora_pure_m)
+        save_vfi_model_config(dir_lora_meta, vfi_cond_mode="framewise_token", base_in_dim=48)
+        cfg_lora_auto = resolve_vfi_cond_config(lora_checkpoint=lora_pure_m, vfi_cond_mode="auto")
+        assert cfg_lora_auto["base_in_dim"] == 48 and cfg_lora_auto["in_dim"] == 48
+        assert cfg_lora_auto["vfi_cond_mode"] == "framewise_token"
+
+        # 7d) Corrupted / contradictory metadata MUST Fail-Fast
+        corrupt_cases = [
+            ("bad_json", "{not valid json", 48),
+            ("mask_true", json.dumps({"base_in_dim": 48, "in_dim": 48, "vfi_cond_mode": "framewise_token", "vfi_use_mask": True}), 48),
+            ("mode_repeat_on_48", json.dumps({"base_in_dim": 48, "in_dim": 48, "vfi_cond_mode": "repeat", "vfi_use_mask": False}), 48),
+            ("base_vs_indim_conflict", json.dumps({"base_in_dim": 48, "in_dim": 36, "vfi_cond_mode": "framewise", "vfi_use_mask": True}), 48),
+            ("token_mode_on_100ch", json.dumps({"base_in_dim": 48, "in_dim": 48, "vfi_cond_mode": "framewise_token", "vfi_use_mask": False}), 100),
+            ("invalid_mode_name", json.dumps({"base_in_dim": 48, "in_dim": 48, "vfi_cond_mode": "nonexistent_mode", "vfi_use_mask": False}), 48),
+        ]
+        for case_name, raw_text, ckpt_ch in corrupt_cases:
+            cdir = os.path.join(tmp, f"corrupt_{case_name}")
+            os.makedirs(cdir, exist_ok=True)
+            cckpt = os.path.join(cdir, "step-10.safetensors")
+            st_save_file({"patch_embedding.weight": torch.zeros(3072, ckpt_ch, 1, 2, 2)}, cckpt)
+            with open(os.path.join(cdir, "vfi_model_config.json"), "w", encoding="utf-8") as f:
+                f.write(raw_text)
+            try:
+                resolve_vfi_cond_config(dit_checkpoint=cckpt, vfi_cond_mode="auto")
+                raise AssertionError(f"Expected ValueError for corrupted metadata case `{case_name}`")
+            except ValueError:
+                pass
+
+        # 8) Verify `launch_vfi_training_task` with `--log_train_stats` writes `train_stats_summary.json`
+        import accelerate
+
+        class _TinyDataset(torch.utils.data.Dataset):
+            load_from_cache = False
+            sampling_weights = None
+
+            def __len__(self):
+                return 8
+
+            def __getitem__(self, idx):
+                return {"x": torch.ones(4)}
+
+        class _TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(4))
+
+            def trainable_modules(self):
+                return self.parameters()
+
+            def forward(self, data, inputs=None):
+                return ((self.w - 0.5) ** 2).mean()
+
+        class _TinyLogger:
+            def __init__(self, out_dir):
+                self.out_dir = out_dir
+                self.num_steps = 0
+
+            def save_model(self, accelerator, model, file_name):
+                p = os.path.join(self.out_dir, file_name)
+                os.makedirs(self.out_dir, exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(b"ok")
+
+            def on_step_end(self, accelerator, model, save_steps, loss=None):
+                self.num_steps += 1
+                if save_steps is not None and self.num_steps % save_steps == 0:
+                    self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
+
+            def on_epoch_end(self, accelerator, model, epoch_id):
+                self.save_model(accelerator, model, f"epoch-{epoch_id}.safetensors")
+
+            def on_training_end(self, accelerator, model, save_steps):
+                if save_steps is not None and self.num_steps % save_steps != 0:
+                    self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
+
+        smoke_out = os.path.join(tmp, "smoke_stats")
+        os.makedirs(smoke_out, exist_ok=True)
+        smoke_acc = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        smoke_args = SimpleNamespace(
+            output_path=smoke_out,
+            gradient_accumulation_steps=2,
+            num_epochs=2,
+            max_train_steps=2,
+            save_steps=4,
+            learning_rate=1e-2,
+            weight_decay=0.0,
+            warm_up_steps=1,
+            customized_optimizer=None,
+            dataset_num_workers=0,
+            enable_model_cpu_offload=False,
+            enable_optimizer_cpu_offload=False,
+            cpu_offload_split_threshold=None,
+            use_manifest_weights=False,
+            log_train_stats=True,
+        )
+        launch_vfi_training_task(smoke_acc, _TinyDataset(), _TinyModel(), _TinyLogger(smoke_out), smoke_args)
+        stats_file = os.path.join(smoke_out, "train_stats_summary.json")
+        assert os.path.isfile(stats_file), "Expected `train_stats_summary.json` when `--log_train_stats` is set!"
+        with open(stats_file, "r", encoding="utf-8") as f:
+            st_data = json.load(f)
+        assert st_data["completed_updates"] == 2
+        assert st_data["logger_micro_steps"] == 4
+        assert st_data["all_ranks_finite"] is True
+        assert st_data["per_rank_nonfinite_micro_steps"] == [0]
+        assert len(st_data["update_durations_s"]) == 2
+        assert resolve_final_checkpoint_path(smoke_out, expected_max_train_steps=2) == os.path.join(smoke_out, "step-4.safetensors")
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -1780,4 +2337,5 @@ if __name__ == "__main__":
     test_passthrough_video_io_no_cfr_duplicates()
     test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe()
     test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing()
-    print("\nAll VFI 480p (Wan2.1 36/32ch & Wan2.2-TI2V-5B 100/96ch), condition modes & multi-GPU tests passed!")
+    test_framewise_token_concat_mode()
+    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/channel condition modes & multi-GPU tests passed!")

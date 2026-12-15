@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sys
+import time
 import warnings
 from typing import Optional
 
@@ -48,6 +49,7 @@ from diffsynth.models.wan_video_vfi import (
     expand_wan_dit_for_vfi,
     extract_patch_embedding_state_dict,
     infer_wan_dit_base_in_dim,
+    is_vfi_token_cond_mode,
     load_cached_prompt_context,
     save_cached_prompt_context,
     save_vfi_model_config,
@@ -543,16 +545,29 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             redirect_common_files=False,
         )
 
-        # 1. Expand Wan DiT patch_embedding from base_in_dim (16 for Wan2.1, 48 for Wan2.2-TI2V-5B)
-        #    to 36/32 (Wan2.1) or 100/96 (Wan2.2-TI2V-5B) channels
-        self.vfi_use_mask = bool(vfi_use_mask)
+        # 1. Configure Wan DiT input embedding for VFI:
+        #    - Channel-concat modes: expand `patch_embedding` from base_in_dim (16/48) to 36/32 or 100/96 channels
+        #    - Token-concat mode (`framewise_token`): keep native 16/48-ch pretrained `patch_embedding` untouched
+        if is_vfi_token_cond_mode(vfi_cond_mode):
+            if bool(vfi_use_mask):
+                print(
+                    f"[WanVFITrainingModule] Mode `{vfi_cond_mode}` uses native pretrained `patch_embedding` "
+                    "(no channel phase mask); normalizing `vfi_use_mask=False`."
+                )
+            self.vfi_use_mask = False
+        else:
+            self.vfi_use_mask = bool(vfi_use_mask)
         if self.pipe.dit is not None:
             self.vfi_base_in_dim = infer_wan_dit_base_in_dim(self.pipe.dit)
         elif self.pipe.vae is not None:
             self.vfi_base_in_dim = int(getattr(self.pipe.vae, "z_dim", 16))
         else:
             self.vfi_base_in_dim = 16
-        self.vfi_in_dim = compute_vfi_in_dim(base_in_dim=self.vfi_base_in_dim, use_mask=self.vfi_use_mask)
+        self.vfi_in_dim = compute_vfi_in_dim(
+            base_in_dim=self.vfi_base_in_dim,
+            use_mask=self.vfi_use_mask,
+            vfi_cond_mode=vfi_cond_mode,
+        )
         if not task.endswith(":train"):
             if self.pipe.vae is None:
                 raise RuntimeError(
@@ -563,7 +578,12 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                 self.pipe.vae, expected_base_in_dim=self.vfi_base_in_dim, vfi_in_dim=self.vfi_in_dim
             )
         if self.pipe.dit is not None:
-            expand_wan_dit_for_vfi(self.pipe.dit, in_dim=self.vfi_in_dim, base_in_dim=self.vfi_base_in_dim)
+            expand_wan_dit_for_vfi(
+                self.pipe.dit,
+                in_dim=self.vfi_in_dim,
+                base_in_dim=self.vfi_base_in_dim,
+                vfi_cond_mode=vfi_cond_mode,
+            )
 
         # Optional frozen RIFE pre-interpolator (kept as plain Python object off nn.Module tree)
         if vfi_rife_interpolator is not None:
@@ -622,13 +642,14 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             task=task,
         )
         if lora_base_model == "dit" and not task.endswith(":data_process") and self.pipe.dit is not None:
-            # Critical for zero-initialized 16->36/32 channel expansion: patch_embedding MUST be trainable
-            self.pipe.dit.patch_embedding.requires_grad_(True)
-            for p in self.pipe.dit.patch_embedding.parameters():
-                p.data = p.data.to(self.pipe.torch_dtype)
-            print(
-                f"[WanVFITrainingModule] Unfroze `dit.patch_embedding` alongside LoRA adapters so all {self.vfi_in_dim} input channels receive gradients."
-            )
+            if self.vfi_in_dim != self.vfi_base_in_dim:
+                # Critical for zero-initialized channel expansion: patch_embedding MUST be trainable
+                self.pipe.dit.patch_embedding.requires_grad_(True)
+                for p in self.pipe.dit.patch_embedding.parameters():
+                    p.data = p.data.to(self.pipe.torch_dtype)
+                print(
+                    f"[WanVFITrainingModule] Unfroze `dit.patch_embedding` alongside LoRA adapters so all {self.vfi_in_dim} input channels receive gradients."
+                )
             if lora_checkpoint is not None:
                 self._load_lora_and_patch_checkpoint(lora_checkpoint)
 
@@ -665,6 +686,7 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         }
 
     def _load_lora_and_patch_checkpoint(self, lora_checkpoint):
+        ckpt_label = lora_checkpoint if isinstance(lora_checkpoint, str) else "<in-memory state_dict>"
         raw_sd = load_state_dict(lora_checkpoint) if isinstance(lora_checkpoint, str) else lora_checkpoint
         patch_sd = extract_patch_embedding_state_dict(raw_sd)
         if len(patch_sd) > 0:
@@ -678,13 +700,13 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                 for k, v in patch_sd.items()
             }
             target_conv.load_state_dict(patch_sd, strict=False)
-            print(f"[WanVFITrainingModule] Restored `patch_embedding` from `{lora_checkpoint}`.")
+            print(f"[WanVFITrainingModule] Restored `patch_embedding` from `{ckpt_label}`.")
 
         lora_loader = self.pipe.lora_loader(torch_dtype=self.pipe.torch_dtype, device=self.pipe.device)
         lora_sd = lora_loader.convert_state_dict(raw_sd)
         lora_sd = self.mapping_lora_state_dict(lora_sd)
         load_result = self.pipe.dit.load_state_dict(lora_sd, strict=False)
-        print(f"[WanVFITrainingModule] Loaded {len(lora_sd)} LoRA tensors from `{lora_checkpoint}`.")
+        print(f"[WanVFITrainingModule] Loaded {len(lora_sd)} LoRA tensors from `{ckpt_label}`.")
         if len(load_result[1]) > 0:
             print(f"Warning: unexpected LoRA keys: {load_result[1]}")
 
@@ -733,6 +755,16 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         inputs = self.transfer_data_to_device(inputs, self.pipe.device, self.pipe.torch_dtype)
         for unit in self.pipe.units:
             inputs = self.pipe.unit_runner(unit, self.pipe, *inputs)
+        if isinstance(inputs, (tuple, list)) and len(inputs) > 0 and isinstance(inputs[0], dict):
+            inputs_shared = inputs[0]
+            inputs_shared.setdefault("vfi_cond_mode", self.vfi_cond_mode)
+            if is_vfi_token_cond_mode(self.vfi_cond_mode):
+                if inputs_shared.get("first_frame_latents") is not None:
+                    raise ValueError(
+                        "Token-concat VFI (`framewise_token`) must not contain `first_frame_latents`; "
+                        "all target latent frames must be noised and supervised in FlowMatchSFTLoss."
+                    )
+                inputs_shared.pop("first_frame_latents", None)
         loss = self.task_to_loss[self.task](self.pipe, *inputs)
         return loss
 
@@ -772,7 +804,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             )
 
     use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
-    if args.max_train_steps is None and not use_weights:
+    log_train_stats = bool(getattr(args, "log_train_stats", False))
+    if args.max_train_steps is None and not use_weights and not log_train_stats:
         res = launch_training_task(accelerator, dataset, model, model_logger, args=args)
         accelerator.wait_for_everyone()
         if accelerator.is_main_process and model_logger.num_steps > 0:
@@ -866,21 +899,105 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     completed_updates = 0
     stopped_early = False
     last_saved_name: Optional[str] = None
+
+    def _sync_device(dev):
+        if torch.cuda.is_available() and getattr(dev, "type", str(dev)) == "cuda":
+            torch.cuda.synchronize(dev)
+
+    def _query_peak_vram_gib(dev) -> tuple[float, float]:
+        if torch.cuda.is_available() and getattr(dev, "type", str(dev)) == "cuda":
+            alloc = float(torch.cuda.max_memory_allocated(dev)) / (1024.0 ** 3)
+            res = float(torch.cuda.max_memory_reserved(dev)) / (1024.0 ** 3)
+            return alloc, res
+        return 0.0, 0.0
+
+    if log_train_stats and torch.cuda.is_available() and getattr(accelerator.device, "type", "") == "cuda":
+        torch.cuda.reset_peak_memory_stats(accelerator.device)
+
+    update_durations_s: list[float] = []
+    update_mean_losses: list[float] = []
+    nonfinite_micro_steps_local = 0
+    total_micro_steps_local = 0
+    update_window_all_finite_local = True
+    update_loss_accum = 0.0
+    update_micro_count = 0
+    t_update_start: Optional[float] = None
+
     for epoch_id in range(args.num_epochs):
         for data in tqdm(dataloader, desc=f"Epoch {epoch_id}", disable=not accelerator.is_local_main_process):
+            if log_train_stats and update_micro_count == 0:
+                _sync_device(accelerator.device)
+                t_update_start = time.perf_counter()
             with accelerator.accumulate(model):
                 loss = model({}, inputs=data) if dataset.load_from_cache else model(data)
+                loss_val = float(loss.detach().float().item())
+                total_micro_steps_local += 1
+                if not math.isfinite(loss_val):
+                    nonfinite_micro_steps_local += 1
+                    update_window_all_finite_local = False
+                update_loss_accum += loss_val
+                update_micro_count += 1
+
                 accelerator.backward(loss)
                 if args.enable_model_cpu_offload:
                     offload_manager.after_backward()
                 optimizer.step()
+                step_did_update = False
                 if accelerator.sync_gradients and not getattr(optimizer, "step_was_skipped", False):
                     scheduler.step()
                     completed_updates += 1
+                    step_did_update = True
                 optimizer.zero_grad()
                 model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
                 if args.save_steps is not None and model_logger.num_steps % args.save_steps == 0:
                     last_saved_name = f"step-{model_logger.num_steps}.safetensors"
+
+                if log_train_stats and accelerator.sync_gradients:
+                    _sync_device(accelerator.device)
+                    upd_s = (time.perf_counter() - t_update_start) if t_update_start is not None else 0.0
+                    alloc_gib, res_gib = _query_peak_vram_gib(accelerator.device)
+                    mean_loss_local = update_loss_accum / max(1, update_micro_count)
+                    rank_vec = torch.tensor(
+                        [
+                            [
+                                1.0 if update_window_all_finite_local else 0.0,
+                                float(nonfinite_micro_steps_local),
+                                alloc_gib,
+                                res_gib,
+                                upd_s,
+                                mean_loss_local if math.isfinite(mean_loss_local) else float("nan"),
+                            ]
+                        ],
+                        device=accelerator.device,
+                        dtype=torch.float64,
+                    )
+                    gathered = accelerator.gather(rank_vec).detach().cpu()
+                    if step_did_update:
+                        max_upd_s = float(gathered[:, 4].max().item())
+                        update_durations_s.append(max_upd_s)
+                        update_mean_losses.append(float(gathered[:, 5].mean().item()))
+                    if accelerator.is_main_process:
+                        n_ranks = int(gathered.shape[0])
+                        finite_flags = gathered[:, 0] > 0.5
+                        bad_ranks = int((~finite_flags).sum().item())
+                        max_alloc = float(gathered[:, 2].max().item())
+                        max_res = float(gathered[:, 3].max().item())
+                        max_u_s = float(gathered[:, 4].max().item())
+                        mean_u_s = float(gathered[:, 4].mean().item())
+                        mean_l = float(gathered[:, 5].mean().item())
+                        target_str = str(args.max_train_steps) if args.max_train_steps is not None else "?"
+                        print(
+                            f"[VFI Train Stats] update={completed_updates}/{target_str} | "
+                            f"micro_step={model_logger.num_steps} | loss={mean_l:.5f} | "
+                            f"update_s={max_u_s:.3f}s (rank_mean={mean_u_s:.3f}s) | "
+                            f"peak_vram={max_alloc:.2f}GiB (reserved={max_res:.2f}GiB) | "
+                            f"all_ranks_finite={bad_ranks == 0} (bad_ranks={bad_ranks}/{n_ranks})",
+                            flush=True,
+                        )
+                    update_window_all_finite_local = True
+                    update_loss_accum = 0.0
+                    update_micro_count = 0
+                    t_update_start = None
             if args.max_train_steps is not None and completed_updates >= args.max_train_steps:
                 stopped_early = True
                 break
@@ -889,6 +1006,52 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         if args.save_steps is None:
             model_logger.on_epoch_end(accelerator, model, epoch_id)
             last_saved_name = f"epoch-{epoch_id}.safetensors"
+
+    if log_train_stats:
+        _sync_device(accelerator.device)
+        alloc_gib, res_gib = _query_peak_vram_gib(accelerator.device)
+        final_vec = torch.tensor(
+            [[float(nonfinite_micro_steps_local), float(total_micro_steps_local), alloc_gib, res_gib]],
+            device=accelerator.device,
+            dtype=torch.float64,
+        )
+        final_gathered = accelerator.gather(final_vec).detach().cpu()
+        if accelerator.is_main_process:
+            per_rank_nonfinite = [int(x) for x in final_gathered[:, 0].tolist()]
+            per_rank_micro = [int(x) for x in final_gathered[:, 1].tolist()]
+            per_rank_alloc = [round(float(x), 4) for x in final_gathered[:, 2].tolist()]
+            per_rank_res = [round(float(x), 4) for x in final_gathered[:, 3].tolist()]
+            steady_durs = update_durations_s[1:] if len(update_durations_s) > 1 else update_durations_s
+            summary = {
+                "world_size": int(final_gathered.shape[0]),
+                "completed_updates": int(completed_updates),
+                "logger_micro_steps": int(model_logger.num_steps),
+                "gradient_accumulation_steps": int(effective_grad_accum),
+                "all_ranks_finite": all(c == 0 for c in per_rank_nonfinite),
+                "per_rank_nonfinite_micro_steps": per_rank_nonfinite,
+                "per_rank_total_micro_steps": per_rank_micro,
+                "max_peak_vram_allocated_gib": round(float(final_gathered[:, 2].max().item()), 4),
+                "max_peak_vram_reserved_gib": round(float(final_gathered[:, 3].max().item()), 4),
+                "per_rank_peak_vram_allocated_gib": per_rank_alloc,
+                "per_rank_peak_vram_reserved_gib": per_rank_res,
+                "mean_update_s_all": round(float(sum(update_durations_s) / len(update_durations_s)), 4) if update_durations_s else None,
+                "mean_update_s_steady": round(float(sum(steady_durs) / len(steady_durs)), 4) if steady_durs else None,
+                "update_durations_s": [round(float(x), 4) for x in update_durations_s],
+            }
+            stats_path = os.path.join(os.path.abspath(args.output_path), "train_stats_summary.json")
+            os.makedirs(os.path.dirname(stats_path), exist_ok=True)
+            tmp_stats = f"{stats_path}.tmp.{os.getpid()}"
+            with open(tmp_stats, "w", encoding="utf-8") as f:
+                json.dump(summary, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_stats, stats_path)
+            print(
+                f"[VFI Train Stats Summary] updates={completed_updates} | "
+                f"mean_update_s(steady)={summary['mean_update_s_steady']}s | "
+                f"max_peak_vram={summary['max_peak_vram_allocated_gib']:.2f}GiB "
+                f"(reserved={summary['max_peak_vram_reserved_gib']:.2f}GiB) | "
+                f"all_ranks_finite={summary['all_ranks_finite']} | saved `{stats_path}`",
+                flush=True,
+            )
 
     if args.save_steps is None:
         if model_logger.num_steps > 0 and (stopped_early or last_saved_name is None):
@@ -943,9 +1106,9 @@ def wan_vfi_parser():
     # VFI & OpenVidHD arguments
     parser.add_argument("--vfi_stride", type=int, default=4, help="Temporal subsampling stride for low-FPS keyframes (default: 4 -> 65f GT / 17f input).")
     parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first", help="Channel order inside 20-ch `y`: `latent_first` (default, [z_cond(16), mask(4)]) or `mask_first` ([mask(4), z_cond(16)]).")
-    parser.add_argument("--vfi_cond_mode", choices=list(VFI_COND_MODES), default="repeat", help="Condition encoding mode: `repeat` (Baseline v1: 3D VAE -> repeat_interleave), `pre_interp` (17->65 pixel pre-interpolation -> 3D VAE), or `framewise` (batched per-keyframe T=1 VAE encoding).")
+    parser.add_argument("--vfi_cond_mode", choices=list(VFI_COND_MODES), default="repeat", help="Condition encoding mode: `repeat` (Baseline v1: 3D VAE -> repeat_interleave), `pre_interp` (17->65 pixel pre-interpolation -> 3D VAE), `framewise` (batched per-keyframe T=1 VAE encoding + channel concat), or `framewise_token` (per-keyframe T=1 VAE encoding + token-dimension concat with aligned 3D RoPE and t_cond=0).")
     parser.add_argument("--vfi_pre_interp_mode", choices=list(VFI_PRE_INTERP_MODES), default="linear", help="Pre-interpolation operator when `--vfi_cond_mode pre_interp`: `linear` (default), `nearest`, `zero`, or `rife`.")
-    parser.add_argument("--no_vfi_mask", dest="vfi_use_mask", action="store_false", default=True, help="Omit the 4-channel phase mask so DiT uses 32 input channels (`latents(16) + z_cond(16)`) instead of 36.")
+    parser.add_argument("--no_vfi_mask", dest="vfi_use_mask", action="store_false", default=True, help="Omit the 4-channel phase mask in channel-concat modes (for `framewise_token`, `vfi_use_mask` is automatically normalized to False).")
     parser.add_argument("--vfi_rife_repo_dir", type=str, default=None, help="Local path to `Practical-RIFE` repo when `--vfi_pre_interp_mode rife` (falls back to `VFI_RIFE_REPO_DIR` env var).")
     parser.add_argument("--vfi_rife_ckpt_path", type=str, default=None, help="Local path to RIFE `train_log` checkpoint directory (falls back to `VFI_RIFE_CKPT_PATH` env var or `<repo_dir>/train_log`).")
     parser.add_argument("--vfi_rife_scale", type=float, default=1.0, help="RIFE optical-flow pyramid scale when `--vfi_pre_interp_mode rife` (default: 1.0).")
@@ -965,6 +1128,7 @@ def wan_vfi_parser():
     parser.add_argument("--use_manifest_weights", default=False, action="store_true", help="Sample training windows proportionally to `sampling_weight` in curated JSONL manifests.")
     parser.add_argument("--max_data_items", type=int, default=None, help="Optional cap on dataset length for debugging/pilot runs.")
     parser.add_argument("--max_train_steps", type=int, default=None, help="Optional max optimizer update steps before stopping.")
+    parser.add_argument("--log_train_stats", default=False, action="store_true", help="Log CUDA-synced per-update latency, peak VRAM, and all-rank loss finiteness stats (and write `train_stats_summary.json`).")
 
     # VAE tiling: disabled by default at 480p on A100 for fast single-pass GPU encoding (enable via --tiled if high-res)
     parser.add_argument("--tiled", default=False, action="store_true", help="Enable spatial tiled VAE encoding (not needed at 480p on A100; recommended only for >=1080p).")
@@ -979,6 +1143,13 @@ if __name__ == "__main__":
     parser = wan_vfi_parser()
     args = parser.parse_args()
 
+    if is_vfi_token_cond_mode(args.vfi_cond_mode) and bool(args.vfi_use_mask):
+        args.vfi_use_mask = False
+        print(
+            f"[VFI Config] Mode `{args.vfi_cond_mode}` uses native pretrained `patch_embedding` "
+            "(no channel phase mask); normalizing `vfi_use_mask=False`."
+        )
+
     accelerator = accelerate.Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         kwargs_handlers=[
@@ -991,50 +1162,7 @@ if __name__ == "__main__":
     cached_prompt_context, filtered_model_paths, filtered_origin_paths = prepare_fixed_prompt_cache_distributed(
         accelerator, args
     )
-    raw_model_spec = f"{args.model_paths or ''} {args.model_id_with_origin_paths or ''}".lower()
-    inferred_base_in_dim = 48 if ("ti2v-5b" in raw_model_spec or "wan2.2_vae" in raw_model_spec) else 16
-    inferred_spatial_divisor = 32 if inferred_base_in_dim == 48 else 16
 
-    if accelerator.is_main_process:
-        cfg_file = save_vfi_model_config(
-            args.output_path,
-            vfi_cond_mode=args.vfi_cond_mode,
-            vfi_pre_interp_mode=args.vfi_pre_interp_mode,
-            vfi_use_mask=args.vfi_use_mask,
-            vfi_channel_order=args.vfi_channel_order,
-            vfi_stride=args.vfi_stride,
-            base_in_dim=inferred_base_in_dim,
-        )
-        in_dim_info = compute_vfi_in_dim(base_in_dim=inferred_base_in_dim, use_mask=args.vfi_use_mask)
-        pre_info = f" ({args.vfi_pre_interp_mode})" if args.vfi_cond_mode == "pre_interp" else ""
-        print(
-            f"[VFI Config] Saved `{cfg_file}` | cond_mode={args.vfi_cond_mode}{pre_info} | "
-            f"base_in_dim={inferred_base_in_dim} -> in_dim={in_dim_info} (use_mask={args.vfi_use_mask}) | "
-            f"channel_order={args.vfi_channel_order}"
-        )
-
-    dataset = OpenVidHDVFIDataset(
-        base_path=args.dataset_base_path,
-        metadata_path=args.dataset_metadata_path,
-        repeat=args.dataset_repeat,
-        num_frames=args.num_frames,
-        vfi_stride=args.vfi_stride,
-        height=args.height,
-        width=args.width,
-        max_pixels=args.max_pixels,
-        min_pixels=args.min_pixels,
-        video_key=args.video_key,
-        prompt_key=args.prompt_key,
-        random_temporal_crop=(not args.disable_random_temporal_crop) and (not args.task.endswith(":data_process")),
-        temporal_sample_stride=args.temporal_sample_stride,
-        use_fixed_prompt=args.use_fixed_prompt,
-        fixed_prompt=args.fixed_prompt,
-        prompt_drop_prob=args.prompt_drop_prob,
-        max_data_items=args.max_data_items,
-        decord_num_threads=args.decord_num_threads,
-        exclude_list_path=args.exclude_videos_txt,
-        spatial_divisor=inferred_spatial_divisor,
-    )
     model = WanVFITrainingModule(
         model_paths=filtered_model_paths,
         model_id_with_origin_paths=filtered_origin_paths,
@@ -1072,6 +1200,54 @@ if __name__ == "__main__":
         use_fixed_prompt=args.use_fixed_prompt,
         fixed_prompt=args.fixed_prompt,
         cached_prompt_context=cached_prompt_context,
+    )
+
+    # Persist vfi_model_config.json strictly from the ACTUAL loaded model attributes
+    actual_base_in_dim = int(model.vfi_base_in_dim)
+    actual_in_dim = int(model.vfi_in_dim)
+    actual_use_mask = bool(model.vfi_use_mask)
+    actual_spatial_divisor = 32 if actual_base_in_dim == 48 else 16
+    args.vfi_use_mask = actual_use_mask
+
+    if accelerator.is_main_process:
+        cfg_file = save_vfi_model_config(
+            args.output_path,
+            vfi_cond_mode=model.vfi_cond_mode,
+            vfi_pre_interp_mode=model.vfi_pre_interp_mode,
+            vfi_use_mask=actual_use_mask,
+            vfi_channel_order=model.vfi_channel_order,
+            vfi_stride=model.vfi_stride,
+            base_in_dim=actual_base_in_dim,
+        )
+        pre_info = f" ({model.vfi_pre_interp_mode})" if model.vfi_cond_mode == "pre_interp" else ""
+        ch_order_info = "N/A (token-concat)" if is_vfi_token_cond_mode(model.vfi_cond_mode) else model.vfi_channel_order
+        print(
+            f"[VFI Config] Saved `{cfg_file}` | cond_mode={model.vfi_cond_mode}{pre_info} | "
+            f"base_in_dim={actual_base_in_dim} -> in_dim={actual_in_dim} (use_mask={actual_use_mask}) | "
+            f"channel_order={ch_order_info}"
+        )
+
+    dataset = OpenVidHDVFIDataset(
+        base_path=args.dataset_base_path,
+        metadata_path=args.dataset_metadata_path,
+        repeat=args.dataset_repeat,
+        num_frames=args.num_frames,
+        vfi_stride=args.vfi_stride,
+        height=args.height,
+        width=args.width,
+        max_pixels=args.max_pixels,
+        min_pixels=args.min_pixels,
+        video_key=args.video_key,
+        prompt_key=args.prompt_key,
+        random_temporal_crop=(not args.disable_random_temporal_crop) and (not args.task.endswith(":data_process")),
+        temporal_sample_stride=args.temporal_sample_stride,
+        use_fixed_prompt=args.use_fixed_prompt,
+        fixed_prompt=args.fixed_prompt,
+        prompt_drop_prob=args.prompt_drop_prob,
+        max_data_items=args.max_data_items,
+        decord_num_threads=args.decord_num_threads,
+        exclude_list_path=args.exclude_videos_txt,
+        spatial_divisor=actual_spatial_divisor,
     )
     model_logger = ModelLogger(
         args.output_path,

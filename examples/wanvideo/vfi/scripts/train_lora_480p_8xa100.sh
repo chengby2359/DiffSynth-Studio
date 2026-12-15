@@ -13,15 +13,15 @@ DATASET_BASE_PATH="${DATASET_BASE_PATH:-./data/OpenVidHD/videos}"
 DATASET_METADATA_PATH="${DATASET_METADATA_PATH:-./data/OpenVidHD/OpenVidHD.csv}"
 OUTPUT_PATH="${OUTPUT_PATH:-./models/train/Wan2.1-VFI-1.3B_480p_lora}"
 
-VFI_COND_MODE="${VFI_COND_MODE:-repeat}"             # "repeat" (default), "pre_interp", or "framewise"
+VFI_COND_MODE="${VFI_COND_MODE:-repeat}"             # "repeat" (default), "pre_interp", "framewise", or "framewise_token"
 VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-linear}" # "linear" (default), "nearest", "zero", or "rife"
-VFI_USE_MASK="${VFI_USE_MASK:-1}"                    # 1/true -> 36ch with 4ch mask; 0/false -> 32ch (--no_vfi_mask)
+VFI_USE_MASK="${VFI_USE_MASK:-1}"                    # 1/true -> 36ch with 4ch mask; 0/false -> 32ch (--no_vfi_mask); auto-disabled for framewise_token
 VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-latent_first}"
 VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR:-}"
 VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH:-}"
 
 VFI_EXTRA_ARGS=()
-if [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
+if [[ "${VFI_COND_MODE}" == "framewise_token" || "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
   VFI_EXTRA_ARGS+=(--no_vfi_mask)
 fi
 if [[ -n "${VFI_RIFE_REPO_DIR}" ]]; then

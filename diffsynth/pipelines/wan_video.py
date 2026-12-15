@@ -18,13 +18,22 @@ from ..core import ModelConfig, gradient_checkpoint_forward
 from ..core.context_compress import CompressedKVCacheBlock, KVCompressor
 from ..diffusion.base_pipeline import BasePipeline, PipelineUnit
 
-from ..models.wan_video_dit import WanModel, sinusoidal_embedding_1d
+from ..models.wan_video_dit import (
+    WanModel,
+    apply_vfi_token_cond_embeddings,
+    build_vfi_aligned_3d_rope_freqs,
+    build_vfi_separated_t_mod_seq,
+    sinusoidal_embedding_1d,
+    validate_vfi_token_cond_inputs,
+)
 from ..models.wan_video_vfi import (
     align_framewise_latents_to_target,
     align_low_fps_latents,
     assemble_vfi_condition_y,
     build_vfi_condition_y,
+    compute_vfi_cond_frame_indices,
     encode_vfi_keyframes_framewise,
+    is_vfi_token_cond_mode,
     pre_interpolate_vfi_pixel,
 )
 from ..models.wan_video_dit_s2v import rope_precompute
@@ -306,7 +315,7 @@ class WanVideoPipeline(BasePipeline):
         vfi_video: list[Image.Image] = None,
         vfi_stride: int = 4,
         vfi_channel_order: Literal["mask_first", "latent_first"] = "latent_first",
-        vfi_cond_mode: Literal["repeat", "pre_interp", "framewise"] = "repeat",
+        vfi_cond_mode: Literal["repeat", "pre_interp", "framewise", "framewise_token"] = "repeat",
         vfi_pre_interp_mode: Literal["linear", "nearest", "zero", "rife"] = "linear",
         vfi_use_mask: bool = True,
         vfi_rife_interpolator = None,
@@ -458,6 +467,12 @@ class WanVideoUnit_VFIShapeInitializer(PipelineUnit):
 
         if input_video is None:
             # Inference mode: auto-infer output frame count from low-FPS input
+            if is_vfi_token_cond_mode(vfi_cond_mode) and (vfi_stride < 4 or vfi_stride % 4 != 0):
+                raise ValueError(
+                    f"Maskless `{vfi_cond_mode}` requires slot-aligned `vfi_stride` (>= 4 and divisible by 4, "
+                    f"e.g. 4x/8x/16x), got `vfi_stride={vfi_stride}`. For `2x`, use `--vfi_stride_policy auto` "
+                    "which executes native `4x -> [::2]` subsampling without duplicate tail frames."
+                )
             vfi_target_num_frames = vfi_stride * (n_in - 1) + 1
             vfi_video = list(vfi_video)
             if vfi_cond_mode == "repeat":
@@ -466,7 +481,7 @@ class WanVideoUnit_VFIShapeInitializer(PipelineUnit):
                 if rem != 0:
                     pad_low = 4 - rem
                     vfi_video = vfi_video + [vfi_video[-1]] * pad_low
-            else:
+            elif not is_vfi_token_cond_mode(vfi_cond_mode):
                 # `pre_interp` and `framewise` only require output `num_frames == 4m + 1` for 3D VAE decode
                 while (vfi_stride * (len(vfi_video) - 1)) % 4 != 0:
                     vfi_video.append(vfi_video[-1])
@@ -481,6 +496,11 @@ class WanVideoUnit_VFIShapeInitializer(PipelineUnit):
             }
         else:
             # Training mode: verify exact temporal alignment between low-FPS input and GT video
+            if is_vfi_token_cond_mode(vfi_cond_mode) and (vfi_stride < 4 or vfi_stride % 4 != 0):
+                raise ValueError(
+                    f"In VFI `{vfi_cond_mode}` training, `vfi_stride` must be slot-aligned (>= 4 and divisible by 4), "
+                    f"got {vfi_stride}."
+                )
             if vfi_cond_mode == "repeat" and (n_in - 1) % 4 != 0:
                 raise ValueError(
                     f"In VFI `repeat` training, `len(vfi_video)` must satisfy 4k + 1 so WanVideoVAE encodes all keyframes without truncation, got {n_in}."
@@ -518,7 +538,7 @@ class WanVideoUnit_VFIEmbedder(PipelineUnit):
                 "tile_size",
                 "tile_stride",
             ),
-            output_params=("y",),
+            output_params=("y", "vfi_cond_latents", "vfi_cond_frame_indices"),
             onload_model_names=("vae",),
         )
 
@@ -592,9 +612,29 @@ class WanVideoUnit_VFIEmbedder(PipelineUnit):
                 target_latent_t=target_latent_t,
                 vfi_stride=vfi_stride,
             )
+        elif vfi_cond_mode == "framewise_token":
+            z_fw = encode_vfi_keyframes_framewise(
+                pipe.vae,
+                vfi_pixel,
+                device=pipe.device,
+                tiled=bool(tiled),
+                tile_size=tile_size,
+                tile_stride=tile_stride,
+            ).to(dtype=pipe.torch_dtype, device=pipe.device)
+            cond_frame_indices = compute_vfi_cond_frame_indices(
+                num_cond_frames=z_fw.shape[2],
+                target_latent_t=target_latent_t,
+                vfi_stride=vfi_stride,
+                require_slot_aligned=True,
+            )
+            return {
+                "y": None,
+                "vfi_cond_latents": z_fw,
+                "vfi_cond_frame_indices": cond_frame_indices,
+            }
         else:
             raise ValueError(
-                f"Unsupported `vfi_cond_mode='{vfi_cond_mode}'`. Expected 'repeat', 'pre_interp', or 'framewise'."
+                f"Unsupported `vfi_cond_mode='{vfi_cond_mode}'`. Expected 'repeat', 'pre_interp', 'framewise', or 'framewise_token'."
             )
 
         y = assemble_vfi_condition_y(
@@ -1073,10 +1113,10 @@ class WanVideoUnit_TeaCache(PipelineUnit):
 class WanVideoUnit_CfgMerger(PipelineUnit):
     def __init__(self):
         super().__init__(take_over=True)
-        self.concat_tensor_names = ["context", "clip_feature", "y", "reference_latents"]
+        self.concat_tensor_names = ["context", "clip_feature", "y", "reference_latents", "vfi_cond_latents"]
 
     def process(self, pipe: WanVideoPipeline, inputs_shared, inputs_posi, inputs_nega):
-        if not inputs_shared["cfg_merge"]:
+        if not inputs_shared["cfg_merge"] or float(inputs_shared.get("cfg_scale", 1.0)) == 1.0:
             return inputs_shared, inputs_posi, inputs_nega
         for name in self.concat_tensor_names:
             tensor_posi = inputs_posi.get(name)
@@ -1691,6 +1731,18 @@ def wantodance_get_single_freqs(freqs, frame_num, fps):
     return freqs_new
 
 
+def _repeat_batch_to_match(tensor: torch.Tensor, target_batch: int, name: str) -> torch.Tensor:
+    src_batch = int(tensor.shape[0])
+    if src_batch == target_batch:
+        return tensor
+    if src_batch <= 0 or target_batch % src_batch != 0:
+        raise ValueError(
+            f"Cannot repeat `{name}` batch size {src_batch} to match target batch size {target_batch}."
+        )
+    repeat_factor = target_batch // src_batch
+    return torch.concat([tensor] * repeat_factor, dim=0)
+
+
 def model_fn_wan_video(
     dit: WanModel,
     motion_controller: WanMotionControllerModel = None,
@@ -1729,8 +1781,38 @@ def model_fn_wan_video(
     wantodance_fps: float = 30.0,
     music_feature = None,
     skip_9th_layer: bool = False,
+    vfi_cond_mode: Optional[str] = None,
+    vfi_cond_latents: Optional[torch.Tensor] = None,
+    vfi_cond_frame_indices: Optional[torch.Tensor] = None,
+    vfi_token_cond_meta: Optional[dict] = None,
     **kwargs,
 ):
+    is_vfi_token_mode = is_vfi_token_cond_mode(vfi_cond_mode)
+    has_vfi_token_cond = is_vfi_token_mode or (vfi_cond_latents is not None) or (vfi_cond_frame_indices is not None)
+    if has_vfi_token_cond:
+        if sliding_window_size is not None and sliding_window_stride is not None:
+            raise NotImplementedError(
+                "Token-concat VFI (`framewise_token`) does not support latent `sliding_window_size`; "
+                "use pixel chunking (`--chunk_low_frames`) instead."
+            )
+        if use_unified_sequence_parallel:
+            raise NotImplementedError(
+                "Token-concat VFI (`framewise_token`) does not support Unified Sequence Parallel (USP) in v1."
+            )
+        if tea_cache is not None:
+            raise NotImplementedError(
+                "Token-concat VFI (`framewise_token`) does not support `tea_cache` in v1."
+            )
+        if reference_latents is not None or vace_context is not None or vap is not None or fuse_vae_embedding_in_latents:
+            raise NotImplementedError(
+                "Token-concat VFI (`framewise_token`) cannot be combined with `reference_latents`, "
+                "`vace`, `vap`, or `fuse_vae_embedding_in_latents`."
+            )
+        if kwargs.get("first_frame_latents") is not None:
+            raise ValueError(
+                "Token-concat VFI (`framewise_token`) must not receive `first_frame_latents`; "
+                "all target latent frames must be noised and supervised."
+            )
     if sliding_window_size is not None and sliding_window_stride is not None:
         model_kwargs = dict(
             dit=dit,
@@ -1800,7 +1882,8 @@ def model_fn_wan_video(
                                             get_sp_group)
 
     # Timestep
-    if dit.seperated_timestep and fuse_vae_embedding_in_latents:
+    is_native_seperated_ti2v = bool(dit.seperated_timestep and fuse_vae_embedding_in_latents)
+    if is_native_seperated_ti2v:
         timestep = torch.concat([
             torch.zeros((1, latents.shape[3] * latents.shape[4] // 4), dtype=latents.dtype, device=latents.device),
             torch.ones((latents.shape[2] - 1, latents.shape[3] * latents.shape[4] // 4), dtype=latents.dtype, device=latents.device) * timestep
@@ -1812,7 +1895,7 @@ def model_fn_wan_video(
             t = t_chunks[get_sequence_parallel_rank()]
         t_mod = dit.time_projection(t).unflatten(2, (6, dit.dim))
     else:
-        t = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, timestep))
+        t = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, timestep).to(latents.dtype))
         t_mod = dit.time_projection(t).unflatten(1, (6, dit.dim))
     
     # Motion Controller
@@ -1822,13 +1905,32 @@ def model_fn_wan_video(
 
     x = latents
     # Merged cfg
-    if x.shape[0] != context.shape[0]:
-        x = torch.concat([x] * context.shape[0], dim=0)
-    if timestep.shape[0] != context.shape[0]:
-        timestep = torch.concat([timestep] * context.shape[0], dim=0)
+    target_batch = int(context.shape[0])
+    if x.shape[0] != target_batch:
+        x = _repeat_batch_to_match(x, target_batch, "latents")
+    if not is_native_seperated_ti2v:
+        if timestep.shape[0] != target_batch:
+            timestep = _repeat_batch_to_match(timestep, target_batch, "timestep")
+        if t.shape[0] != target_batch:
+            t = _repeat_batch_to_match(t, target_batch, "t")
+        if t_mod.shape[0] != target_batch:
+            t_mod = _repeat_batch_to_match(t_mod, target_batch, "t_mod")
+    if vfi_cond_latents is not None and vfi_cond_latents.shape[0] != target_batch:
+        vfi_cond_latents = _repeat_batch_to_match(vfi_cond_latents, target_batch, "vfi_cond_latents")
+
+    cond_idx: Optional[torch.Tensor] = None
+    if has_vfi_token_cond:
+        cond_idx = validate_vfi_token_cond_inputs(
+            latents=x,
+            vfi_cond_latents=vfi_cond_latents,
+            vfi_cond_frame_indices=vfi_cond_frame_indices,
+            y=y,
+            target_f=x.shape[2] // dit.patch_size[0],
+            max_rope_t=dit.freqs[0].shape[0],
+        )
 
     # Image Embedding
-    if y is not None and dit.require_vae_embedding:
+    if (not has_vfi_token_cond) and y is not None and dit.require_vae_embedding:
         x = torch.cat([x, y], dim=1)
     if clip_feature is not None and dit.require_clip_embedding:
         clip_embdding = dit.img_emb(clip_feature)
@@ -1847,20 +1949,36 @@ def model_fn_wan_video(
     # Patchify
     f, h, w = x.shape[2:]
     x = rearrange(x, 'b c f h w -> b (f h w) c').contiguous()
-    
-    # Reference image
-    if reference_latents is not None:
-        if len(reference_latents.shape) == 5:
-            reference_latents = reference_latents[:, :, 0]
-        reference_latents = dit.ref_conv(reference_latents).flatten(2).transpose(1, 2)
-        x = torch.concat([reference_latents, x], dim=1)
-        f += 1
-    
-    freqs = torch.cat([
-        dit.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-        dit.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-        dit.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
-    ], dim=-1).reshape(f * h * w, 1, -1).to(x.device)
+    num_target_tokens = f * h * w
+    vfi_t_mod_seq: Optional[torch.Tensor] = None
+
+    if has_vfi_token_cond:
+        x_cond = dit.patchify(vfi_cond_latents.to(dtype=x.dtype, device=x.device))
+        f_cond, h_cond, w_cond = x_cond.shape[2:]
+        x_cond = rearrange(x_cond, 'b c f h w -> b (f h w) c').contiguous()
+        x, x_cond = apply_vfi_token_cond_embeddings(dit, x, x_cond, vfi_token_cond_meta)
+        num_cond_tokens = x_cond.shape[1]
+        x = torch.cat([x, x_cond], dim=1)
+        freqs = build_vfi_aligned_3d_rope_freqs(
+            dit, f, h, w, cond_idx, h_cond, w_cond, x.device
+        )
+        vfi_t_mod_seq = build_vfi_separated_t_mod_seq(
+            dit, timestep, t_mod, num_target_tokens, num_cond_tokens, x.dtype
+        )
+    else:
+        # Reference image
+        if reference_latents is not None:
+            if len(reference_latents.shape) == 5:
+                reference_latents = reference_latents[:, :, 0]
+            reference_latents = dit.ref_conv(reference_latents).flatten(2).transpose(1, 2)
+            x = torch.concat([reference_latents, x], dim=1)
+            f += 1
+        
+        freqs = torch.cat([
+            dit.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            dit.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            dit.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
+        ], dim=-1).reshape(f * h * w, 1, -1).to(x.device)
 
     # VAP 
     if vap is not None:
@@ -1964,7 +2082,7 @@ def model_fn_wan_video(
             return custom_forward
         
         # Block
-        t_mod_seq = t_mod if t_mod.ndim == 4 else None
+        t_mod_seq = vfi_t_mod_seq if vfi_t_mod_seq is not None else (t_mod if t_mod.ndim == 4 else None)
         for block_id, block in enumerate(dit.blocks):
             if skip_9th_layer:
                 # This is only used in WanToDance
@@ -2011,6 +2129,8 @@ def model_fn_wan_video(
         if tea_cache is not None:
             tea_cache.store(x)
             
+    if has_vfi_token_cond:
+        x = x[:, :num_target_tokens]
     if hasattr(dit, "wantodance_enable_unimodel") and dit.wantodance_enable_unimodel and int(wantodance_fps + 0.5) != 30:
         x = dit.head_global(x, t)
     else:

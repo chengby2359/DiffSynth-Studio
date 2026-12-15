@@ -1895,6 +1895,103 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
                 validate_skip_existing_run_meta(stale_2x_dir, cfg_2x_fixed)
             self.assertIn("vfi_exec_stride", str(guard_err.exception))
 
+    def test_16_framewise_token_benchmark_config_and_legacy_hash_stability(self):
+        from types import SimpleNamespace
+        from safetensors.torch import save_file as st_save_file
+        from diffsynth.models.wan_video_vfi import resolve_vfi_cond_config, save_vfi_model_config
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            BenchmarkClipTask,
+            BenchmarkManifest,
+            compute_infer_config_hash,
+        )
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import (
+            apply_resolved_wan_vfi_config,
+            build_benchmark_infer_config,
+        )
+
+        dummy_clip_4x = BenchmarkClipTask(
+            clip_id="c4", dataset="davis_seq", subset="val", interp_factor=4,
+            num_frames=5, keyframe_positions=[0, 4], interp_positions=[1, 2, 3], gt_frame_paths=["a.png"] * 5,
+        )
+        dummy_clip_2x = BenchmarkClipTask(
+            clip_id="c2", dataset="snu_film_splits", subset="hard", interp_factor=2,
+            num_frames=3, keyframe_positions=[0, 2], interp_positions=[1], gt_frame_paths=["a.png"] * 3,
+        )
+        m4 = BenchmarkManifest(name="m4", dataset="davis_seq", subset="val", interp_factor=4, clips=[dummy_clip_4x])
+        m2 = BenchmarkManifest(name="m2", dataset="snu_film_splits", subset="hard", interp_factor=2, clips=[dummy_clip_2x])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) 48ch Full `framewise_token` with `vfi_model_config.json`
+            d_full = os.path.join(tmp, "ft_full")
+            os.makedirs(d_full, exist_ok=True)
+            ckpt_48 = os.path.join(d_full, "step-40.safetensors")
+            st_save_file({"patch_embedding.weight": torch.zeros(3072, 48, 1, 2, 2)}, ckpt_48)
+            save_vfi_model_config(d_full, vfi_cond_mode="framewise_token", vfi_use_mask=False, vfi_stride=4, base_in_dim=48)
+
+            args_ft = SimpleNamespace(
+                method="wan_vfi",
+                spatial_protocol="resize_crop_480p",
+                height=480, width=832,
+                dit_checkpoint=ckpt_48, lora_checkpoint=None, lora_alpha=1.0,
+                base_dit_path=None, base_model_id="Wan-AI/Wan2.1-T2V-1.3B", vae_path=None,
+                vfi_cond_mode="auto", vfi_pre_interp_mode="auto", vfi_use_mask=None, vfi_channel_order="auto",
+                vfi_trained_stride=None, vfi_stride_policy="auto",
+                vfi_rife_scale=1.0, vfi_rife_repo_dir=None, vfi_rife_ckpt_path=None,
+                cached_prompt_emb_path=None, chunk_low_frames=17,
+                prompt="p", inp_prompt="", negative_prompt="", cfg_scale=1.0,
+                num_inference_steps=50, sigma_shift=5.0, seed=0,
+                tiled=False, tile_size_h=30, tile_size_w=52, tile_stride_h=15, tile_stride_w=26,
+                replace_keyframes=False, low_vram=False, fp8_offload=False, vram_limit=None,
+            )
+            resolved = apply_resolved_wan_vfi_config(args_ft)
+            self.assertEqual(resolved["base_in_dim"], 48)
+            self.assertEqual(resolved["in_dim"], 48)
+            self.assertEqual(resolved["vfi_cond_mode"], "framewise_token")
+            self.assertFalse(resolved["vfi_use_mask"])
+            self.assertTrue(resolved["is_direct_vfi_ckpt"])
+            self.assertEqual(args_ft.vfi_spatial_divisor, 32)
+
+            cfg_ft_4x = build_benchmark_infer_config(args_ft, m4)
+            self.assertEqual(cfg_ft_4x["vfi_in_dim"], 48)
+            self.assertEqual(cfg_ft_4x["vfi_cond_mode"], "framewise_token")
+            self.assertFalse(cfg_ft_4x["vfi_use_mask"])
+            self.assertIsNone(cfg_ft_4x["vfi_channel_order"])
+            self.assertNotIn("vfi_exec_stride", cfg_ft_4x)
+
+            cfg_ft_2x = build_benchmark_infer_config(args_ft, m2)
+            self.assertEqual(cfg_ft_2x["vfi_exec_stride"], 4)
+            self.assertEqual(cfg_ft_2x["vfi_output_subsample"], 2)
+
+            # 2) Pure LoRA `framewise_token` with `vfi_model_config.json` -> base_in_dim=48 (triggers Wan2.2 Oracle in shell)
+            d_lora = os.path.join(tmp, "ft_lora")
+            os.makedirs(d_lora, exist_ok=True)
+            ckpt_lora = os.path.join(d_lora, "step-40.safetensors")
+            st_save_file({"blocks.0.self_attn.q.lora_A.default.weight": torch.zeros(4, 3072)}, ckpt_lora)
+            save_vfi_model_config(d_lora, vfi_cond_mode="framewise_token", vfi_use_mask=False, vfi_stride=4, base_in_dim=48)
+            res_lora = resolve_vfi_cond_config(lora_checkpoint=ckpt_lora, vfi_cond_mode="auto", vfi_use_mask=None)
+            self.assertEqual(res_lora["base_in_dim"], 48)
+            self.assertEqual(res_lora["in_dim"], 48)
+            self.assertEqual(res_lora["vfi_cond_mode"], "framewise_token")
+
+            # 3) Legacy channel-concat 100ch `framewise` config keeps `vfi_channel_order="latent_first"` (zero hash drift!)
+            d_ch = os.path.join(tmp, "fw_100")
+            os.makedirs(d_ch, exist_ok=True)
+            ckpt_100 = os.path.join(d_ch, "step-12500.safetensors")
+            st_save_file({"patch_embedding.weight": torch.zeros(3072, 100, 1, 2, 2)}, ckpt_100)
+            save_vfi_model_config(d_ch, vfi_cond_mode="framewise", vfi_use_mask=True, vfi_channel_order="latent_first", base_in_dim=48)
+            args_ch = SimpleNamespace(**vars(args_ft))
+            args_ch.dit_checkpoint = ckpt_100
+            args_ch.vfi_cond_mode = "auto"
+            args_ch.vfi_use_mask = None
+            args_ch.vfi_channel_order = "auto"
+            apply_resolved_wan_vfi_config(args_ch)
+            cfg_ch_4x = build_benchmark_infer_config(args_ch, m4)
+            self.assertEqual(cfg_ch_4x["vfi_in_dim"], 100)
+            self.assertEqual(cfg_ch_4x["vfi_cond_mode"], "framewise")
+            self.assertTrue(cfg_ch_4x["vfi_use_mask"])
+            self.assertEqual(cfg_ch_4x["vfi_channel_order"], "latent_first")
+            self.assertNotEqual(compute_infer_config_hash(cfg_ft_4x), compute_infer_config_hash(cfg_ch_4x))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
