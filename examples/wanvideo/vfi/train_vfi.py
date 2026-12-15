@@ -752,12 +752,43 @@ class WanVFITrainingModule(DiffusionTrainingModule):
     def forward(self, data, inputs=None):
         if inputs is None:
             inputs = self.get_pipeline_inputs(data)
+        # Pre-unit fail-fast check: validate cached `inputs` (e.g. from `sft:data_process`) against
+        # current training configuration so stale channel-concat caches can never silently degrade
+        # into unconditional T2V training under `framewise_token`.
+        if isinstance(inputs, (tuple, list)) and len(inputs) > 0 and isinstance(inputs[0], dict):
+            pre_shared = inputs[0]
+            cached_mode = pre_shared.get("vfi_cond_mode")
+            if cached_mode is not None and str(cached_mode) != str(self.vfi_cond_mode):
+                raise ValueError(
+                    f"Input/cached `vfi_cond_mode='{cached_mode}'` conflicts with training module "
+                    f"`vfi_cond_mode='{self.vfi_cond_mode}'. Rebuild cache with matching `--vfi_cond_mode`."
+                )
+            cached_stride = pre_shared.get("vfi_stride")
+            if cached_stride is not None and int(cached_stride) != int(self.vfi_stride):
+                raise ValueError(
+                    f"Input/cached `vfi_stride={cached_stride}` conflicts with training module "
+                    f"`vfi_stride={self.vfi_stride}`."
+                )
+            if "vfi_use_mask" in pre_shared and pre_shared["vfi_use_mask"] is not None:
+                if bool(pre_shared["vfi_use_mask"]) != bool(self.vfi_use_mask):
+                    raise ValueError(
+                        f"Input/cached `vfi_use_mask={pre_shared['vfi_use_mask']}` conflicts with training module "
+                        f"`vfi_use_mask={self.vfi_use_mask}`."
+                    )
+            pre_shared["vfi_cond_mode"] = self.vfi_cond_mode
+
         inputs = self.transfer_data_to_device(inputs, self.pipe.device, self.pipe.torch_dtype)
         for unit in self.pipe.units:
             inputs = self.pipe.unit_runner(unit, self.pipe, *inputs)
-        if isinstance(inputs, (tuple, list)) and len(inputs) > 0 and isinstance(inputs[0], dict):
+
+        if (
+            (not self.task.endswith(":data_process"))
+            and isinstance(inputs, (tuple, list))
+            and len(inputs) > 0
+            and isinstance(inputs[0], dict)
+        ):
             inputs_shared = inputs[0]
-            inputs_shared.setdefault("vfi_cond_mode", self.vfi_cond_mode)
+            inputs_shared["vfi_cond_mode"] = self.vfi_cond_mode
             if is_vfi_token_cond_mode(self.vfi_cond_mode):
                 if inputs_shared.get("first_frame_latents") is not None:
                     raise ValueError(
@@ -765,6 +796,25 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                         "all target latent frames must be noised and supervised in FlowMatchSFTLoss."
                     )
                 inputs_shared.pop("first_frame_latents", None)
+                if inputs_shared.get("y") is not None:
+                    raise ValueError(
+                        "Token-concat VFI (`framewise_token`) received non-None channel-concat `y` "
+                        "(e.g. from a stale channel-concat cache); expected `y=None`."
+                    )
+                if inputs_shared.get("vfi_cond_latents") is None or inputs_shared.get("vfi_cond_frame_indices") is None:
+                    raise ValueError(
+                        "Token-concat VFI (`framewise_token`) is missing `vfi_cond_latents` or "
+                        "`vfi_cond_frame_indices` before loss computation; refusing unconditional T2V fallback."
+                    )
+            else:
+                if inputs_shared.get("vfi_cond_latents") is not None or inputs_shared.get("vfi_cond_frame_indices") is not None:
+                    raise ValueError(
+                        f"Channel-concat VFI (`{self.vfi_cond_mode}`) unexpectedly received token-concat condition tensors."
+                    )
+                if inputs_shared.get("y") is None:
+                    raise ValueError(
+                        f"Channel-concat VFI (`{self.vfi_cond_mode}`) is missing required condition tensor `y`."
+                    )
         loss = self.task_to_loss[self.task](self.pipe, *inputs)
         return loss
 
@@ -916,12 +966,13 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
 
     update_durations_s: list[float] = []
     update_mean_losses: list[float] = []
-    nonfinite_micro_steps_local = 0
+    checkpoint_save_durations_s: list[float] = []
     total_micro_steps_local = 0
-    update_window_all_finite_local = True
-    update_loss_accum = 0.0
     update_micro_count = 0
     t_update_start: Optional[float] = None
+    window_loss_sum_gpu = torch.zeros((), device=accelerator.device, dtype=torch.float32) if log_train_stats else None
+    window_nonfinite_gpu = torch.zeros((), device=accelerator.device, dtype=torch.int64) if log_train_stats else None
+    total_nonfinite_gpu = torch.zeros((), device=accelerator.device, dtype=torch.int64) if log_train_stats else None
 
     for epoch_id in range(args.num_epochs):
         for data in tqdm(dataloader, desc=f"Epoch {epoch_id}", disable=not accelerator.is_local_main_process):
@@ -930,13 +981,15 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 t_update_start = time.perf_counter()
             with accelerator.accumulate(model):
                 loss = model({}, inputs=data) if dataset.load_from_cache else model(data)
-                loss_val = float(loss.detach().float().item())
-                total_micro_steps_local += 1
-                if not math.isfinite(loss_val):
-                    nonfinite_micro_steps_local += 1
-                    update_window_all_finite_local = False
-                update_loss_accum += loss_val
-                update_micro_count += 1
+                if log_train_stats:
+                    # Pure async GPU accumulation per micro-step (zero per-micro-step CPU sync!)
+                    loss_det = loss.detach().float()
+                    is_fin = torch.isfinite(loss_det)
+                    window_nonfinite_gpu = window_nonfinite_gpu + (~is_fin).to(torch.int64)
+                    total_nonfinite_gpu = total_nonfinite_gpu + (~is_fin).to(torch.int64)
+                    window_loss_sum_gpu = window_loss_sum_gpu + torch.where(is_fin, loss_det, torch.zeros_like(loss_det))
+                    total_micro_steps_local += 1
+                    update_micro_count += 1
 
                 accelerator.backward(loss)
                 if args.enable_model_cpu_offload:
@@ -948,24 +1001,28 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                     completed_updates += 1
                     step_did_update = True
                 optimizer.zero_grad()
-                model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
-                if args.save_steps is not None and model_logger.num_steps % args.save_steps == 0:
-                    last_saved_name = f"step-{model_logger.num_steps}.safetensors"
 
+                # Stop update timer BEFORE checkpoint saving so checkpoint I/O never contaminates update_s
                 if log_train_stats and accelerator.sync_gradients:
                     _sync_device(accelerator.device)
                     upd_s = (time.perf_counter() - t_update_start) if t_update_start is not None else 0.0
                     alloc_gib, res_gib = _query_peak_vram_gib(accelerator.device)
-                    mean_loss_local = update_loss_accum / max(1, update_micro_count)
+                    win_nonfin = int(window_nonfinite_gpu.item())
+                    tot_nonfin = int(total_nonfinite_gpu.item())
+                    mean_loss_local = (
+                        float(window_loss_sum_gpu.item()) / max(1, update_micro_count)
+                        if win_nonfin == 0
+                        else float("nan")
+                    )
                     rank_vec = torch.tensor(
                         [
                             [
-                                1.0 if update_window_all_finite_local else 0.0,
-                                float(nonfinite_micro_steps_local),
+                                1.0 if win_nonfin == 0 else 0.0,
+                                float(tot_nonfin),
                                 alloc_gib,
                                 res_gib,
                                 upd_s,
-                                mean_loss_local if math.isfinite(mean_loss_local) else float("nan"),
+                                mean_loss_local,
                             ]
                         ],
                         device=accelerator.device,
@@ -988,16 +1045,40 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                         target_str = str(args.max_train_steps) if args.max_train_steps is not None else "?"
                         print(
                             f"[VFI Train Stats] update={completed_updates}/{target_str} | "
-                            f"micro_step={model_logger.num_steps} | loss={mean_l:.5f} | "
+                            f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f} | "
                             f"update_s={max_u_s:.3f}s (rank_mean={mean_u_s:.3f}s) | "
                             f"peak_vram={max_alloc:.2f}GiB (reserved={max_res:.2f}GiB) | "
                             f"all_ranks_finite={bad_ranks == 0} (bad_ranks={bad_ranks}/{n_ranks})",
                             flush=True,
                         )
-                    update_window_all_finite_local = True
-                    update_loss_accum = 0.0
+                    window_loss_sum_gpu.zero_()
+                    window_nonfinite_gpu.zero_()
                     update_micro_count = 0
                     t_update_start = None
+
+                will_save_step = (
+                    args.save_steps is not None
+                    and (model_logger.num_steps + 1) % args.save_steps == 0
+                )
+                t_save_start = None
+                if log_train_stats and will_save_step:
+                    _sync_device(accelerator.device)
+                    t_save_start = time.perf_counter()
+                model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
+                if will_save_step:
+                    last_saved_name = f"step-{model_logger.num_steps}.safetensors"
+                    if t_save_start is not None:
+                        _sync_device(accelerator.device)
+                        save_s = time.perf_counter() - t_save_start
+                        if t_update_start is not None:
+                            t_update_start += save_s
+                        checkpoint_save_durations_s.append(save_s)
+                        if accelerator.is_main_process:
+                            print(
+                                f"[VFI Train Stats] checkpoint `{last_saved_name}` saved in {save_s:.3f}s "
+                                "(excluded from update_s).",
+                                flush=True,
+                            )
             if args.max_train_steps is not None and completed_updates >= args.max_train_steps:
                 stopped_early = True
                 break
@@ -1010,8 +1091,9 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     if log_train_stats:
         _sync_device(accelerator.device)
         alloc_gib, res_gib = _query_peak_vram_gib(accelerator.device)
+        final_nonfin = int(total_nonfinite_gpu.item())
         final_vec = torch.tensor(
-            [[float(nonfinite_micro_steps_local), float(total_micro_steps_local), alloc_gib, res_gib]],
+            [[float(final_nonfin), float(total_micro_steps_local), alloc_gib, res_gib]],
             device=accelerator.device,
             dtype=torch.float64,
         )
@@ -1037,6 +1119,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 "mean_update_s_all": round(float(sum(update_durations_s) / len(update_durations_s)), 4) if update_durations_s else None,
                 "mean_update_s_steady": round(float(sum(steady_durs) / len(steady_durs)), 4) if steady_durs else None,
                 "update_durations_s": [round(float(x), 4) for x in update_durations_s],
+                "checkpoint_save_durations_s": [round(float(x), 4) for x in checkpoint_save_durations_s],
+                "total_checkpoint_save_s": round(float(sum(checkpoint_save_durations_s)), 4),
             }
             stats_path = os.path.join(os.path.abspath(args.output_path), "train_stats_summary.json")
             os.makedirs(os.path.dirname(stats_path), exist_ok=True)
@@ -1202,12 +1286,14 @@ if __name__ == "__main__":
         cached_prompt_context=cached_prompt_context,
     )
 
-    # Persist vfi_model_config.json strictly from the ACTUAL loaded model attributes
+    # Persist vfi_model_config.json (and enrich training_args.json via `args`) strictly from the ACTUAL loaded model
     actual_base_in_dim = int(model.vfi_base_in_dim)
     actual_in_dim = int(model.vfi_in_dim)
     actual_use_mask = bool(model.vfi_use_mask)
     actual_spatial_divisor = 32 if actual_base_in_dim == 48 else 16
     args.vfi_use_mask = actual_use_mask
+    args.base_in_dim = actual_base_in_dim
+    args.in_dim = actual_in_dim
 
     if accelerator.is_main_process:
         cfg_file = save_vfi_model_config(

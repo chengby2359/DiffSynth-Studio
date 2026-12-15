@@ -1939,6 +1939,15 @@ def test_framewise_token_concat_mode():
             )
             assert (out_fn - out_direct).abs().max().item() < 1e-6
 
+            # Legacy 7-positional-arg call: `(x, timestep, context, clip_feature, y, use_gc, use_gc_offload)`
+            out_pos_legacy = dit_tok(latents, ts, context, None, None, True, False)
+            out_kw_legacy = dit_tok(
+                latents, ts, context, clip_feature=None, y=None,
+                use_gradient_checkpointing=True, use_gradient_checkpointing_offload=False,
+            )
+            assert out_pos_legacy.shape == latents.shape
+            assert (out_pos_legacy - out_kw_legacy).abs().max().item() < 1e-6
+
             # Conditioning content & RoPE slot sensitivity
             out_alt_lat = model_fn_wan_video(
                 dit=dit_tok, latents=latents, timestep=ts, context=context,
@@ -2149,6 +2158,62 @@ def test_framewise_token_concat_mode():
         )
     assert (out_lora_trained - out_lora_resumed).abs().max().item() < 1e-5
 
+    # 6b) `WanVFITrainingModule.forward` stale `.pth` cache & cross-mode fail-fast guards
+    def _make_stub_vfi_tm(cond_mode, stride=4, use_mask=False):
+        m = WanVFITrainingModule.__new__(WanVFITrainingModule)
+        torch.nn.Module.__init__(m)
+        stub_p = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+        stub_p.units = []
+        m.pipe = stub_p
+        m.vfi_cond_mode = cond_mode
+        m.vfi_stride = stride
+        m.vfi_use_mask = use_mask
+        m.task = "sft:train"
+        m.task_to_loss = {"sft:train": lambda pipe, sh, pos, neg: torch.tensor(1.0)}
+        return m
+
+    tm_tok_guard = _make_stub_vfi_tm("framewise_token", stride=4, use_mask=False)
+    stale_cache_cases = [
+        # Stale `framewise` channel-concat cache passed to `framewise_token` training
+        ({"vfi_cond_mode": "framewise", "vfi_stride": 4, "vfi_use_mask": True, "y": torch.zeros(1, 52, 5, 4, 4)}, {}, {}),
+        # Legacy cache missing `vfi_cond_mode` key with only `y` (no token cond tensors)
+        ({"vfi_stride": 4, "y": torch.zeros(1, 52, 5, 4, 4)}, {}, {}),
+        # Stride mismatch in cached inputs
+        ({"vfi_cond_mode": "framewise_token", "vfi_stride": 8, "vfi_use_mask": False, "y": None, "vfi_cond_latents": cond_1, "vfi_cond_frame_indices": idx_1}, {}, {}),
+        # Missing `vfi_cond_frame_indices`
+        ({"vfi_cond_mode": "framewise_token", "vfi_stride": 4, "vfi_use_mask": False, "y": None, "vfi_cond_latents": cond_1}, {}, {}),
+        # Forbidden `first_frame_latents` in token mode
+        ({"vfi_cond_mode": "framewise_token", "vfi_stride": 4, "vfi_use_mask": False, "y": None, "vfi_cond_latents": cond_1, "vfi_cond_frame_indices": idx_1, "first_frame_latents": lat_1[:, :, :1]}, {}, {}),
+    ]
+    for bad_inputs in stale_cache_cases:
+        try:
+            tm_tok_guard.forward({}, inputs=bad_inputs)
+            raise AssertionError(f"Expected ValueError for stale/invalid token cache keys={list(bad_inputs[0].keys())}")
+        except ValueError:
+            pass
+    # Valid token cache succeeds
+    ok_tok_loss = tm_tok_guard.forward(
+        {},
+        inputs=(
+            {"vfi_cond_mode": "framewise_token", "vfi_stride": 4, "vfi_use_mask": False, "y": None, "vfi_cond_latents": cond_1, "vfi_cond_frame_indices": idx_1},
+            {},
+            {},
+        ),
+    )
+    assert float(ok_tok_loss.item()) == 1.0
+
+    # Reverse direction: channel-concat trainer rejects token cache or missing `y`
+    tm_ch_guard = _make_stub_vfi_tm("framewise", stride=4, use_mask=True)
+    for bad_ch_inputs in (
+        ({"vfi_cond_mode": "framewise_token", "y": None, "vfi_cond_latents": cond_1, "vfi_cond_frame_indices": idx_1}, {}, {}),
+        ({"vfi_cond_mode": "framewise", "y": None}, {}, {}),
+    ):
+        try:
+            tm_ch_guard.forward({}, inputs=bad_ch_inputs)
+            raise AssertionError("Expected ValueError for invalid channel-concat cache!")
+        except ValueError:
+            pass
+
     # 7) Strict config resolver: 48ch/16ch no-auto-infer without metadata, pure LoRA with/without metadata, corrupted metadata
     with tempfile.TemporaryDirectory() as tmp:
         # 7a) 48ch Full ckpt WITHOUT vfi_model_config.json -> auto MUST raise ValueError; explicit succeeds
@@ -2197,7 +2262,7 @@ def test_framewise_token_concat_mode():
         cfg_auto = resolve_vfi_cond_config(dit_checkpoint=ckpt_48_m, vfi_cond_mode="auto")
         assert cfg_auto["vfi_cond_mode"] == "framewise_token" and cfg_auto["in_dim"] == 48 and cfg_auto["vfi_use_mask"] is False
 
-        # 7c) Pure LoRA (no patch_embedding.weight) WITH & WITHOUT vfi_model_config.json
+        # 7c) Pure LoRA (no patch_embedding.weight) WITH & WITHOUT vfi_model_config.json / training_args.json
         dir_lora_nometa = os.path.join(tmp, "lora_no_meta")
         os.makedirs(dir_lora_nometa, exist_ok=True)
         lora_pure = os.path.join(dir_lora_nometa, "step-40.safetensors")
@@ -2207,10 +2272,45 @@ def test_framewise_token_concat_mode():
             raise AssertionError("Pure LoRA without metadata MUST NOT guess vfi_cond_mode in auto mode!")
         except ValueError:
             pass
+        # Pure LoRA without metadata & only default 1.3B base_model_id MUST refuse to guess 16ch vs 48ch
+        try:
+            resolve_vfi_cond_config(
+                lora_checkpoint=lora_pure,
+                vfi_cond_mode="framewise_token",
+                base_model_id="Wan-AI/Wan2.1-T2V-1.3B",
+            )
+            raise AssertionError("Pure LoRA without reliable backbone hint MUST refuse to guess 16ch!")
+        except ValueError:
+            pass
         cfg_lora_exp = resolve_vfi_cond_config(
             lora_checkpoint=lora_pure, vfi_cond_mode="framewise_token", vae_path="/models/Wan2.2_VAE.pth"
         )
         assert cfg_lora_exp["base_in_dim"] == 48 and cfg_lora_exp["in_dim"] == 48 and cfg_lora_exp["vfi_use_mask"] is False
+
+        # Pure LoRA with ONLY legacy `training_args.json` (`model_id_with_origin_paths` referencing 5B) -> MUST resolve 48ch!
+        dir_lora_targs = os.path.join(tmp, "lora_training_args_5b")
+        os.makedirs(dir_lora_targs, exist_ok=True)
+        lora_targs = os.path.join(dir_lora_targs, "step-40.safetensors")
+        st_save_file({"blocks.0.self_attn.q.lora_A.default.weight": torch.zeros(4, 3072)}, lora_targs)
+        with open(os.path.join(dir_lora_targs, "training_args.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "vfi_cond_mode": "framewise_token",
+                    "vfi_use_mask": False,
+                    "model_id_with_origin_paths": (
+                        "Wan-AI/Wan2.2-TI2V-5B:diffusion_pytorch_model*.safetensors,"
+                        "Wan-AI/Wan2.2-TI2V-5B:Wan2.2_VAE.pth"
+                    ),
+                },
+                f,
+            )
+        cfg_lora_targs = resolve_vfi_cond_config(
+            lora_checkpoint=lora_targs,
+            vfi_cond_mode="auto",
+            base_model_id="Wan-AI/Wan2.1-T2V-1.3B",
+        )
+        assert cfg_lora_targs["base_in_dim"] == 48 and cfg_lora_targs["in_dim"] == 48
+        assert cfg_lora_targs["vfi_cond_mode"] == "framewise_token"
 
         dir_lora_meta = os.path.join(tmp, "lora_with_meta")
         os.makedirs(dir_lora_meta, exist_ok=True)
@@ -2220,6 +2320,30 @@ def test_framewise_token_concat_mode():
         cfg_lora_auto = resolve_vfi_cond_config(lora_checkpoint=lora_pure_m, vfi_cond_mode="auto")
         assert cfg_lora_auto["base_in_dim"] == 48 and cfg_lora_auto["in_dim"] == 48
         assert cfg_lora_auto["vfi_cond_mode"] == "framewise_token"
+        cfg_lora_same = resolve_vfi_cond_config(lora_checkpoint=lora_pure_m, vfi_cond_mode="framewise_token")
+        assert cfg_lora_same["in_dim"] == 48
+
+        # Cross-family explicit override on pure LoRA (`framewise_token` -> `framewise`/`repeat`/`pre_interp`) MUST fail!
+        for bad_override in ("framewise", "repeat", "pre_interp"):
+            try:
+                resolve_vfi_cond_config(lora_checkpoint=lora_pure_m, vfi_cond_mode=bad_override)
+                raise AssertionError(
+                    f"Pure 5B token LoRA MUST reject cross-family explicit override `{bad_override}`!"
+                )
+            except ValueError:
+                pass
+
+        # Reverse cross-family explicit override (`framewise` 100ch metadata -> `framewise_token`) MUST also fail!
+        dir_lora_ch = os.path.join(tmp, "lora_channel_meta")
+        os.makedirs(dir_lora_ch, exist_ok=True)
+        lora_ch = os.path.join(dir_lora_ch, "step-40.safetensors")
+        st_save_file({"blocks.0.self_attn.q.lora_A.default.weight": torch.zeros(4, 3072)}, lora_ch)
+        save_vfi_model_config(dir_lora_ch, vfi_cond_mode="framewise", vfi_use_mask=True, base_in_dim=48)
+        try:
+            resolve_vfi_cond_config(lora_checkpoint=lora_ch, vfi_cond_mode="framewise_token")
+            raise AssertionError("Channel-concat LoRA metadata MUST reject explicit `framewise_token` override!")
+        except ValueError:
+            pass
 
         # 7d) Corrupted / contradictory metadata MUST Fail-Fast
         corrupt_cases = [
@@ -2243,7 +2367,9 @@ def test_framewise_token_concat_mode():
             except ValueError:
                 pass
 
-        # 8) Verify `launch_vfi_training_task` with `--log_train_stats` writes `train_stats_summary.json`
+        # 8) Verify `launch_vfi_training_task` stats: checkpoint save time excluded from `update_s`
+        #    AND `log_train_stats=False` performs zero `.item()` / `.detach()` reads on `loss`
+        import time
         import accelerate
 
         class _TinyDataset(torch.utils.data.Dataset):
@@ -2256,23 +2382,51 @@ def test_framewise_token_concat_mode():
             def __getitem__(self, idx):
                 return {"x": torch.ones(4)}
 
+        loss_read_counts = {"direct_item": 0, "derived_item": 0, "detach": 0}
+
+        class _SpyLossTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, base_tensor):
+                return torch.Tensor._make_subclass(cls, base_tensor, require_grad=base_tensor.requires_grad)
+
+            def item(self):
+                if getattr(self, "_is_direct_loss", False):
+                    loss_read_counts["direct_item"] += 1
+                else:
+                    loss_read_counts["derived_item"] += 1
+                return super().item()
+
+            def detach(self):
+                loss_read_counts["detach"] += 1
+                return super().detach()
+
         class _TinyModel(torch.nn.Module):
-            def __init__(self):
+            def __init__(self, spy=False):
                 super().__init__()
                 self.w = torch.nn.Parameter(torch.ones(4))
+                self.spy = spy
 
             def trainable_modules(self):
                 return self.parameters()
 
             def forward(self, data, inputs=None):
-                return ((self.w - 0.5) ** 2).mean()
+                out = ((self.w - 0.5) ** 2).mean()
+                if self.spy:
+                    # Keep autograd graph intact while intercepting direct `.item()` / `.detach()`
+                    out_spy = out.as_subclass(_SpyLossTensor)
+                    out_spy._is_direct_loss = True
+                    return out_spy
+                return out
 
         class _TinyLogger:
-            def __init__(self, out_dir):
+            def __init__(self, out_dir, save_delay_s=0.0):
                 self.out_dir = out_dir
                 self.num_steps = 0
+                self.save_delay_s = save_delay_s
 
             def save_model(self, accelerator, model, file_name):
+                if self.save_delay_s > 0:
+                    time.sleep(self.save_delay_s)
                 p = os.path.join(self.out_dir, file_name)
                 os.makedirs(self.out_dir, exist_ok=True)
                 with open(p, "wb") as f:
@@ -2290,6 +2444,7 @@ def test_framewise_token_concat_mode():
                 if save_steps is not None and self.num_steps % save_steps != 0:
                     self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
 
+        # 8a) `log_train_stats=True` with slow `step-4` save: save time MUST be excluded from `update_durations_s`
         smoke_out = os.path.join(tmp, "smoke_stats")
         os.makedirs(smoke_out, exist_ok=True)
         smoke_acc = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
@@ -2310,7 +2465,19 @@ def test_framewise_token_concat_mode():
             use_manifest_weights=False,
             log_train_stats=True,
         )
-        launch_vfi_training_task(smoke_acc, _TinyDataset(), _TinyModel(), _TinyLogger(smoke_out), smoke_args)
+        loss_read_counts["direct_item"] = 0
+        loss_read_counts["derived_item"] = 0
+        loss_read_counts["detach"] = 0
+        launch_vfi_training_task(
+            smoke_acc, _TinyDataset(), _TinyModel(spy=True), _TinyLogger(smoke_out, save_delay_s=0.06), smoke_args
+        )
+        assert loss_read_counts["direct_item"] == 0, (
+            f"Even with log_train_stats=True, micro-step loss must not call `.item()` directly: {loss_read_counts}"
+        )
+        assert loss_read_counts["detach"] == 4
+        assert loss_read_counts["derived_item"] == 7, (
+            f"Expected derived GPU accum reads only at 2 sync_gradients boundaries (3x2) + final summary (1), got {loss_read_counts}"
+        )
         stats_file = os.path.join(smoke_out, "train_stats_summary.json")
         assert os.path.isfile(stats_file), "Expected `train_stats_summary.json` when `--log_train_stats` is set!"
         with open(stats_file, "r", encoding="utf-8") as f:
@@ -2320,7 +2487,36 @@ def test_framewise_token_concat_mode():
         assert st_data["all_ranks_finite"] is True
         assert st_data["per_rank_nonfinite_micro_steps"] == [0]
         assert len(st_data["update_durations_s"]) == 2
+        assert len(st_data["checkpoint_save_durations_s"]) == 1
+        assert st_data["checkpoint_save_durations_s"][0] >= 0.05, f"Expected save duration >= 0.05s, got {st_data}"
+        assert st_data["total_checkpoint_save_s"] >= 0.05
+        assert st_data["update_durations_s"][-1] < 0.045, (
+            f"Checkpoint save time leaked into update_durations_s: {st_data}"
+        )
+        assert st_data["mean_update_s_steady"] < 0.045
         assert resolve_final_checkpoint_path(smoke_out, expected_max_train_steps=2) == os.path.join(smoke_out, "step-4.safetensors")
+
+        # 8b) `log_train_stats=False`: zero `.item()` and zero `.detach()` reads on `loss`, no stats file written
+        nostats_out = os.path.join(tmp, "no_stats_run")
+        os.makedirs(nostats_out, exist_ok=True)
+        nostats_acc = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        nostats_args = SimpleNamespace(**vars(smoke_args))
+        nostats_args.output_path = nostats_out
+        nostats_args.log_train_stats = False
+        loss_read_counts["direct_item"] = 0
+        loss_read_counts["derived_item"] = 0
+        loss_read_counts["detach"] = 0
+        launch_vfi_training_task(
+            nostats_acc, _TinyDataset(), _TinyModel(spy=True), _TinyLogger(nostats_out), nostats_args
+        )
+        assert (
+            loss_read_counts["direct_item"] == 0
+            and loss_read_counts["derived_item"] == 0
+            and loss_read_counts["detach"] == 0
+        ), (
+            f"`log_train_stats=False` must never read/sync loss scalar, got {loss_read_counts}"
+        )
+        assert not os.path.exists(os.path.join(nostats_out, "train_stats_summary.json"))
     print("  -> Passed!")
 
 

@@ -1972,6 +1972,33 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertEqual(res_lora["base_in_dim"], 48)
             self.assertEqual(res_lora["in_dim"], 48)
             self.assertEqual(res_lora["vfi_cond_mode"], "framewise_token")
+            # Cross-family override on pure token LoRA MUST raise ValueError
+            for bad_mode in ("framewise", "repeat", "pre_interp"):
+                with self.assertRaises(ValueError):
+                    resolve_vfi_cond_config(lora_checkpoint=ckpt_lora, vfi_cond_mode=bad_mode)
+
+            # 2b) Pure 5B LoRA with ONLY legacy `training_args.json` (`model_id_with_origin_paths`) -> resolves 48ch
+            d_lora_targs = os.path.join(tmp, "ft_lora_targs")
+            os.makedirs(d_lora_targs, exist_ok=True)
+            ckpt_lora_targs = os.path.join(d_lora_targs, "step-40.safetensors")
+            st_save_file({"blocks.0.self_attn.q.lora_A.default.weight": torch.zeros(4, 3072)}, ckpt_lora_targs)
+            with open(os.path.join(d_lora_targs, "training_args.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "vfi_cond_mode": "framewise_token",
+                        "vfi_use_mask": False,
+                        "model_id_with_origin_paths": "Wan-AI/Wan2.2-TI2V-5B:diffusion_pytorch_model*.safetensors",
+                    },
+                    f,
+                )
+            res_lora_targs = resolve_vfi_cond_config(
+                lora_checkpoint=ckpt_lora_targs,
+                vfi_cond_mode="auto",
+                base_model_id="Wan-AI/Wan2.1-T2V-1.3B",
+            )
+            self.assertEqual(res_lora_targs["base_in_dim"], 48)
+            self.assertEqual(res_lora_targs["in_dim"], 48)
+            self.assertEqual(res_lora_targs["vfi_cond_mode"], "framewise_token")
 
             # 3) Legacy channel-concat 100ch `framewise` config keeps `vfi_channel_order="latent_first"` (zero hash drift!)
             d_ch = os.path.join(tmp, "fw_100")

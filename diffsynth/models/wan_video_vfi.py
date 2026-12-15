@@ -1273,11 +1273,32 @@ def _load_sibling_vfi_metadata(
     return {}, None
 
 
-def _infer_base_in_dim_from_hints(
+def _infer_base_in_dim_from_text(text: Optional[str]) -> Optional[int]:
+    if not text:
+        return None
+    low = str(text).lower()
+    has_5b = ("ti2v-5b" in low) or ("wan2.2_vae" in low) or ("wan2.2-ti2v" in low)
+    has_13b = (
+        ("t2v-1.3b" in low)
+        or ("wan2.1_vae" in low)
+        or ("wan2.1-t2v" in low)
+        or ("wan2.1-i2v" in low)
+        or ("wan2.1-flf2v" in low)
+    )
+    if has_5b and not has_13b:
+        return 48
+    if has_13b and not has_5b:
+        return 16
+    return None
+
+
+def _infer_base_in_dim_from_hints_optional(
     base_dit_path: Optional[Union[str, list[str]]] = None,
     base_model_id: Optional[str] = None,
     vae_path: Optional[str] = None,
-) -> int:
+    sibling_meta: Optional[dict] = None,
+    trust_default_13b_model_id: bool = True,
+) -> Optional[int]:
     if base_dit_path is not None:
         paths = [base_dit_path] if isinstance(base_dit_path, str) else list(base_dit_path)
         existing = [p for p in paths if p and os.path.isfile(p)]
@@ -1292,12 +1313,49 @@ def _infer_base_in_dim_from_hints(
                         return VFI_CHANNEL_SPEC_BY_IN_DIM[ch][0]
             except Exception:
                 pass
-    for hint in (base_model_id, vae_path):
-        if hint:
-            low = str(hint).lower()
-            if "ti2v-5b" in low or "wan2.2_vae" in low or "wan2.2-ti2v" in low:
-                return 48
-    return 16
+        for p in paths:
+            inferred = _infer_base_in_dim_from_text(p)
+            if inferred is not None:
+                return inferred
+
+    if sibling_meta:
+        for key in ("model_id_with_origin_paths", "model_paths", "base_model_id", "vae_path"):
+            raw_val = sibling_meta.get(key)
+            if raw_val:
+                inferred = _infer_base_in_dim_from_text(
+                    json.dumps(raw_val) if not isinstance(raw_val, str) else raw_val
+                )
+                if inferred is not None:
+                    return inferred
+
+    if vae_path:
+        inferred = _infer_base_in_dim_from_text(vae_path)
+        if inferred is not None:
+            return inferred
+
+    if base_model_id:
+        inferred = _infer_base_in_dim_from_text(base_model_id)
+        if inferred == 48:
+            return 48
+        if inferred == 16 and (trust_default_13b_model_id or str(base_model_id) != "Wan-AI/Wan2.1-T2V-1.3B"):
+            return 16
+
+    return None
+
+
+def _infer_base_in_dim_from_hints(
+    base_dit_path: Optional[Union[str, list[str]]] = None,
+    base_model_id: Optional[str] = None,
+    vae_path: Optional[str] = None,
+) -> int:
+    inferred = _infer_base_in_dim_from_hints_optional(
+        base_dit_path=base_dit_path,
+        base_model_id=base_model_id,
+        vae_path=vae_path,
+        sibling_meta=None,
+        trust_default_13b_model_id=True,
+    )
+    return 16 if inferred is None else inferred
 
 
 def resolve_vfi_cond_config(
@@ -1377,11 +1435,24 @@ def resolve_vfi_cond_config(
     elif meta_base_in_dim is not None:
         base_in_dim = meta_base_in_dim
     else:
-        base_in_dim = _infer_base_in_dim_from_hints(
+        is_pure_lora_ckpt = (ckpt_in_dim is None) and (lora_checkpoint is not None)
+        inferred_opt = _infer_base_in_dim_from_hints_optional(
             base_dit_path=base_dit_path,
             base_model_id=base_model_id,
             vae_path=vae_path,
+            sibling_meta=sibling_meta,
+            trust_default_13b_model_id=(not is_pure_lora_ckpt),
         )
+        if inferred_opt is not None:
+            base_in_dim = inferred_opt
+        elif is_pure_lora_ckpt:
+            raise ValueError(
+                f"Pure LoRA checkpoint `{lora_checkpoint}` contains no `patch_embedding.weight` and no reliable "
+                "backbone channel indicator (`base_in_dim`/`in_dim`/`model_id_with_origin_paths` in metadata, "
+                "`--base_dit_path`, or `--vae_path`); refusing to guess 16ch vs 48ch backbone."
+            )
+        else:
+            base_in_dim = 16
 
     meta_cond_mode = sibling_meta.get("vfi_cond_mode")
     if meta_cond_mode is not None:
@@ -1389,6 +1460,27 @@ def resolve_vfi_cond_config(
         if meta_cond_mode not in VFI_COND_MODES:
             raise ValueError(
                 f"Invalid `vfi_cond_mode='{meta_cond_mode}'` in `{meta_source}`; expected one of {VFI_COND_MODES}."
+            )
+
+    # Always validate metadata internal self-consistency (regardless of explicit CLI override)
+    meta_in_dim: Optional[int] = int(sibling_meta["in_dim"]) if sibling_meta.get("in_dim") is not None else None
+    if meta_cond_mode is not None:
+        meta_is_token = is_vfi_token_cond_mode(meta_cond_mode)
+        if meta_in_dim is not None:
+            if meta_is_token and meta_in_dim != base_in_dim:
+                raise ValueError(
+                    f"Corrupted metadata in `{meta_source}`: `vfi_cond_mode='{meta_cond_mode}'` expects "
+                    f"`in_dim={base_in_dim}`, but found `in_dim={meta_in_dim}`."
+                )
+            if (not meta_is_token) and meta_in_dim not in VFI_CHANNEL_SPEC_BY_IN_DIM:
+                raise ValueError(
+                    f"Corrupted metadata in `{meta_source}`: channel-concat `vfi_cond_mode='{meta_cond_mode}'` "
+                    f"cannot have `in_dim={meta_in_dim}`."
+                )
+        if meta_is_token and sibling_meta.get("vfi_use_mask") is True:
+            raise ValueError(
+                f"Corrupted metadata in `{meta_source}`: `vfi_cond_mode='{meta_cond_mode}'` cannot have "
+                "`vfi_use_mask=True`."
             )
 
     explicit_cond_mode = None if vfi_cond_mode in (None, "auto") else str(vfi_cond_mode)
@@ -1428,17 +1520,21 @@ def resolve_vfi_cond_config(
             f"token-concat `vfi_cond_mode='{resolved_cond_mode}'` (expected native `{base_in_dim}ch`)."
         )
 
-    if explicit_cond_mode is None and meta_cond_mode is not None and sibling_meta.get("in_dim") is not None:
-        meta_in_dim = int(sibling_meta["in_dim"])
-        if is_token_mode and meta_in_dim != base_in_dim:
+    # Unconditionally forbid cross-family (token-concat <-> channel-concat) overrides against sibling metadata
+    # (critical for pure LoRA checkpoints that lack `patch_embedding.weight`).
+    if meta_cond_mode is not None and is_vfi_token_cond_mode(meta_cond_mode) != is_token_mode:
+        raise ValueError(
+            f"Metadata in `{meta_source}` specifies `vfi_cond_mode='{meta_cond_mode}'` "
+            f"({'token-concat' if is_vfi_token_cond_mode(meta_cond_mode) else 'channel-concat'}), "
+            f"which is architecturally incompatible with requested `vfi_cond_mode='{resolved_cond_mode}'`."
+        )
+    if meta_in_dim is not None:
+        meta_dim_is_token = meta_in_dim in VFI_SUPPORTED_BASE_IN_DIMS
+        if meta_dim_is_token != is_token_mode:
             raise ValueError(
-                f"Corrupted metadata in `{meta_source}`: `vfi_cond_mode='{resolved_cond_mode}'` expects "
-                f"`in_dim={base_in_dim}`, but found `in_dim={meta_in_dim}`."
-            )
-        if (not is_token_mode) and meta_in_dim not in VFI_CHANNEL_SPEC_BY_IN_DIM:
-            raise ValueError(
-                f"Corrupted metadata in `{meta_source}`: channel-concat `vfi_cond_mode='{resolved_cond_mode}'` "
-                f"cannot have `in_dim={meta_in_dim}`."
+                f"Metadata in `{meta_source}` records `in_dim={meta_in_dim}` "
+                f"({'token-concat' if meta_dim_is_token else 'channel-concat'}), "
+                f"which is architecturally incompatible with `vfi_cond_mode='{resolved_cond_mode}'`."
             )
 
     if is_token_mode:
@@ -1446,11 +1542,6 @@ def resolve_vfi_cond_config(
             raise ValueError(
                 f"Token-concat `vfi_cond_mode='{resolved_cond_mode}'` uses native pretrained `{base_in_dim}ch` "
                 "patch_embedding without channel phase mask (`vfi_use_mask=False`); cannot combine with `--vfi_use_mask`."
-            )
-        if explicit_cond_mode is None and sibling_meta.get("vfi_use_mask") is True:
-            raise ValueError(
-                f"Corrupted metadata in `{meta_source}`: `vfi_cond_mode='{resolved_cond_mode}'` cannot have "
-                "`vfi_use_mask=True`."
             )
         resolved_use_mask = False
     else:

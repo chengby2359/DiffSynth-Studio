@@ -113,14 +113,14 @@ import sys
 from diffsynth.models.wan_video_vfi import resolve_vfi_cond_config
 
 def _parse_tri_bool(raw):
-    s = (raw or '').strip().lower()
-    if s in ('', 'auto', 'none'):
+    s = (raw or '').lower()
+    if s in ('', 'auto'):
         return None
-    if s in ('1', 'true', 'yes', 'on'):
+    if s in ('1', 'true'):
         return True
-    if s in ('0', 'false', 'no', 'off'):
+    if s in ('0', 'false'):
         return False
-    raise ValueError('Invalid tri-state bool VFI_USE_MASK=' + repr(raw))
+    raise ValueError('Invalid VFI_USE_MASK=' + repr(raw) + '; expected auto, 1, true, 0, or false.')
 
 cfg = resolve_vfi_cond_config(
     dit_checkpoint=sys.argv[1] or None,
@@ -133,7 +133,11 @@ cfg = resolve_vfi_cond_config(
     vae_path=sys.argv[8] or None,
 )
 print(cfg['base_in_dim'])
-" "${DIT_CKPT}" "${LORA_CKPT}" "${VFI_COND_MODE}" "${VFI_PRE_INTERP_MODE}" "${VFI_USE_MASK}" "${VFI_CHANNEL_ORDER}" "${BASE_DIT_PATH:-}" "${VAE_PATH}" 2>/dev/null || true)"
+" "${DIT_CKPT}" "${LORA_CKPT}" "${VFI_COND_MODE}" "${VFI_PRE_INTERP_MODE}" "${VFI_USE_MASK}" "${VFI_CHANNEL_ORDER}" "${BASE_DIT_PATH:-}" "${VAE_PATH}")"
+if [[ "${RESOLVED_BASE_IN_DIM}" != "16" && "${RESOLVED_BASE_IN_DIM}" != "48" ]]; then
+  echo "[Error] Failed to resolve valid VFI base_in_dim (16 or 48), got '${RESOLVED_BASE_IN_DIM}'." >&2
+  exit 1
+fi
 
 SHOULD_RUN_WAN22_ORACLE=0
 if [[ "${RUN_WAN22_VAE_ORACLE}" == "1" || "${RUN_WAN22_VAE_ORACLE,,}" == "true" ]]; then
@@ -174,6 +178,9 @@ if [[ "${VFI_USE_MASK}" == "1" || "${VFI_USE_MASK,,}" == "true" ]]; then
   OPT_INFER_ARGS+=(--vfi_use_mask)
 elif [[ "${VFI_USE_MASK}" == "0" || "${VFI_USE_MASK,,}" == "false" ]]; then
   OPT_INFER_ARGS+=(--no_vfi_mask)
+elif [[ -n "${VFI_USE_MASK}" && "${VFI_USE_MASK,,}" != "auto" ]]; then
+  echo "[Error] Invalid VFI_USE_MASK='${VFI_USE_MASK}'; expected auto, 1, true, 0, or false." >&2
+  exit 1
 fi
 if [[ -n "${VFI_RIFE_REPO_DIR}" ]]; then
   OPT_INFER_ARGS+=(--vfi_rife_repo_dir "${VFI_RIFE_REPO_DIR}")

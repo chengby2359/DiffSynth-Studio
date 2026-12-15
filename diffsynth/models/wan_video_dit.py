@@ -670,11 +670,11 @@ class WanModel(torch.nn.Module):
                 context: torch.Tensor,
                 clip_feature: Optional[torch.Tensor] = None,
                 y: Optional[torch.Tensor] = None,
+                use_gradient_checkpointing: bool = False,
+                use_gradient_checkpointing_offload: bool = False,
                 vfi_cond_latents: Optional[torch.Tensor] = None,
                 vfi_cond_frame_indices: Optional[torch.Tensor] = None,
                 vfi_token_cond_meta: Optional[dict] = None,
-                use_gradient_checkpointing: bool = False,
-                use_gradient_checkpointing_offload: bool = False,
                 **kwargs,
                 ):
         t = self.time_embedding(
