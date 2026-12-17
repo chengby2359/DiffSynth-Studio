@@ -16,6 +16,8 @@
 *.msc
 *.mv
 log*.txt
+AGENTS.md
+STATE.md
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
