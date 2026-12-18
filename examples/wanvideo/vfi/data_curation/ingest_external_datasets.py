@@ -65,6 +65,7 @@ DATASET_DEFAULT_STRIDES: dict[str, tuple[int, ...]] = {
     "gopro_train": (1, 2, 4),
     "bvi_dvc": (1, 2),
     "bvi_hfr": (1, 2, 4),
+    "bvi_vfi": (1, 2, 4),
     "inter4k": (1, 2, 4),
     "sportsslomo": (1, 2, 4),
     "custom_hfr": (1, 2),
@@ -77,6 +78,7 @@ DATASET_DEFAULT_FPS: dict[str, float] = {
     "gopro_train": 240.0,
     "bvi_dvc": 60.0,
     "bvi_hfr": 120.0,
+    "bvi_vfi": 120.0,
     "inter4k": 60.0,
     "sportsslomo": 240.0,
     "custom_hfr": 60.0,
@@ -93,6 +95,7 @@ DATASET_DEFAULT_MIN_VIDEO_FPS: dict[str, float] = {
     "sportsslomo": 0.0,
     "bvi_dvc": 45.0,
     "bvi_hfr": 45.0,
+    "bvi_vfi": 45.0,
     "inter4k": 45.0,
     "custom_hfr": 45.0,
 }
@@ -1503,6 +1506,12 @@ def ingest_and_score_external_dataset(
             "(full corpus mode). Models trained on this manifest must NOT report SportsSloMo test benchmark metrics.",
             flush=True,
         )
+    if ds_low in ("bvi_hfr", "bvi_vfi") and rank == 0:
+        print(
+            f"[External Ingest][Notice] Ingesting `{ds_low}` into training pool. "
+            "Models trained on this manifest must NOT report test benchmark metrics on BVI-HFR / BVI-VFI / UVG.",
+            flush=True,
+        )
 
     source_counters: Counter = Counter()
     gate_reject_counts: Counter = Counter()
@@ -1763,7 +1772,7 @@ def parse_args():
     p = argparse.ArgumentParser(
         description=(
             "Ingest & score external high-frame-rate datasets (Inter4K, X-TRAIN, SportsSloMo, "
-            "Adobe240fps, BVI-HFR, custom HFR) with full-GT-frame dHash anti-leakage and optional "
+            "Adobe240fps, BVI-HFR, BVI-VFI, custom HFR) with full-GT-frame dHash anti-leakage and optional "
             "lock-free `torchrun` multi-GPU sharding + resume."
         )
     )
@@ -1772,7 +1781,7 @@ def parse_args():
         "--dataset_name",
         type=str,
         required=True,
-        help="e.g. `inter4k`, `x4k1000fps_train`, `sportsslomo`, `adobe240fps`, `bvi_hfr`, `custom_hfr`",
+        help="e.g. `inter4k`, `x4k1000fps_train`, `sportsslomo`, `adobe240fps`, `bvi_hfr`, `bvi_vfi`, `custom_hfr`",
     )
     p.add_argument("--output_jsonl", type=str, required=True)
     p.add_argument("--num_frames", type=int, default=65, help="Target GT clip length (default: 65).")

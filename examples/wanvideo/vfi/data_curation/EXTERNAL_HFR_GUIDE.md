@@ -19,6 +19,8 @@
 | **X-TRAIN** (`X4K1000FPS`) | `x4k1000fps_train` | 4,408 个 PNG 目录 / `768×768` / 1000fps / 65 帧 | `1` | 官方仅 65 帧，仅 `st=1` 生效；务必**只放 `train/`**、勿混入 `val/` 或 `X-TEST`（黑名单已补全 `test01_`–`test15_`） |
 | **SportsSloMo** | `sportsslomo` | 8,498 条预切 MP4 序列（源自 ~259 条 YouTube 240fps 慢放源视频） | `1,2,4` | ① **严禁运行官方 9 帧拆帧脚本**，直接扫描解压出的 `.mp4`；② 代码已默认 `--max_frames 0` 且对慢放容器默认 `min_fps_for_video=0.0`；③ **因官方 Splits 链接失效改用全量训练，使用该语料训练的模型不得在 SportsSloMo 上汇报评测指标** |
 | **Adobe240fps**（替代 BVI-DVC） | `adobe240fps` | 133 条原始视频（~2.8 GB）/ 720p / 240fps / 数百–数千帧 | `1,2,4` | 原生兼容 `.mp4`/`.mov`/`.m4v`，体积小、手持大运动丰富，完美覆盖 `st=1,2,4` |
+| **BVI-HFR**（120Hz 精品） | `bvi_hfr` | 22 条原始 8-bit `yuv420p` / `1920×1080` / 120fps / 10s（1,200 帧） | `1,2,4` | `STAGE=prep_bvi` 直接从 `Source_Sequences_120Hz.zip` 流式管道转短 GOP CRF-15 `.mp4`（**零 82GB 临时解压落盘**，自动兼容 zip 路径空格与大小整除校验） |
+| **BVI-VFI**（120Hz 精品） | `bvi_vfi` | 36 条 1080p 120fps GT `.mp4` / 5s（600 帧，含 22 条 BVI-HFR + 14 条 UVG/LIVE-YT-HFR 等独有源） | `1,2,4` | ① `STAGE=prep_bvi` **默认按场景名自动剔除与 BVI-HFR 重合的 22 条序列**，保留完整 10s BVI-HFR + 仅约 14 条独有 BVI-VFI 序列，并重编码为短 GOP CRF-15 `.mp4`；② **训入后不得在 BVI-HFR / BVI-VFI / UVG 上汇报评测指标** |
 | ~~原版 BVI-DVC~~ | ~~`bvi_dvc`~~ | 800 条 / 270p–4K / 24–120fps / **仅 64 帧** | — | **不参与 65 帧主训练**：官方严格截断为 64 帧，65 帧入库必为 0 产出（且 CLI 默认 Fail-Fast 报错）；切勿尾帧复制凑 65 帧 |
 
 ---
@@ -30,11 +32,17 @@
 ```text
 /DATA/cby/data/vfi_hfr/
 ├── raw/
-│   └── inter4k_uhd/             # 下载解压的 Inter4K 原始 4K 60fps MP4 (1.mp4 ~ 1000.mp4)
+│   ├── inter4k_uhd/             # 下载解压的 Inter4K 原始 4K 60fps MP4 (1.mp4 ~ 1000.mp4)
+│   ├── BVI-HFR/
+│   │   └── Source_Sequences_120Hz.zip   # BVI-HFR 原始 1080p 120fps 8-bit YUV 压缩包 (无需手动解压!)
+│   └── BVI-VFI/
+│       └── bvi_vfi_1080p_120hz_gt.zip   # BVI-VFI 1080p 120fps GT MP4 压缩包 (无需手动解压!)
 ├── inter4k_1080p_train/         # STAGE=prep_inter4k 自动生成的 1..800.mp4 (1080p, CRF 15, g=16)
 ├── x4k1000fps_train/            # 仅 X-TRAIN 解压目录 (如 002/occ008.320/00000.png..00064.png)
 ├── sportsslomo/                 # SportsSloMo 原始长 .mp4 视频集合 (不拆 9 帧！)
-└── adobe240fps/                 # Adobe240fps 原始 240fps 视频 (.mp4 / .mov / .m4v 均可直读)
+├── adobe240fps/                 # Adobe240fps 原始 240fps 视频 (.mp4 / .mov / .m4v 均可直读)
+├── bvi_hfr/                     # STAGE=prep_bvi 流式转码生成的 22 条 1080p 120fps MP4 (CRF 15, g=16)
+└── bvi_vfi/                     # STAGE=prep_bvi 去重+转码生成的独有 BVI-VFI 1080p 120fps MP4 (CRF 15, g=16)
 ```
 
 ### 各库获取渠道与检查清单
@@ -53,6 +61,21 @@
    - **切勿执行官方 `extract_frames.py`**（9 帧目录会被 `< 65` 全部过滤）；无需手工切段，入库器会自动全片扫描（`--max_frames 0`）并按镜头切分，Stage-3 默认对 `hfr` 允许每视频最多 8 个非重叠窗口。
 4. **Adobe240fps（替代 BVI-DVC）**：
    - 官方页面：`https://www.cs.ubc.ca/labs/imager/tr/2017/DeepVideoDeblurring/` 下载 `DeepVideoDeblurring_Dataset_Original_High_FPS_Videos.zip`（约 2.8 GB），解压至 `/DATA/cby/data/vfi_hfr/adobe240fps/`（`.m4v`/`.mov`/`.mp4` 均已原生支持）。
+5. **BVI-HFR & BVI-VFI（1080p 120Hz 精品 HFR，自动流式转码与跨库去重）**：
+   - 将下载好的 `Source_Sequences_120Hz.zip` 放在 `/DATA/cby/data/vfi_hfr/raw/BVI-HFR/`，`bvi_vfi_1080p_120hz_gt.zip` 放在 `/DATA/cby/data/vfi_hfr/raw/BVI-VFI/`（**无需手动解压，节省 ~82 GB 原始 YUV 磁盘空间**）。
+   - 执行一次预处理阶段（[`prep_bvi_datasets.py`](prep_bvi_datasets.py) 会自动从 zip 管道直喂 `ffmpeg` 转短 GOP CRF-15 `yuv420p` `.mp4`，并默认从 `bvi_vfi` 自动剔除与 `bvi_hfr` 重合的 22 条场景，支持断点续跑；详细结果写入 `./outputs/vfi_curation/external_scores/prep_bvi_summary.json`）：
+     ```bash
+     STAGE=prep_bvi bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+     ```
+   - 如仅新增这两个库且此前已入库了另外四个库，可直接增量跑：
+     ```bash
+     DATASETS="bvi_hfr,bvi_vfi" STAGE=ingest bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+     OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
+     OPENVID_SCORES=./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl \
+     STAGE=merge bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+     OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
+     STAGE=smoke bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+     ```
 
 ---
 
@@ -76,8 +99,9 @@
 [`scripts/ingest_hfr_8xa100.sh`](../scripts/ingest_hfr_8xa100.sh) 已内置你的全部 `/DATA/cby/...` 路径，默认使用 `torchrun --standalone --nproc_per_node=8` 无 NCCL 分片 + 断点续跑（`RESUME=1`）：
 
 ```bash
-# Step 1) (仅需一次) 将 Inter4K 原始 4K Train (1..800) 预缩放到 1080p 60fps
+# Step 1) (仅需一次) 预处理 Inter4K 4K Train (1..800) 与 BVI-HFR / BVI-VFI 120Hz 压缩包 -> 短 GOP 1080p CRF15 MP4
 STAGE=prep_inter4k bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+STAGE=prep_bvi bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 
 # Step 2) 一键执行：8 卡打分入库 (ingest) -> 合并 OpenVidHD 生成 manifests_with_hfr (merge) -> 10 秒 DataLoader 冒烟 (smoke)
 # 注：只会处理本地已存在的 HFR 子目录，缺哪个库会自动提示跳过；若先下好了其中两三个库也能直接跑
@@ -138,6 +162,8 @@ ALL_SCORES="${ALL_SCORES},./outputs/vfi_curation/external_scores/inter4k_scores.
 ALL_SCORES="${ALL_SCORES},./outputs/vfi_curation/external_scores/x4k1000fps_train_scores.jsonl"
 ALL_SCORES="${ALL_SCORES},./outputs/vfi_curation/external_scores/sportsslomo_scores.jsonl"
 ALL_SCORES="${ALL_SCORES},./outputs/vfi_curation/external_scores/adobe240fps_scores.jsonl"
+ALL_SCORES="${ALL_SCORES},./outputs/vfi_curation/external_scores/bvi_hfr_scores.jsonl"
+ALL_SCORES="${ALL_SCORES},./outputs/vfi_curation/external_scores/bvi_vfi_scores.jsonl"
 
 python examples/wanvideo/vfi/data_curation/build_curated_manifest.py \
   --score_jsonl "${ALL_SCORES}" \
@@ -163,6 +189,8 @@ MULTI_BASE="${MULTI_BASE},inter4k=/DATA/cby/data/vfi_hfr/inter4k_1080p_train"
 MULTI_BASE="${MULTI_BASE},x4k1000fps_train=/DATA/cby/data/vfi_hfr/x4k1000fps_train"
 MULTI_BASE="${MULTI_BASE},sportsslomo=/DATA/cby/data/vfi_hfr/sportsslomo"
 MULTI_BASE="${MULTI_BASE},adobe240fps=/DATA/cby/data/vfi_hfr/adobe240fps"
+MULTI_BASE="${MULTI_BASE},bvi_hfr=/DATA/cby/data/vfi_hfr/bvi_hfr"
+MULTI_BASE="${MULTI_BASE},bvi_vfi=/DATA/cby/data/vfi_hfr/bvi_vfi"
 
 # 方式 A：使用 curate_openvidhd_8xa100.sh 一键执行 5B 两阶段课程退火 (Stage 1 main_100k -> Stage 2 anneal_20k)
 MODE=curriculum \

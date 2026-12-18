@@ -266,9 +266,10 @@ SEA_RAFT_REPO_DIR=/path/to/SEA-RAFT \
 SEA_RAFT_CKPT=/path/to/Tartan-C-T-TSKH-spring540x960-M.pth \
 bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
 
-# 3) (可选) 接入开源高帧率库 (Inter4K Train / X-TRAIN / SportsSloMo / Adobe240fps) 与合成 2.5D 视差遮挡序列
-#    详细下载、1080p 预缩放、8 卡无 NCCL 断点入库与防泄漏说明见 `data_curation/EXTERNAL_HFR_GUIDE.md`
+# 3) (可选) 接入开源高帧率库 (Inter4K Train / X-TRAIN / SportsSloMo / Adobe240fps / BVI-HFR / BVI-VFI) 与合成 2.5D 视差遮挡序列
+#    详细下载、1080p/BVI 短 GOP 预转码、8 卡无 NCCL 断点入库与防泄漏说明见 `data_curation/EXTERNAL_HFR_GUIDE.md`
 STAGE=prep_inter4k bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+STAGE=prep_bvi bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
 OPENVID_SCORES=./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl \
 STAGE=all bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
@@ -297,7 +298,7 @@ OFFLINE=1 \
 STAGE1_LR=6e-5 \
 STAGE2_LR=1e-5 \
 MANIFEST_DIR=./outputs/vfi_curation/manifests_with_hfr \
-MULTI_BASE_PATH="openvidhd=/path/to/OpenVidHD/videos,inter4k=/DATA/cby/data/vfi_hfr/inter4k_1080p_train,x4k1000fps_train=/DATA/cby/data/vfi_hfr/x4k1000fps_train,sportsslomo=/DATA/cby/data/vfi_hfr/sportsslomo,adobe240fps=/DATA/cby/data/vfi_hfr/adobe240fps" \
+MULTI_BASE_PATH="openvidhd=/path/to/OpenVidHD/videos,inter4k=/DATA/cby/data/vfi_hfr/inter4k_1080p_train,x4k1000fps_train=/DATA/cby/data/vfi_hfr/x4k1000fps_train,sportsslomo=/DATA/cby/data/vfi_hfr/sportsslomo,adobe240fps=/DATA/cby/data/vfi_hfr/adobe240fps,bvi_hfr=/DATA/cby/data/vfi_hfr/bvi_hfr,bvi_vfi=/DATA/cby/data/vfi_hfr/bvi_vfi" \
 bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
 ```
 

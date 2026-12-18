@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 import imageio
 import numpy as np
@@ -39,10 +40,19 @@ from examples.wanvideo.vfi.data_curation.build_curated_manifest import (
     subsample_nested_half,
 )
 from examples.wanvideo.vfi.data_curation.ingest_external_datasets import (
+    DATASET_DEFAULT_FPS,
+    DATASET_DEFAULT_MIN_VIDEO_FPS,
+    DATASET_DEFAULT_STRIDES,
     build_benchmark_dhash_set,
     compute_image_dhash64,
     hamming_distance64,
     ingest_and_score_external_dataset,
+)
+from examples.wanvideo.vfi.data_curation.prep_bvi_datasets import (
+    canonicalize_bvi_scene_name,
+    compute_yuv_frame_bytes,
+    parse_yuv_spec_from_name,
+    prepare_bvi_datasets,
 )
 from examples.wanvideo.vfi.data_curation.quality_metrics import (
     DEFAULT_LOCAL_SEA_RAFT_REPO,
@@ -1552,6 +1562,190 @@ def test_codex_hfr_remediation_and_multigpu_ingest():
     print("  -> Passed!")
 
 
+def _rgb_clip_to_yuv420p_bytes(frames_rgb_u8: np.ndarray) -> bytes:
+    """Convert `(T, H, W, 3)` RGB uint8 array (even H, W) to raw planar `yuv420p` bytes."""
+    t_len, h, w, _ = frames_rgb_u8.shape
+    assert h % 2 == 0 and w % 2 == 0
+    chunks: list[bytes] = []
+    for t in range(t_len):
+        rgb = frames_rgb_u8[t].astype(np.float32)
+        r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+        y = np.clip(0.299 * r + 0.587 * g + 0.114 * b, 0, 255).astype(np.uint8)
+        u_full = np.clip(-0.168736 * r - 0.331264 * g + 0.5 * b + 128.0, 0, 255)
+        v_full = np.clip(0.5 * r - 0.418688 * g - 0.081312 * b + 128.0, 0, 255)
+        u = u_full.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3)).astype(np.uint8)
+        v = v_full.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3)).astype(np.uint8)
+        chunks.append(y.tobytes())
+        chunks.append(u.tobytes())
+        chunks.append(v.tobytes())
+    return b"".join(chunks)
+
+
+def test_bvi_hfr_and_bvi_vfi_prep_dedup_and_ingest():
+    print("[Test 10] Verifying BVI-HFR (.yuv zip stream) & BVI-VFI (GT .mp4 zip) prep, cross-corpus dedup & multi-source ingest...")
+    # 1. Verify dataset default registries
+    for ds_key in ("bvi_hfr", "bvi_vfi"):
+        assert DATASET_DEFAULT_STRIDES[ds_key] == (1, 2, 4)
+        assert DATASET_DEFAULT_FPS[ds_key] == 120.0
+        assert DATASET_DEFAULT_MIN_VIDEO_FPS[ds_key] == 45.0
+
+    # 2. Verify canonical scene matching across real BVI-HFR / BVI-VFI filenames (zero false collisions)
+    assert canonicalize_bvi_scene_name("Source Sequences - 120 Hz/bobblehead-120fps-360-1920x1080.yuv") == "bobblehead"
+    assert canonicalize_bvi_scene_name("bobblehead_1920x1080_120fps_GT.mp4") == "bobblehead"
+    assert canonicalize_bvi_scene_name("Source Sequences - 120 Hz/catch_track-120fps-360-1920x1080.yuv") == "catchtrack"
+    assert canonicalize_bvi_scene_name("catch_track_1920x1080_120fps_GT.mp4") == "catchtrack"
+    assert canonicalize_bvi_scene_name("water_ripples-120fps-360-1920x1080.yuv") == canonicalize_bvi_scene_name("water_ripples_1920x1080_120fps_GT.mp4")
+    distinct_scenes = [
+        "catch_1920x1080_120fps_GT.mp4",
+        "catch_track_1920x1080_120fps_GT.mp4",
+        "ready_1920x1080_120fps_GT.mp4",
+        "readysetgo_1920x1080_120fps_GT.mp4",
+        "yacht_1920x1080_120fps_GT.mp4",
+        "yacht_ride_1920x1080_120fps_GT.mp4",
+        "1runner_1920x1080_120fps_GT.mp4",
+        "3runners_1920x1080_120fps_GT.mp4",
+    ]
+    assert len({canonicalize_bvi_scene_name(s) for s in distinct_scenes}) == len(distinct_scenes)
+
+    w_p, h_p, fps_p, pf_p = parse_yuv_spec_from_name("Source Sequences - 120 Hz/bobblehead-120fps-360-1920x1080.yuv")
+    assert (w_p, h_p, fps_p, pf_p) == (1920, 1080, 120.0, "yuv420p")
+    assert parse_yuv_spec_from_name("mini-60fps-160x96.yuv") == (160, 96, 60.0, "yuv420p")
+    assert compute_yuv_frame_bytes(1920, 1080, "yuv420p") * 1200 == 3732480000
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        clip_small = _make_textured_moving_clip(65, h=240, w=416, mode="clean_fg_accel")
+        yuv_bytes = _rgb_clip_to_yuv420p_bytes(clip_small)
+        src_mp4 = os.path.join(tmpdir, "src_120fps.mp4")
+        imageio.mimwrite(src_mp4, clip_small, fps=120)
+
+        # Build mock BVI-HFR zip (with spaces in dir name + __MACOSX junk)
+        hfr_zip = os.path.join(tmpdir, "Source_Sequences_120Hz.zip")
+        with zipfile.ZipFile(hfr_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("Source Sequences - 120 Hz/bobblehead-120fps-360-416x240.yuv", yuv_bytes)
+            zf.writestr("Source Sequences - 120 Hz/catch_track-120fps-360-416x240.yuv", yuv_bytes)
+            zf.writestr("__MACOSX/Source Sequences - 120 Hz/._bobblehead-120fps-360-416x240.yuv", b"junk")
+
+        # Build mock BVI-VFI zip (2 overlapping with BVI-HFR + 1 unique scene)
+        vfi_zip = os.path.join(tmpdir, "bvi_vfi_1080p_120hz_gt.zip")
+        with zipfile.ZipFile(vfi_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(src_mp4, arcname="bobblehead_416x240_120fps_GT.mp4")
+            zf.write(src_mp4, arcname="catch_track_416x240_120fps_GT.mp4")
+            zf.write(src_mp4, arcname="beauty_416x240_120fps_GT.mp4")
+
+        hfr_out = os.path.join(tmpdir, "bvi_hfr")
+        vfi_out = os.path.join(tmpdir, "bvi_vfi")
+        sum_json = os.path.join(tmpdir, "prep_bvi_summary.json")
+
+        summary = prepare_bvi_datasets(
+            bvi_hfr_raw=hfr_zip,
+            bvi_hfr_out_dir=hfr_out,
+            bvi_vfi_raw=vfi_zip,
+            bvi_vfi_out_dir=vfi_out,
+            dedup_vfi_against_hfr=True,
+            jobs=2,
+            ffmpeg_threads=1,
+            summary_json_path=sum_json,
+        )
+        assert os.path.isfile(sum_json)
+        assert summary["bvi_hfr"]["ready_mp4_count"] == 2
+        assert summary["bvi_hfr"]["converted"] == 2
+        assert summary["bvi_vfi"]["ready_mp4_count"] == 1
+        assert summary["bvi_vfi"]["ready_mp4_files"] == ["beauty_416x240_120fps_GT.mp4"]
+        assert len(summary["bvi_vfi"]["skipped_overlap_with_hfr"]) == 2
+
+        # Re-running prep must resume cleanly with 0 re-encodes
+        summary_resume = prepare_bvi_datasets(
+            bvi_hfr_raw=hfr_zip,
+            bvi_hfr_out_dir=hfr_out,
+            bvi_vfi_raw=vfi_zip,
+            bvi_vfi_out_dir=vfi_out,
+            dedup_vfi_against_hfr=True,
+            jobs=2,
+            ffmpeg_threads=1,
+        )
+        assert summary_resume["bvi_hfr"]["converted"] == 0 and summary_resume["bvi_hfr"]["skipped_existing"] == 2
+        assert summary_resume["bvi_vfi"]["converted"] == 0 and summary_resume["bvi_vfi"]["skipped_existing"] == 1
+
+        # All-overlapping BVI-VFI archive must NOT create an empty output directory
+        vfi_only_dup_zip = os.path.join(tmpdir, "bvi_vfi_only_dup.zip")
+        with zipfile.ZipFile(vfi_only_dup_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(src_mp4, arcname="bobblehead_416x240_120fps_GT.mp4")
+        vfi_empty_out = os.path.join(tmpdir, "bvi_vfi_should_not_exist")
+        sum_dup_only = prepare_bvi_datasets(
+            bvi_hfr_raw=None,
+            bvi_hfr_out_dir=hfr_out,
+            bvi_vfi_raw=vfi_only_dup_zip,
+            bvi_vfi_out_dir=vfi_empty_out,
+            dedup_vfi_against_hfr=True,
+            jobs=1,
+            ffmpeg_threads=1,
+        )
+        assert sum_dup_only["bvi_vfi"]["ready_mp4_count"] == 0
+        assert not os.path.exists(vfi_empty_out), "Should not create empty dir when 100% of BVI-VFI entries overlap BVI-HFR"
+
+        # Truncated raw YUV must fail fast with size divisibility error
+        bad_yuv_zip = os.path.join(tmpdir, "bad_yuv.zip")
+        with zipfile.ZipFile(bad_yuv_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("broken-120fps-360-416x240.yuv", yuv_bytes[:-17])
+        try:
+            prepare_bvi_datasets(
+                bvi_hfr_raw=bad_yuv_zip,
+                bvi_hfr_out_dir=os.path.join(tmpdir, "bad_out"),
+                jobs=1,
+                ffmpeg_threads=1,
+            )
+            raise AssertionError("Expected ValueError for truncated raw YUV file!")
+        except ValueError as e:
+            assert "not divisible" in str(e)
+
+        # End-to-end ingestion + OpenVidHDVFIDataset 5B loading for both `bvi_hfr` and `bvi_vfi`
+        scorer = VFIMotionComplexityScorer(backend="diff_proxy", device="cpu", proxy_size=(120, 208))
+        permissive_gates = CurationGateConfig(min_sharpness=0.0, min_blur_ratio=0.0, max_linear_psnr=100.0)
+        hfr_jsonl = os.path.join(tmpdir, "bvi_hfr_scores.jsonl")
+        vfi_jsonl = os.path.join(tmpdir, "bvi_vfi_scores.jsonl")
+        hfr_recs = ingest_and_score_external_dataset(
+            data_root=hfr_out,
+            dataset_name="bvi_hfr",
+            output_jsonl=hfr_jsonl,
+            motion_scorer=scorer,
+            sample_strides=[1, 2, 4],
+            gates=permissive_gates,
+            capture_fps=120.0,
+        )
+        vfi_recs = ingest_and_score_external_dataset(
+            data_root=vfi_out,
+            dataset_name="bvi_vfi",
+            output_jsonl=vfi_jsonl,
+            motion_scorer=scorer,
+            sample_strides=[1, 2, 4],
+            gates=permissive_gates,
+            capture_fps=120.0,
+        )
+        assert len(hfr_recs) == 2 and all(r.source_group == "hfr" and abs(r.fps - 120.0) < 1e-3 for r in hfr_recs)
+        assert len(vfi_recs) == 1 and all(r.source_group == "hfr" and abs(r.fps - 120.0) < 1e-3 for r in vfi_recs)
+
+        merged_jsonl = os.path.join(tmpdir, "bvi_merged.jsonl")
+        save_window_records_jsonl(hfr_recs + vfi_recs, merged_jsonl)
+        ds = OpenVidHDVFIDataset(
+            base_path=f"bvi_hfr={hfr_out},bvi_vfi={vfi_out}",
+            metadata_path=merged_jsonl,
+            num_frames=65,
+            vfi_stride=4,
+            height=480,
+            width=832,
+            spatial_divisor=32,
+            random_temporal_crop=False,
+            max_retries=1,
+        )
+        assert len(ds) == 3
+        for idx in range(len(ds)):
+            item = ds[idx]
+            assert len(item["video"]) == 65
+            assert len(item["vfi_video"]) == 17
+            assert item["video"][0].size == (832, 480)
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
@@ -1562,4 +1756,5 @@ if __name__ == "__main__":
     test_visualize_curation_and_resume_funnel()
     test_window_level_dhash_dedup_in_long_video()
     test_codex_hfr_remediation_and_multigpu_ingest()
+    test_bvi_hfr_and_bvi_vfi_prep_dedup_and_ingest()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

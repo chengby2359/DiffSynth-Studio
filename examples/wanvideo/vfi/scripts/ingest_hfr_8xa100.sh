@@ -5,18 +5,23 @@ set -euo pipefail
 # 8x A100 External HFR Dataset Preparation, Multi-GPU Anti-Leakage Ingestion,
 # Multi-Source Stage-3 Merging & DataLoader Smoke Verification Launcher
 #
-# Target 65-frame HFR recipe (replaces 64-frame BVI-DVC with Adobe240fps):
+# Target 65-frame HFR recipe (replaces 64-frame BVI-DVC with Adobe240fps + BVI-HFR/BVI-VFI):
 #   1) Inter4K (official Train 1..800, recommended 1080p 60fps Lanczos 2x pre-downscale)
 #   2) X-TRAIN / X4K1000FPS (train/ only, 65-frame PNG dirs, stride=1)
 #   3) SportsSloMo (full downloaded corpus — do NOT report SportsSloMo test metrics!)
 #   4) Adobe240fps (240fps handheld videos, natively supports .mp4/.mov/.m4v)
+#   5) BVI-HFR (22x 1080p 120fps 10s raw .yuv -> short-GOP MP4, zero 82GB temp unpack)
+#   6) BVI-VFI (1080p 120fps 5s GT .mp4 -> short-GOP MP4, auto-deduped against BVI-HFR;
+#               do NOT report BVI-HFR / BVI-VFI / UVG test metrics!)
 #
 # Supported STAGE values:
 #   - STAGE=prep_inter4k : Pre-downscale Inter4K raw 4K Train (1..800) -> 1080p 60fps CRF15
+#   - STAGE=prep_bvi     : Stream-transcode BVI-HFR (.yuv zip/dir) & BVI-VFI (GT .mp4 zip/dir)
+#                          -> 1080p 120fps CRF15 short-GOP MP4 (dedups BVI-VFI vs BVI-HFR)
 #   - STAGE=ingest       : 8-GPU lock-free sharded SEA-RAFT scoring + resume
 #   - STAGE=merge        : Merge OpenVidHD + external HFR JSONLs -> manifests_with_hfr/
 #   - STAGE=smoke        : 10s OpenVidHDVFIDataset multi-source 5B DataLoader verification
-#   - STAGE=all          : Run ingest -> merge -> smoke (run prep_inter4k once beforehand)
+#   - STAGE=all          : Run ingest -> merge -> smoke (run prep_inter4k/prep_bvi beforehand)
 # ======================================================================================
 
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
@@ -25,7 +30,7 @@ if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
 
-STAGE="${STAGE:-all}"  # prep_inter4k | ingest | merge | smoke | all
+STAGE="${STAGE:-all}"  # prep_inter4k | prep_bvi | ingest | merge | smoke | all
 NUM_GPUS="${NUM_GPUS:-8}"
 MASTER_PORT="${MASTER_PORT:-}"
 RESUME="${RESUME:-1}"
@@ -48,6 +53,16 @@ INTER4K_DIR="${INTER4K_DIR:-${HFR_ROOT}/inter4k_1080p_train}"
 XTRAIN_DIR="${XTRAIN_DIR:-${HFR_ROOT}/x4k1000fps_train}"
 SPORTSSLOMO_DIR="${SPORTSSLOMO_DIR:-${HFR_ROOT}/sportsslomo}"
 ADOBE240_DIR="${ADOBE240_DIR:-${HFR_ROOT}/adobe240fps}"
+BVI_HFR_RAW="${BVI_HFR_RAW:-${HFR_ROOT}/raw/BVI-HFR/Source_Sequences_120Hz.zip}"
+BVI_VFI_RAW="${BVI_VFI_RAW:-${HFR_ROOT}/raw/BVI-VFI/bvi_vfi_1080p_120hz_gt.zip}"
+BVI_HFR_DIR="${BVI_HFR_DIR:-${HFR_ROOT}/bvi_hfr}"
+BVI_VFI_DIR="${BVI_VFI_DIR:-${HFR_ROOT}/bvi_vfi}"
+BVI_VFI_DEDUP_HFR="${BVI_VFI_DEDUP_HFR:-1}"
+BVI_YUV_PIX_FMT="${BVI_YUV_PIX_FMT:-yuv420p}"
+BVI_CRF="${BVI_CRF:-15}"
+BVI_GOP="${BVI_GOP:-16}"
+BVI_PREP_JOBS="${BVI_PREP_JOBS:-8}"
+BVI_FFMPEG_THREADS="${BVI_FFMPEG_THREADS:-4}"
 
 OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-./data/OpenVidHD/videos}"
 OPENVID_SCORES="${OPENVID_SCORES:-./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl}"
@@ -61,8 +76,8 @@ BENCHMARK_DHASH_CACHE="${BENCHMARK_DHASH_CACHE:-${EXT_SCORES_DIR}/benchmark_dhas
 MANIFEST_OUT_DIR="${MANIFEST_OUT_DIR:-./outputs/vfi_curation/manifests_with_hfr}"
 VISUALS_OUT_DIR="${VISUALS_OUT_DIR:-./outputs/vfi_curation/visuals_with_hfr}"
 
-# Comma-separated subset of datasets to ingest (defaults to all 4 target HFR corpora)
-DATASETS="${DATASETS:-inter4k,x4k1000fps_train,sportsslomo,adobe240fps}"
+# Comma-separated subset of datasets to ingest (defaults to all 6 target HFR corpora; missing dirs auto-skip)
+DATASETS="${DATASETS:-inter4k,x4k1000fps_train,sportsslomo,adobe240fps,bvi_hfr,bvi_vfi}"
 MAX_FRAMES="${MAX_FRAMES:-0}"
 MAX_WINDOWS_PER_SOURCE="${MAX_WINDOWS_PER_SOURCE:-12}"
 MAX_WINDOWS_PER_VIDEO="${MAX_WINDOWS_PER_VIDEO:-2}"
@@ -85,6 +100,8 @@ build_multi_base_path() {
   [[ -d "${XTRAIN_DIR}" ]] && spec="${spec},x4k1000fps_train=${XTRAIN_DIR}"
   [[ -d "${SPORTSSLOMO_DIR}" ]] && spec="${spec},sportsslomo=${SPORTSSLOMO_DIR}"
   [[ -d "${ADOBE240_DIR}" ]] && spec="${spec},adobe240fps=${ADOBE240_DIR}"
+  [[ -d "${BVI_HFR_DIR}" ]] && spec="${spec},bvi_hfr=${BVI_HFR_DIR}"
+  [[ -d "${BVI_VFI_DIR}" ]] && spec="${spec},bvi_vfi=${BVI_VFI_DIR}"
   if [[ -n "${SYNTH_SCORES}" && -f "${SYNTH_SCORES}" && -d "${SYNTH_DIR}" ]]; then
     spec="${spec},synth_parallax=${SYNTH_DIR}"
   fi
@@ -147,6 +164,27 @@ PY
   echo "[Prep Inter4K] Done. Ready ${INTER4K_SCALE_WIDTH}x${INTER4K_SCALE_HEIGHT} Train MP4 files: ${cnt} in '${INTER4K_DIR}'."
 }
 
+run_prep_bvi() {
+  mkdir -p "${EXT_SCORES_DIR}"
+  local bvi_args=(
+    --bvi_hfr_raw "${BVI_HFR_RAW}"
+    --bvi_hfr_out_dir "${BVI_HFR_DIR}"
+    --bvi_vfi_raw "${BVI_VFI_RAW}"
+    --bvi_vfi_out_dir "${BVI_VFI_DIR}"
+    --yuv_pix_fmt "${BVI_YUV_PIX_FMT}"
+    --crf "${BVI_CRF}"
+    --gop "${BVI_GOP}"
+    --jobs "${BVI_PREP_JOBS}"
+    --ffmpeg_threads "${BVI_FFMPEG_THREADS}"
+    --summary_json "${EXT_SCORES_DIR}/prep_bvi_summary.json"
+  )
+  if [[ "${BVI_VFI_DEDUP_HFR}" == "0" ]]; then
+    bvi_args+=(--no_dedup_vfi_against_hfr)
+  fi
+  echo "[Prep BVI] Preparing BVI-HFR ('${BVI_HFR_RAW}' -> '${BVI_HFR_DIR}') & BVI-VFI ('${BVI_VFI_RAW}' -> '${BVI_VFI_DIR}', dedup_vs_hfr=${BVI_VFI_DEDUP_HFR})..."
+  python examples/wanvideo/vfi/data_curation/prep_bvi_datasets.py "${bvi_args[@]}"
+}
+
 ingest_one_dataset() {
   local ds="$1"
   local droot="$2"
@@ -157,6 +195,10 @@ ingest_one_dataset() {
 
   if [[ ! -d "${droot}" ]]; then
     echo "[Ingest][Skip] Directory not found for '${ds}': ${droot}"
+    return 0
+  fi
+  if [[ -z "$(find "${droot}" -mindepth 1 -maxdepth 3 -type f -print -quit 2>/dev/null)" ]]; then
+    echo "[Ingest][Skip] Directory for '${ds}' contains 0 files: ${droot}"
     return 0
   fi
 
@@ -223,8 +265,14 @@ run_ingest() {
       adobe240fps)
         ingest_one_dataset "adobe240fps" "${ADOBE240_DIR}" "1,2,4" "${MAX_WINDOWS_PER_SOURCE}" "--min_fps_for_video 0.0"
         ;;
+      bvi_hfr|bvihfr|bvi-hfr)
+        ingest_one_dataset "bvi_hfr" "${BVI_HFR_DIR}" "1,2,4" "${MAX_WINDOWS_PER_SOURCE}" "--capture_fps 120"
+        ;;
+      bvi_vfi|bvivfi|bvi-vfi)
+        ingest_one_dataset "bvi_vfi" "${BVI_VFI_DIR}" "1,2,4" "${MAX_WINDOWS_PER_SOURCE}" "--capture_fps 120"
+        ;;
       *)
-        echo "[Error] Unsupported dataset token in DATASETS: '${ds}'. Expected inter4k,x4k1000fps_train,sportsslomo,adobe240fps" >&2
+        echo "[Error] Unsupported dataset token in DATASETS: '${ds}'. Expected inter4k,x4k1000fps_train,sportsslomo,adobe240fps,bvi_hfr,bvi_vfi" >&2
         exit 1
         ;;
     esac
@@ -350,6 +398,9 @@ case "${STAGE}" in
   prep_inter4k)
     run_prep_inter4k
     ;;
+  prep_bvi)
+    run_prep_bvi
+    ;;
   ingest)
     run_ingest
     ;;
@@ -365,7 +416,7 @@ case "${STAGE}" in
     run_smoke "${MANIFEST_OUT_DIR}/curated_main_100k.jsonl"
     ;;
   *)
-    echo "Unknown STAGE=${STAGE}. Choose from: prep_inter4k | ingest | merge | smoke | all" >&2
+    echo "Unknown STAGE=${STAGE}. Choose from: prep_inter4k | prep_bvi | ingest | merge | smoke | all" >&2
     exit 1
     ;;
 esac
