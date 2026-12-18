@@ -1640,6 +1640,35 @@ def _render_dataset_contact_sheet_png(
     return output_path
 
 
+def _interleave_by_bucket(
+    items: list[tuple[str, CuratedWindowRecord]],
+    seen_ids: set[str],
+) -> list[tuple[str, CuratedWindowRecord]]:
+    """Interleave `(bucket, record)` items round-robin across `extreme -> hard -> medium -> easy`."""
+    bucket_order = ("extreme", "hard", "medium", "easy")
+    grouped: dict[str, list[CuratedWindowRecord]] = defaultdict(list)
+    for bkt, rec in items:
+        if rec.clip_id in seen_ids:
+            continue
+        seen_ids.add(rec.clip_id)
+        grouped[bkt].append(rec)
+
+    ordered: list[tuple[str, CuratedWindowRecord]] = []
+    active = [b for b in bucket_order if grouped.get(b)]
+    # Preserve any unexpected bucket names defensively
+    for b in grouped:
+        if b not in active:
+            active.append(b)
+    if not active:
+        return ordered
+    max_len = max(len(grouped[b]) for b in active)
+    for i in range(max_len):
+        for b in active:
+            if i < len(grouped[b]):
+                ordered.append((b, grouped[b][i]))
+    return ordered
+
+
 def render_dataset_samples(
     cohorts: dict[str, list[CuratedWindowRecord]],
     diag: dict,
@@ -1649,9 +1678,15 @@ def render_dataset_samples(
     samples_per_dataset: int = 8,
     showcase_per_dataset: int = 2,
     export_preview_videos: bool = False,
+    preview_video_grids: Optional[int] = None,
     preview_fps: float = 16.0,
     openvid_basename_index: Optional[str] = None,
 ) -> dict:
+    if preview_video_grids is not None:
+        num_preview_grids = max(0, int(preview_video_grids))
+    else:
+        num_preview_grids = 1 if export_preview_videos else 0
+
     default_root, source_map = _parse_base_paths(videos_dir)
     basename_cache: dict[str, dict[str, str]] = {}
 
@@ -1672,7 +1707,7 @@ def render_dataset_samples(
     summaries = diag["cohorts"]
 
     per_dataset_pngs: dict[str, Optional[str]] = {}
-    per_dataset_mp4s: dict[str, Optional[str]] = {}
+    per_dataset_mp4s: dict[str, list[str]] = {}
     showcase_rows: list[tuple[str, str, str, CuratedWindowRecord, dict[int, np.ndarray], tuple[int, int]]] = []
     sample_status: dict[str, dict] = {}
 
@@ -1709,8 +1744,6 @@ def render_dataset_samples(
         queue = _build_stratified_candidate_queue(recs, target_count=max(samples_per_dataset, showcase_per_dataset, 4))
 
         picked_rows: list[tuple[str, str, str, CuratedWindowRecord, dict[int, np.ndarray], tuple[int, int]]] = []
-        grid_candidates: list[tuple[str, CuratedWindowRecord]] = []
-        picked_for_grid_buckets: set[str] = set()
         attempts = 0
         max_attempts = max(40, samples_per_dataset * 6)
 
@@ -1737,16 +1770,6 @@ def render_dataset_samples(
             badge = f"{bkt.upper()} · {rtag}"
             sub_tag = f"st={rec.sample_stride}"
             picked_rows.append((badge, BUCKET_COLORS.get(bkt, "#475569"), sub_tag, rec, fdict, orig_wh))
-            if bkt not in picked_for_grid_buckets and len(grid_candidates) < 4:
-                grid_candidates.append((f"{cname[:12]}:{bkt.upper()}", rec))
-                picked_for_grid_buckets.add(bkt)
-
-        # Backfill MP4 grid up to 4 clips if dataset had <4 buckets
-        for _, _, _, rec, _, _ in picked_rows:
-            if len(grid_candidates) >= 4:
-                break
-            if all(rec.clip_id != gc[1].clip_id for gc in grid_candidates):
-                grid_candidates.append((f"{cname[:12]}:{rec.motion_bucket.upper()}", rec))
 
         if picked_rows:
             safe_c = _safe_filename(cname)
@@ -1804,10 +1827,29 @@ def render_dataset_samples(
                         )
                     )
 
-            # Optional 2x2 65-frame MP4 preview video
-            if export_preview_videos and len(grid_candidates) >= 2:
-                grid_items: list[tuple[str, CuratedWindowRecord, dict[int, np.ndarray]]] = []
-                for lbl, rec in grid_candidates:
+            # Optional 2x2 65-frame MP4 preview video(s): supports 1 or N grids per dataset (4 distinct clips/grid)
+            exported_mp4s: list[str] = []
+            if num_preview_grids > 0:
+                target_clips = 4 * num_preview_grids
+                seen_vid_ids: set[str] = set()
+                # Prioritize already-verified clips from `picked_rows` interleaved by bucket,
+                # then draw additional stratified clips independently so N grids does not depend on `samples_per_dataset`.
+                vid_queue = _interleave_by_bucket(
+                    [(row[3].motion_bucket, row[3]) for row in picked_rows],
+                    seen_ids=seen_vid_ids,
+                )
+                extra_queue = _build_stratified_candidate_queue(recs, target_count=max(target_clips, 4))
+                vid_queue.extend(
+                    _interleave_by_bucket([(b, r) for b, _, r in extra_queue], seen_ids=seen_vid_ids)
+                )
+
+                decoded_grid_items: list[tuple[str, CuratedWindowRecord, dict[int, np.ndarray]]] = []
+                vid_attempts = 0
+                max_vid_attempts = max(40, target_clips * 4)
+                for bkt, rec in vid_queue:
+                    if len(decoded_grid_items) >= target_clips or vid_attempts >= max_vid_attempts:
+                        break
+                    vid_attempts += 1
                     full_loaded = _load_window_frames_with_meta(
                         rec,
                         default_root=default_root,
@@ -1819,17 +1861,41 @@ def render_dataset_samples(
                         allow_walk_fallback=allow_walk,
                     )
                     if full_loaded is not None:
-                        grid_items.append((lbl, rec, full_loaded[0]))
-                if len(grid_items) >= 2:
-                    mp4_path = os.path.join(samples_dir, f"{safe_c}_preview_2x2.mp4")
-                    per_dataset_mp4s[cname] = _save_grid_preview_mp4(grid_items, mp4_path, fps=preview_fps)
+                        lbl = f"{cname[:10]}:{bkt[:4].upper()} st={rec.sample_stride}"
+                        decoded_grid_items.append((lbl, rec, full_loaded[0]))
+
+                for g_idx in range(num_preview_grids):
+                    chunk = decoded_grid_items[g_idx * 4 : (g_idx + 1) * 4]
+                    if len(chunk) < 2:
+                        break
+                    if num_preview_grids == 1:
+                        mp4_name = f"{safe_c}_preview_2x2.mp4"
+                    else:
+                        mp4_name = f"{safe_c}_preview_2x2_{g_idx + 1:02d}.mp4"
+                    mp4_path = os.path.join(samples_dir, mp4_name)
+                    saved_mp4 = _save_grid_preview_mp4(list(chunk), mp4_path, fps=preview_fps)
+                    if saved_mp4:
+                        exported_mp4s.append(saved_mp4)
+
+                per_dataset_mp4s[cname] = exported_mp4s
 
             sample_status[cname] = {
                 "rendered_rows": len(picked_rows),
                 "contact_sheet_png": per_dataset_pngs[cname],
-                "preview_mp4": per_dataset_mp4s.get(cname),
+                "preview_mp4": exported_mp4s[0] if exported_mp4s else None,
+                "preview_mp4s": exported_mp4s,
             }
             print(f"[SampleViz] Rendered {len(picked_rows)} sample strips for `{cname}` -> `{out_png}`")
+            if num_preview_grids > 0:
+                if exported_mp4s:
+                    rel_list = [f"samples/{os.path.basename(p)}" for p in exported_mp4s]
+                    disp_mp4 = rel_list[0] if len(rel_list) == 1 else f"{rel_list[0]} .. {rel_list[-1]}"
+                    print(f"[SampleViz] Exported {len(exported_mp4s)}/{num_preview_grids} 2x2 MP4 preview(s) for `{cname}` -> {disp_mp4}")
+                else:
+                    print(
+                        f"[SampleViz][Warn] Requested {num_preview_grids} 2x2 MP4 preview(s) for `{cname}` "
+                        f"but 0 were exported (decoded_clips={len(decoded_grid_items)})."
+                    )
         else:
             per_dataset_pngs[cname] = None
             sample_status[cname] = {"rendered_rows": 0, "skipped_reason": "decode_failed_or_missing_files"}
@@ -2081,9 +2147,21 @@ def render_html_comparison_report(
         anchor = f"sec-sample-{_safe_filename(cname)}"
         nav_sample_links.append(f'<a href="#{anchor}">{_esc(cname)}</a>')
         mp4_note = ""
-        if per_ds_mp4s.get(cname):
-            mp4_rel = f"samples/{os.path.basename(per_ds_mp4s[cname])}"
-            mp4_note = f' <span class="pill" style="background:#e2e8f0;color:#334155">MP4: {_esc(mp4_rel)}</span>'
+        raw_mp4 = per_ds_mp4s.get(cname)
+        mp4_list = raw_mp4 if isinstance(raw_mp4, list) else ([raw_mp4] if raw_mp4 else [])
+        if mp4_list:
+            rels = [f"samples/{os.path.basename(p)}" for p in mp4_list]
+            if len(rels) <= 2:
+                pills = " ".join(
+                    f'<span class="pill" style="background:#e2e8f0;color:#334155">MP4: {_esc(r)}</span>'
+                    for r in rels
+                )
+            else:
+                pills = (
+                    f'<span class="pill" style="background:#e2e8f0;color:#334155">'
+                    f'{len(rels)} MP4s: {_esc(rels[0])} .. {_esc(os.path.basename(rels[-1]))}</span>'
+                )
+            mp4_note = " " + pills
         sample_sections.append(
             f'<section class="card" id="{anchor}">'
             f'<h2><span class="dot" style="background:{colors[cname]}"></span>Sample Gallery: {_esc(cname)}{mp4_note}</h2>'
@@ -2334,6 +2412,7 @@ def run_dataset_comparison(args) -> dict:
             samples_per_dataset=max(1, int(args.samples_per_dataset)),
             showcase_per_dataset=max(0, int(args.showcase_per_dataset)),
             export_preview_videos=bool(args.export_preview_videos),
+            preview_video_grids=args.preview_video_grids,
             preview_fps=float(args.preview_fps),
             openvid_basename_index=openvid_idx,
         )
@@ -2343,8 +2422,11 @@ def run_dataset_comparison(args) -> dict:
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report_html)
 
+    all_mp4s = [p for lst in (sample_outputs.get("per_dataset_mp4s") or {}).values() for p in (lst or [])]
     print(f"[CompareViz] Generated HTML report -> `{report_path}`")
     print(f"[CompareViz] Saved Markdown summary -> `{md_path}` | Diagnostics -> `{diag_path}`")
+    if all_mp4s:
+        print(f"[CompareViz] Exported {len(all_mp4s)} total 2x2 MP4 preview video(s) under `{os.path.join(out_dir, 'samples')}`")
     if mpl_pngs:
         print(f"[CompareViz] Exported Matplotlib PNGs -> {mpl_pngs}")
     return {
@@ -2401,7 +2483,13 @@ def parse_args():
     p.add_argument("--output_dir", type=str, required=True, help="Output directory for charts, samples, JSON, MD & HTML report.")
     p.add_argument("--samples_per_dataset", type=int, default=8, help="Stratified sample rows per dataset contact sheet (default: 8).")
     p.add_argument("--showcase_per_dataset", type=int, default=2, help="Rows per dataset in `05_cross_dataset_showcase.png` (default: 2).")
-    p.add_argument("--export_preview_videos", action="store_true", help="Also render 65-frame 2x2 MP4 preview videos per dataset.")
+    p.add_argument("--export_preview_videos", action="store_true", help="Shorthand for `--preview_video_grids 1` (render 1 65-frame 2x2 MP4 per dataset).")
+    p.add_argument(
+        "--preview_video_grids",
+        type=int,
+        default=None,
+        help="Number of 65-frame 2x2 MP4 preview grids to export per dataset (0=off, 1=`<ds>_preview_2x2.mp4`, N>=2=`<ds>_preview_2x2_01..0N.mp4`, 4 distinct clips/grid).",
+    )
     p.add_argument("--preview_fps", type=float, default=16.0)
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()

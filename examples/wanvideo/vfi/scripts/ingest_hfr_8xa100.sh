@@ -81,7 +81,7 @@ COMPARE_OUT_DIR="${COMPARE_OUT_DIR:-./outputs/vfi_curation/hfr_vs_main100k_viz}"
 COMPARE_DATASETS="${COMPARE_DATASETS:-}"
 COMPARE_SAMPLES_PER_DATASET="${COMPARE_SAMPLES_PER_DATASET:-8}"
 COMPARE_SHOWCASE_PER_DATASET="${COMPARE_SHOWCASE_PER_DATASET:-2}"
-COMPARE_EXPORT_VIDEOS="${COMPARE_EXPORT_VIDEOS:-1}"
+COMPARE_EXPORT_VIDEOS="${COMPARE_EXPORT_VIDEOS:-1}"  # integer: 0=off, 1=1x 2x2 MP4/dataset, N>=2=Nx 2x2 MP4/dataset (4 clips each)
 COMPARE_PREVIEW_FPS="${COMPARE_PREVIEW_FPS:-16}"
 
 # Comma-separated subset of datasets to ingest (defaults to all 6 target HFR corpora; missing dirs auto-skip)
@@ -379,11 +379,13 @@ run_compare() {
   if [[ -f "${ov_idx}" ]]; then
     cmp_args+=(--openvid_basename_index "${ov_idx}")
   fi
-  if [[ "${COMPARE_EXPORT_VIDEOS}" == "1" ]]; then
-    cmp_args+=(--export_preview_videos)
+  if ! [[ "${COMPARE_EXPORT_VIDEOS}" =~ ^[0-9]+$ ]]; then
+    echo "[Error] COMPARE_EXPORT_VIDEOS must be a non-negative integer (0=off, 1=1 grid, N=N 2x2 grids/dataset), got '${COMPARE_EXPORT_VIDEOS}'." >&2
+    exit 1
   fi
+  cmp_args+=(--preview_video_grids "${COMPARE_EXPORT_VIDEOS}")
 
-  echo "[Compare] Generating per-dataset sample galleries & 6D metric comparisons vs main_100k -> '${COMPARE_OUT_DIR}'..."
+  echo "[Compare] Generating per-dataset sample galleries & 6D metric comparisons vs main_100k -> '${COMPARE_OUT_DIR}' (preview_video_grids=${COMPARE_EXPORT_VIDEOS})..."
   python examples/wanvideo/vfi/data_curation/compare_datasets_viz.py "${cmp_args[@]}"
 
   echo ""

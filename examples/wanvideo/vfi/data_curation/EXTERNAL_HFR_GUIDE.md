@@ -122,9 +122,9 @@ bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 >   产物默认输出至 `./outputs/vfi_curation/hfr_vs_main100k_viz/`：
 >   - `dataset_comparison_report.html`（单文件自包含报告，含所有 SVG 与 Base64 样例图集，可直接下载到本地浏览器打开）；
 >   - `01_overview_buckets_strides.svg` / `02_metric_boxplots_vs_main100k.svg` / `03_qvfi_decomposition_and_heatmap.svg` / `04_motion_physics_and_strides.svg`；
->   - `05_cross_dataset_showcase.png`（全库代表样例同屏横比）与 `samples/<dataset>_samples.png` + `samples/<dataset>_preview_2x2.mp4`；
+>   - `05_cross_dataset_showcase.png`（全库代表样例同屏横比）与 `samples/<dataset>_samples.png` + `samples/<dataset>_preview_2x2*.mp4`；
 >   - `comparison_summary.md` & `comparison_diagnostics.json`。
->   （若暂不导出 MP4 可加 `COMPARE_EXPORT_VIDEOS=0`；若想调整每库样例数可设 `COMPARE_SAMPLES_PER_DATASET=12`。）
+>   （`COMPARE_EXPORT_VIDEOS` 为每库导出的 2×2 动态 MP4 个数，默认 `1`；传 `0` 关闭视频导出，传 `4` 即每库导出 4 个互不重复的 2×2 MP4 `_01.._04.mp4` = 16 条片段；调整静态样例行数可设 `COMPARE_SAMPLES_PER_DATASET=12`。）
 > - 仅重跑 Stage-3 合并与 HTML 可视化（`< 15s`，零视频重解码）：
 >   ```bash
 >   OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \

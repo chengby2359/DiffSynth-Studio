@@ -1861,6 +1861,10 @@ def test_compare_datasets_viz():
             _make_rec("inter/1_m", "inter4k", "1.mp4", 0, 2, "video", 82.0, 0.99, 17.0, 14.5, 0.36, 0.04, 0.15, 25.0, fps=60.0),
             _make_rec("inter/2_h", "inter4k", "2.mp4", 0, 2, "video", 84.0, 0.99, 34.0, 28.0, 0.48, 0.05, 0.20, 21.5, fps=60.0),
             _make_rec("inter/2_x", "inter4k", "2.mp4", 0, 4, "video", 86.0, 0.99, 58.0, 42.0, 0.58, 0.06, 0.22, 19.0, fps=60.0),
+            _make_rec("inter/1_e2", "inter4k", "1.mp4", 16, 1, "video", 79.0, 0.99, 6.5, 5.5, 0.23, 0.02, 0.08, 29.5, fps=60.0),
+            _make_rec("inter/1_m2", "inter4k", "1.mp4", 16, 2, "video", 81.0, 0.99, 15.5, 13.0, 0.34, 0.03, 0.14, 25.5, fps=60.0),
+            _make_rec("inter/2_h2", "inter4k", "2.mp4", 16, 2, "video", 83.0, 0.99, 31.0, 25.0, 0.45, 0.05, 0.19, 22.0, fps=60.0),
+            _make_rec("inter/2_x2", "inter4k", "2.mp4", 32, 1, "video", 85.0, 0.99, 52.0, 39.0, 0.55, 0.06, 0.21, 19.5, fps=60.0),
         ]
         bvi_recs = [
             _make_rec("bvi/1_m", "bvi_hfr", "bvi_01.mp4", 0, 1, "video", 70.0, 0.99, 16.0, 13.0, 0.38, 0.04, 0.16, 25.0, fps=120.0),
@@ -1943,6 +1947,52 @@ def test_compare_datasets_viz():
             md_txt = mf.read()
         assert "Exact `Q_VFI` Weighted Component Decomposition" in md_txt
         assert "x4k1000fps_train" in md_txt
+
+        # Verify multi-grid `--preview_video_grids 2` exports 2 independent 2x2 MP4s even with `samples_per_dataset=4`
+        out_dir_multi = os.path.join(tmpdir, "compare_viz_multi")
+        cmd_multi = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "compare_datasets_viz.py"),
+            "--reference_jsonl", ref_path,
+            "--reference_name", "main_100k",
+            "--external_scores_dir", ext_dir,
+            "--videos_dir", multi_base,
+            "--openvid_basename_index", ov_idx_path,
+            "--output_dir", out_dir_multi,
+            "--samples_per_dataset", "4",
+            "--showcase_per_dataset", "1",
+            "--preview_video_grids", "2",
+        ]
+        subprocess.run(cmd_multi, check=True)
+        for rel_mp4 in (
+            os.path.join("samples", "inter4k_preview_2x2_01.mp4"),
+            os.path.join("samples", "inter4k_preview_2x2_02.mp4"),
+            os.path.join("samples", "x4k1000fps_train_preview_2x2_01.mp4"),
+        ):
+            fp_m = os.path.join(out_dir_multi, rel_mp4)
+            assert os.path.isfile(fp_m) and os.path.getsize(fp_m) > 0, f"Missing multi-grid MP4: {fp_m}"
+        assert not os.path.exists(os.path.join(out_dir_multi, "samples", "x4k1000fps_train_preview_2x2_02.mp4"))
+        with open(os.path.join(out_dir_multi, "dataset_comparison_report.html"), "r", encoding="utf-8") as hf2:
+            html_multi = hf2.read()
+        assert "inter4k_preview_2x2_01.mp4" in html_multi and "inter4k_preview_2x2_02.mp4" in html_multi
+
+        # Verify explicit `--preview_video_grids 0` overrides `--export_preview_videos` and exports 0 MP4s
+        out_dir_zero = os.path.join(tmpdir, "compare_viz_zero")
+        cmd_zero = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "compare_datasets_viz.py"),
+            "--reference_jsonl", ref_path,
+            "--external_scores_dir", ext_dir,
+            "--videos_dir", multi_base,
+            "--output_dir", out_dir_zero,
+            "--samples_per_dataset", "2",
+            "--showcase_per_dataset", "0",
+            "--export_preview_videos",
+            "--preview_video_grids", "0",
+        ]
+        subprocess.run(cmd_zero, check=True)
+        zero_mp4s = [f for f in os.listdir(os.path.join(out_dir_zero, "samples")) if f.endswith(".mp4")]
+        assert len(zero_mp4s) == 0, f"Expected 0 MP4s with `--preview_video_grids 0`, got {zero_mp4s}"
     print("  -> Passed!")
 
 

@@ -925,19 +925,29 @@ def _save_grid_preview_mp4(
                 writer.append_data(arr)
         finally:
             writer.close()
-        return output_path
-    except Exception:
+        if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+            return output_path
+        raise RuntimeError("imageio produced missing or 0-byte MP4")
+    except Exception as e_imageio:
         try:
             import cv2
 
             vw = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*"mp4v"), max(1.0, float(fps)), (fw * 2, (fh + hdr_h) * 2))
+            if not vw.isOpened():
+                raise RuntimeError("cv2.VideoWriter.isOpened() returned False")
             try:
                 for arr in frames_out:
                     vw.write(arr[:, :, ::-1])
             finally:
                 vw.release()
-            return output_path
-        except Exception:
+            if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+                return output_path
+            raise RuntimeError("cv2.VideoWriter produced missing or 0-byte MP4")
+        except Exception as e_cv2:
+            print(
+                f"[Visualize][Warn] Failed to write 2x2 preview MP4 `{output_path}` "
+                f"(imageio: {e_imageio}; cv2: {e_cv2})"
+            )
             return None
 
 
