@@ -2,7 +2,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
-from typing import Tuple, Optional
+from dataclasses import dataclass, field
+from typing import Tuple, Optional, List
 from einops import rearrange
 from .wan_video_camera_controller import SimpleAdapter
 from ..core.attention import attention_forward
@@ -165,6 +166,160 @@ def validate_vfi_token_cond_inputs(
     return idx
 
 
+VFI_TOKEN_ATTN_MODES = ("bidirectional", "asymmetric")
+
+
+def normalize_vfi_token_attn_mode(mode: Optional[str], default: str = "bidirectional") -> str:
+    """Validate and normalize `vfi_token_attn_mode` (`bidirectional` or `asymmetric`)."""
+    eff = default if mode is None else str(mode)
+    if eff not in VFI_TOKEN_ATTN_MODES:
+        raise ValueError(
+            f"Unsupported `vfi_token_attn_mode='{mode}'`; expected one of {VFI_TOKEN_ATTN_MODES}."
+        )
+    return eff
+
+
+def _tensor_binding_token(t: Optional[torch.Tensor]) -> Optional[Tuple]:
+    """
+    Zero-sync O(1) tensor identity and in-place mutation token:
+      `(id, data_ptr, storage_offset, shape, stride, dtype, device, _version)`.
+    Holding a reference to the bound tensor while the cache is alive prevents Python/CUDA
+    allocator recycling of `id(t)` or `data_ptr()`, while `t._version` detects in-place writes
+    with zero GPU->CPU synchronization.
+    """
+    if t is None:
+        return None
+    return (
+        id(t),
+        int(t.data_ptr()),
+        int(t.storage_offset()),
+        tuple(t.shape),
+        tuple(t.stride()),
+        t.dtype,
+        t.device,
+        int(t._version),
+    )
+
+
+def _dit_state_binding_token(dit: "WanModel") -> Tuple:
+    """
+    Zero-sync O(1) snapshot of DiT instance identity, parameter count, representative weight
+    versions, and hotloaded LoRA attachments. Detects `dit -> dit2` swaps, `load_state_dict`,
+    LoRA injection/merge/clear, and in-place weight mutations without GPU->CPU synchronization.
+    """
+    hotload_sig = tuple(
+        (id(m), len(m.lora_A_weights), tuple(id(w) for w in m.lora_A_weights))
+        for m in dit.modules()
+        if hasattr(m, "lora_A_weights") and len(m.lora_A_weights) > 0
+    )
+    param_count = sum(1 for _ in dit.parameters())
+    probe_mods = [dit.patch_embedding]
+    if len(dit.blocks) > 0:
+        probe_mods.append(dit.blocks[0].self_attn.k)
+        probe_mods.append(dit.blocks[-1].self_attn.k)
+    if hasattr(dit, "head") and hasattr(dit.head, "head"):
+        probe_mods.append(dit.head.head)
+    probe_sig = []
+    for m in probe_mods:
+        if getattr(m, "disk_offload", False):
+            probe_sig.append((id(m), "disk_offload"))
+            continue
+        raw = getattr(m, "module", m)
+        w = getattr(raw, "weight", None)
+        if isinstance(w, torch.Tensor):
+            probe_sig.append((id(m), id(w), int(w._version)))
+        else:
+            probe_sig.append((id(m), None))
+    return (id(dit), len(dit.blocks), param_count, tuple(probe_sig), hotload_sig)
+
+
+def _repeat_batch_for_vfi(tensor: torch.Tensor, target_batch: int, name: str) -> torch.Tensor:
+    src_batch = int(tensor.shape[0])
+    if src_batch == target_batch:
+        return tensor
+    if src_batch <= 0 or target_batch % src_batch != 0:
+        raise ValueError(
+            f"Cannot repeat `{name}` batch size {src_batch} to match target batch size {target_batch}."
+        )
+    repeat_factor = target_batch // src_batch
+    return torch.cat([tensor] * repeat_factor, dim=0)
+
+
+@dataclass
+class VfiCondKVCache:
+    """
+    Inference-only transient KV-Cache storing prefilled `(k_cond, v_cond)` (post-`norm_k` and
+    post-3D-RoPE) across all DiT blocks for asymmetric `framewise_token` VFI.
+    Strictly bound to the exact DiT state, condition latents, frame indices, text context,
+    and optional CLIP feature via zero-sync O(1) tokens.
+    """
+    dit_state_token: Tuple
+    layers: List[Tuple[torch.Tensor, torch.Tensor]]
+    batch_size: int
+    num_cond_tokens: int
+    cond_channels: int
+    cond_spatial_hw: Tuple[int, int]
+    cond_grid_hw: Tuple[int, int]
+    cond_frame_indices: Tuple[int, ...]
+    max_cond_frame_idx: int
+    cond_latents_token: Tuple
+    cond_indices_token: Optional[Tuple]
+    context_token: Tuple
+    clip_feature_token: Optional[Tuple]
+    embed_hook_id: Optional[int]
+    token_cond_meta: Optional[dict]
+    dtype: torch.dtype
+    device: torch.device
+    _cond_latents_ref: Optional[torch.Tensor] = field(default=None, repr=False)
+    _cond_indices_ref: Optional[torch.Tensor] = field(default=None, repr=False)
+    _context_ref: Optional[torch.Tensor] = field(default=None, repr=False)
+    _clip_feature_ref: Optional[torch.Tensor] = field(default=None, repr=False)
+
+    def clear(self) -> None:
+        """Release all cached K/V tensors and source tensor references immediately."""
+        self.layers.clear()
+        self._cond_latents_ref = None
+        self._cond_indices_ref = None
+        self._context_ref = None
+        self._clip_feature_ref = None
+
+
+def build_vfi_target_3d_rope_freqs(
+    dit: "WanModel",
+    f: int,
+    h: int,
+    w: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build 3D RoPE frequencies for target tokens `(0..f-1, 0..h-1, 0..w-1)`."""
+    return torch.cat([
+        dit.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+        dit.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+        dit.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+    ], dim=-1).reshape(f * h * w, 1, -1).to(device=device)
+
+
+def build_vfi_cond_3d_rope_freqs(
+    dit: "WanModel",
+    f_cond_indices: torch.Tensor,
+    h_cond: int,
+    w_cond: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build 3D RoPE frequencies for condition tokens `(f_cond_indices[k], 0..h_cond-1, 0..w_cond-1)`."""
+    f_cond = int(f_cond_indices.shape[0])
+    idx_rope = f_cond_indices.to(device=dit.freqs[0].device, dtype=torch.long)
+    if int(idx_rope.max().item()) >= dit.freqs[0].shape[0] or int(idx_rope.min().item()) < 0:
+        raise ValueError(
+            f"`f_cond_indices` out of bounds for RoPE table length {dit.freqs[0].shape[0]}."
+        )
+    return torch.cat([
+        dit.freqs[0][idx_rope].view(f_cond, 1, 1, -1).expand(f_cond, h_cond, w_cond, -1),
+        dit.freqs[1][:h_cond].view(1, h_cond, 1, -1).expand(f_cond, h_cond, w_cond, -1),
+        dit.freqs[2][:w_cond].view(1, 1, w_cond, -1).expand(f_cond, h_cond, w_cond, -1),
+    ], dim=-1).reshape(f_cond * h_cond * w_cond, 1, -1).to(device=device)
+
+
 def build_vfi_aligned_3d_rope_freqs(
     dit: "WanModel",
     f: int,
@@ -186,23 +341,9 @@ def build_vfi_aligned_3d_rope_freqs(
         raise ValueError(
             f"Patchified spatial grid mismatch between target {(h, w)} and condition {(h_cond, w_cond)}."
         )
-    f_cond = int(f_cond_indices.shape[0])
-    idx_rope = f_cond_indices.to(device=dit.freqs[0].device, dtype=torch.long)
-    if int(idx_rope.max().item()) >= dit.freqs[0].shape[0] or int(idx_rope.min().item()) < 0:
-        raise ValueError(
-            f"`f_cond_indices` out of bounds for RoPE table length {dit.freqs[0].shape[0]}."
-        )
-    freqs_target = torch.cat([
-        dit.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-        dit.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-        dit.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
-    ], dim=-1).reshape(f * h * w, 1, -1)
-    freqs_cond = torch.cat([
-        dit.freqs[0][idx_rope].view(f_cond, 1, 1, -1).expand(f_cond, h_cond, w_cond, -1),
-        dit.freqs[1][:h_cond].view(1, h_cond, 1, -1).expand(f_cond, h_cond, w_cond, -1),
-        dit.freqs[2][:w_cond].view(1, 1, w_cond, -1).expand(f_cond, h_cond, w_cond, -1),
-    ], dim=-1).reshape(f_cond * h_cond * w_cond, 1, -1)
-    return torch.cat([freqs_target, freqs_cond], dim=0).to(device=device)
+    freqs_target = build_vfi_target_3d_rope_freqs(dit, f, h, w, device)
+    freqs_cond = build_vfi_cond_3d_rope_freqs(dit, f_cond_indices, h_cond, w_cond, device)
+    return torch.cat([freqs_target, freqs_cond], dim=0)
 
 
 def build_vfi_separated_t_mod_seq(
@@ -237,10 +378,10 @@ def build_vfi_separated_t_mod_seq(
 
 def apply_vfi_token_cond_embeddings(
     dit: "WanModel",
-    x_target: torch.Tensor,
-    x_cond: torch.Tensor,
+    x_target: Optional[torch.Tensor],
+    x_cond: Optional[torch.Tensor],
     vfi_token_cond_meta: Optional[dict] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """
     Reserved post-patchify extensibility hook for future token-level Stream Embedding / Phase Mask
     ablations. Acts as a zero-overhead identity when `dit.vfi_token_cond_embed` is not attached.
@@ -249,6 +390,216 @@ def apply_vfi_token_cond_embeddings(
     if embed_fn is None:
         return x_target, x_cond
     return embed_fn(x_target, x_cond, vfi_token_cond_meta)
+
+
+def check_vfi_embed_hook_kv_cache_compatible(dit: "WanModel") -> Optional[int]:
+    """
+    Verify that any attached `dit.vfi_token_cond_embed` hook explicitly declares
+    `is_cond_target_independent = True` before enabling Condition KV-Cache.
+    Returns `None` when no hook is attached, or `id(embed_fn)` when compatible.
+    """
+    embed_fn = getattr(dit, "vfi_token_cond_embed", None)
+    if embed_fn is None:
+        return None
+    if not bool(getattr(embed_fn, "is_cond_target_independent", False)):
+        raise NotImplementedError(
+            "Condition KV-Cache cannot be enabled when `dit.vfi_token_cond_embed` is attached "
+            "without explicitly declaring `is_cond_target_independent = True` (condition stream "
+            "embeddings may depend on target tokens)."
+        )
+    return id(embed_fn)
+
+
+def prefill_vfi_cond_kv_cache(
+    dit: "WanModel",
+    vfi_cond_latents: torch.Tensor,
+    vfi_cond_frame_indices: torch.Tensor,
+    context: torch.Tensor,
+    clip_feature: Optional[torch.Tensor] = None,
+    vfi_token_cond_meta: Optional[dict] = None,
+    dtype: Optional[torch.dtype] = None,
+    device: Optional[torch.device] = None,
+) -> VfiCondKVCache:
+    """
+    Run a single inference-only condition-stream forward (`Cond -> Cond`) through `dit` at fixed
+    `t_cond = 0` and cache post-`norm_k`, post-3D-RoPE `(k_cond, v_cond)` for all DiT blocks.
+    Skips unused `q/attn/o/cross_attn/ffn` on the final block (`kv_only=True`).
+    """
+    if torch.is_grad_enabled():
+        raise RuntimeError(
+            "`prefill_vfi_cond_kv_cache` is strictly inference-only and cannot run with autograd enabled."
+        )
+    if vfi_cond_latents is None or vfi_cond_frame_indices is None:
+        raise ValueError("`prefill_vfi_cond_kv_cache` requires non-None `vfi_cond_latents` and `vfi_cond_frame_indices`.")
+    if vfi_cond_latents.ndim != 5:
+        raise ValueError(f"`vfi_cond_latents` must be 5D (B, C, N_low, H, W), got {tuple(vfi_cond_latents.shape)}.")
+    if context is None:
+        raise ValueError("`prefill_vfi_cond_kv_cache` requires non-None `context`.")
+
+    embed_hook_id = check_vfi_embed_hook_kv_cache_compatible(dit)
+    raw_cond_latents = vfi_cond_latents
+    raw_cond_indices = vfi_cond_frame_indices if isinstance(vfi_cond_frame_indices, torch.Tensor) else None
+    raw_context = context
+    uses_clip = bool(dit.has_image_input and clip_feature is not None and dit.require_clip_embedding)
+    raw_clip_feature = clip_feature if uses_clip else None
+
+    cond_idx = validate_vfi_token_cond_inputs(
+        latents=raw_cond_latents,
+        vfi_cond_latents=raw_cond_latents,
+        vfi_cond_frame_indices=vfi_cond_frame_indices,
+        y=None,
+        target_f=None,
+        max_rope_t=dit.freqs[0].shape[0],
+    )
+    cond_indices_tuple = tuple(int(v) for v in cond_idx.detach().cpu().tolist())
+    max_cond_idx = max(cond_indices_tuple)
+
+    run_device = device if device is not None else raw_cond_latents.device
+    run_dtype = dtype if dtype is not None else raw_cond_latents.dtype
+    target_batch = int(raw_context.shape[0])
+
+    cond_in = _repeat_batch_for_vfi(raw_cond_latents, target_batch, "vfi_cond_latents")
+    cond_in = cond_in.to(dtype=run_dtype, device=run_device)
+
+    ctx_emb = dit.text_embedding(raw_context.to(dtype=run_dtype, device=run_device))
+    if uses_clip:
+        clip_emb = dit.img_emb(raw_clip_feature.to(dtype=run_dtype, device=run_device))
+        ctx_emb = torch.cat([clip_emb, ctx_emb], dim=1)
+
+    t_zero = torch.zeros((target_batch,), dtype=run_dtype, device=run_device)
+    t_cond = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, t_zero).to(dtype=run_dtype))
+    t_mod_cond = dit.time_projection(t_cond).unflatten(1, (6, dit.dim))
+
+    x_cond = dit.patchify(cond_in)
+    f_cond, h_cond, w_cond = x_cond.shape[2:]
+    x_cond = rearrange(x_cond, "b c f h w -> b (f h w) c").contiguous()
+    if embed_hook_id is not None:
+        _, x_cond = apply_vfi_token_cond_embeddings(dit, None, x_cond, vfi_token_cond_meta)
+    num_cond_tokens = int(x_cond.shape[1])
+    freqs_cond = build_vfi_cond_3d_rope_freqs(dit, cond_idx, h_cond, w_cond, x_cond.device)
+
+    cached_layers: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    num_blocks = len(dit.blocks)
+    for block_id, block in enumerate(dit.blocks):
+        is_last = block_id == (num_blocks - 1)
+        if is_last:
+            _, kv = block(x_cond, ctx_emb, t_mod_cond, freqs_cond, kv_only=True)
+        else:
+            x_cond, kv = block(x_cond, ctx_emb, t_mod_cond, freqs_cond, return_kv=True)
+        cached_layers.append(kv)
+
+    return VfiCondKVCache(
+        dit_state_token=_dit_state_binding_token(dit),
+        layers=cached_layers,
+        batch_size=target_batch,
+        num_cond_tokens=num_cond_tokens,
+        cond_channels=int(raw_cond_latents.shape[1]),
+        cond_spatial_hw=(int(raw_cond_latents.shape[3]), int(raw_cond_latents.shape[4])),
+        cond_grid_hw=(int(h_cond), int(w_cond)),
+        cond_frame_indices=cond_indices_tuple,
+        max_cond_frame_idx=int(max_cond_idx),
+        cond_latents_token=_tensor_binding_token(raw_cond_latents),
+        cond_indices_token=_tensor_binding_token(raw_cond_indices),
+        context_token=_tensor_binding_token(raw_context),
+        clip_feature_token=_tensor_binding_token(raw_clip_feature),
+        embed_hook_id=embed_hook_id,
+        token_cond_meta=vfi_token_cond_meta if embed_hook_id is not None else None,
+        dtype=x_cond.dtype,
+        device=x_cond.device,
+        _cond_latents_ref=raw_cond_latents,
+        _cond_indices_ref=raw_cond_indices,
+        _context_ref=raw_context,
+        _clip_feature_ref=raw_clip_feature,
+    )
+
+
+def validate_vfi_cond_kv_cache(
+    cache: VfiCondKVCache,
+    dit: "WanModel",
+    latents: torch.Tensor,
+    vfi_cond_latents: Optional[torch.Tensor],
+    vfi_cond_frame_indices,
+    raw_context: Optional[torch.Tensor],
+    raw_clip_feature: Optional[torch.Tensor] = None,
+    vfi_token_cond_meta: Optional[dict] = None,
+    y: Optional[torch.Tensor] = None,
+) -> None:
+    """
+    Zero-sync O(1) validity guard ensuring `cache` matches the exact active DiT state,
+    condition video tensor, frame indices, text context, optional CLIP feature, and target spatial grid.
+    Raises `RuntimeError` if invoked with autograd enabled and `ValueError` on any mismatch.
+    """
+    if torch.is_grad_enabled():
+        raise RuntimeError(
+            "`vfi_cond_kv_cache` is strictly inference-only and cannot be used while autograd is enabled."
+        )
+    if not isinstance(cache, VfiCondKVCache):
+        raise ValueError(f"Expected `VfiCondKVCache`, got {type(cache).__name__}.")
+    if y is not None:
+        raise ValueError("Token-concat VFI with `vfi_cond_kv_cache` requires `y` to be `None`.")
+    if len(cache.layers) != len(dit.blocks):
+        raise ValueError(
+            f"Stale or cleared `vfi_cond_kv_cache`: cached {len(cache.layers)} layers vs DiT {len(dit.blocks)} blocks."
+        )
+    cur_dit_token = _dit_state_binding_token(dit)
+    if cache.dit_state_token != cur_dit_token:
+        raise ValueError(
+            "Stale `vfi_cond_kv_cache`: DiT instance, weights, or LoRA attachments changed since prefill."
+        )
+    embed_hook_id = check_vfi_embed_hook_kv_cache_compatible(dit)
+    if cache.embed_hook_id != embed_hook_id:
+        raise ValueError("Stale `vfi_cond_kv_cache`: `dit.vfi_token_cond_embed` hook changed since prefill.")
+    if embed_hook_id is not None and cache.token_cond_meta != vfi_token_cond_meta:
+        raise ValueError("Stale `vfi_cond_kv_cache`: `vfi_token_cond_meta` changed since prefill.")
+
+    if vfi_cond_latents is None:
+        raise ValueError("`vfi_cond_kv_cache` validation requires `vfi_cond_latents` to be passed.")
+    if _tensor_binding_token(vfi_cond_latents) != cache.cond_latents_token:
+        raise ValueError(
+            "Stale `vfi_cond_kv_cache`: `vfi_cond_latents` tensor identity, layout, or version changed "
+            "(e.g. different video, different sliding-window chunk, or in-place mutation)."
+        )
+    if raw_context is None or _tensor_binding_token(raw_context) != cache.context_token:
+        raise ValueError(
+            "Stale `vfi_cond_kv_cache`: `context` tensor identity or version changed "
+            "(e.g. different text prompt or swapped CFG positive/negative branch)."
+        )
+    uses_clip = bool(dit.has_image_input and raw_clip_feature is not None and dit.require_clip_embedding)
+    cur_clip_token = _tensor_binding_token(raw_clip_feature) if uses_clip else None
+    if cur_clip_token != cache.clip_feature_token:
+        raise ValueError("Stale `vfi_cond_kv_cache`: `clip_feature` tensor changed since prefill.")
+
+    if int(raw_context.shape[0]) != cache.batch_size:
+        raise ValueError(
+            f"Stale `vfi_cond_kv_cache`: batch size mismatch ({raw_context.shape[0]} vs cached {cache.batch_size})."
+        )
+    if latents.ndim != 5:
+        raise ValueError(f"Expected 5D target `latents`, got shape {tuple(latents.shape)}.")
+    if int(latents.shape[1]) != cache.cond_channels or (int(latents.shape[3]), int(latents.shape[4])) != cache.cond_spatial_hw:
+        raise ValueError(
+            f"Target `latents` shape {tuple(latents.shape)} does not match cached condition channels/spatial dims "
+            f"(C={cache.cond_channels}, HW={cache.cond_spatial_hw})."
+        )
+    target_f = int(latents.shape[2]) // int(dit.patch_size[0])
+    if cache.max_cond_frame_idx >= target_f:
+        raise ValueError(
+            f"Cached condition max frame index {cache.max_cond_frame_idx} out of bounds for target_f={target_f}."
+        )
+
+    # Zero-sync fast-path when caller passes the exact bound index tensor; fallback checks values directly.
+    if isinstance(vfi_cond_frame_indices, torch.Tensor) and cache.cond_indices_token is not None:
+        if _tensor_binding_token(vfi_cond_frame_indices) == cache.cond_indices_token:
+            return
+    if vfi_cond_frame_indices is None:
+        raise ValueError("`vfi_cond_kv_cache` validation requires `vfi_cond_frame_indices`.")
+    if isinstance(vfi_cond_frame_indices, torch.Tensor):
+        cur_indices = tuple(int(v) for v in vfi_cond_frame_indices.detach().cpu().tolist())
+    else:
+        cur_indices = tuple(int(v) for v in vfi_cond_frame_indices)
+    if cur_indices != cache.cond_frame_indices:
+        raise ValueError(
+            f"Stale `vfi_cond_kv_cache`: `vfi_cond_frame_indices` changed ({cur_indices} vs cached {cache.cond_frame_indices})."
+        )
 
 
 def set_to_torch_norm(models):
@@ -303,14 +654,60 @@ class SelfAttention(nn.Module):
         
         self.attn = AttentionModule(self.num_heads)
 
-    def forward(self, x, freqs):
-        q = self.norm_q(self.q(x))
+    def forward(
+        self,
+        x,
+        freqs,
+        vfi_asymmetric_split: Optional[int] = None,
+        vfi_cond_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        return_kv: bool = False,
+        kv_only: bool = False,
+    ):
+        if vfi_asymmetric_split is not None and vfi_cond_kv is not None:
+            raise ValueError("`vfi_asymmetric_split` and `vfi_cond_kv` are mutually exclusive.")
+        if kv_only and (vfi_asymmetric_split is not None or vfi_cond_kv is not None):
+            raise ValueError("`kv_only=True` cannot be combined with `vfi_asymmetric_split` or `vfi_cond_kv`.")
+
         k = self.norm_k(self.k(x))
-        v = self.v(x)
-        q = rope_apply(q, freqs, self.num_heads)
         k = rope_apply(k, freqs, self.num_heads)
-        x = self.attn(q, k, v)
-        return self.o(x)
+        v = self.v(x)
+        if kv_only:
+            return None, (k, v)
+
+        q = self.norm_q(self.q(x))
+        q = rope_apply(q, freqs, self.num_heads)
+
+        if vfi_cond_kv is not None:
+            k_cond, v_cond = vfi_cond_kv
+            if k_cond.shape[0] != k.shape[0] or v_cond.shape[0] != v.shape[0]:
+                raise ValueError(
+                    f"Cached condition K/V batch size ({k_cond.shape[0]}, {v_cond.shape[0]}) "
+                    f"does not match target batch size {k.shape[0]}."
+                )
+            k_all = torch.cat([k, k_cond], dim=1)
+            v_all = torch.cat([v, v_cond], dim=1)
+            out = self.attn(q, k_all, v_all)
+        elif vfi_asymmetric_split is not None:
+            n_tgt = int(vfi_asymmetric_split)
+            seq_len = int(x.shape[1])
+            if n_tgt <= 0 or n_tgt >= seq_len:
+                raise ValueError(
+                    f"`vfi_asymmetric_split={n_tgt}` must be strictly within (0, seq_len={seq_len})."
+                )
+            out_tgt = self.attn(q[:, :n_tgt].contiguous(), k, v)
+            out_cond = self.attn(
+                q[:, n_tgt:].contiguous(),
+                k[:, n_tgt:].contiguous(),
+                v[:, n_tgt:].contiguous(),
+            )
+            out = torch.cat([out_tgt, out_cond], dim=1)
+        else:
+            out = self.attn(q, k, v)
+
+        out = self.o(out)
+        if return_kv:
+            return out, (k, v)
+        return out
 
 
 class CrossAttention(nn.Module):
@@ -382,7 +779,18 @@ class DiTBlock(nn.Module):
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
         self.gate = GateModule()
 
-    def forward(self, x, context, t_mod, freqs, t_mod_seq=None):
+    def forward(
+        self,
+        x,
+        context,
+        t_mod,
+        freqs,
+        t_mod_seq=None,
+        vfi_asymmetric_split: Optional[int] = None,
+        vfi_cond_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        return_kv: bool = False,
+        kv_only: bool = False,
+    ):
         if t_mod_seq is not None:
             t_mod = t_mod_seq
         has_seq = len(t_mod.shape) == 4
@@ -396,10 +804,26 @@ class DiTBlock(nn.Module):
                 shift_mlp.squeeze(2), scale_mlp.squeeze(2), gate_mlp.squeeze(2),
             )
         input_x = modulate(self.norm1(x), shift_msa, scale_msa)
-        x = self.gate(x, gate_msa, self.self_attn(input_x, freqs))
+        if kv_only:
+            _, kv = self.self_attn(input_x, freqs, kv_only=True)
+            return None, kv
+        if return_kv:
+            attn_out, kv = self.self_attn(input_x, freqs, return_kv=True)
+        elif vfi_asymmetric_split is not None or vfi_cond_kv is not None:
+            attn_out = self.self_attn(
+                input_x,
+                freqs,
+                vfi_asymmetric_split=vfi_asymmetric_split,
+                vfi_cond_kv=vfi_cond_kv,
+            )
+        else:
+            attn_out = self.self_attn(input_x, freqs)
+        x = self.gate(x, gate_msa, attn_out)
         x = x + self.cross_attn(self.norm3(x), context)
         input_x = modulate(self.norm2(x), shift_mlp, scale_mlp)
         x = self.gate(x, gate_mlp, self.ffn(input_x))
+        if return_kv:
+            return x, kv
         return x
 
 
@@ -675,16 +1099,46 @@ class WanModel(torch.nn.Module):
                 vfi_cond_latents: Optional[torch.Tensor] = None,
                 vfi_cond_frame_indices: Optional[torch.Tensor] = None,
                 vfi_token_cond_meta: Optional[dict] = None,
+                vfi_token_attn_mode: Optional[str] = None,
+                vfi_cond_kv_cache: Optional[VfiCondKVCache] = None,
                 **kwargs,
                 ):
+        eff_attn_mode = normalize_vfi_token_attn_mode(vfi_token_attn_mode)
+        has_vfi_token_cond = (
+            (vfi_cond_latents is not None)
+            or (vfi_cond_frame_indices is not None)
+            or (vfi_cond_kv_cache is not None)
+        )
+        if not has_vfi_token_cond and eff_attn_mode == "asymmetric":
+            raise ValueError("`vfi_token_attn_mode='asymmetric'` is only valid with token-concat VFI inputs.")
+        if vfi_cond_kv_cache is not None:
+            if eff_attn_mode != "asymmetric":
+                raise ValueError("`vfi_cond_kv_cache` requires `vfi_token_attn_mode='asymmetric'`.")
+            if use_gradient_checkpointing or use_gradient_checkpointing_offload:
+                raise RuntimeError("`vfi_cond_kv_cache` is inference-only and cannot be combined with gradient checkpointing.")
+
+        raw_context = context
+        raw_clip_feature = clip_feature
         t = self.time_embedding(
             sinusoidal_embedding_1d(self.freq_dim, timestep).to(x.dtype))
         t_mod = self.time_projection(t).unflatten(1, (6, self.dim))
         context = self.text_embedding(context)
 
-        has_vfi_token_cond = (vfi_cond_latents is not None) or (vfi_cond_frame_indices is not None)
         cond_idx: Optional[torch.Tensor] = None
-        if has_vfi_token_cond:
+        use_cached_vfi = has_vfi_token_cond and (vfi_cond_kv_cache is not None)
+        if use_cached_vfi:
+            validate_vfi_cond_kv_cache(
+                cache=vfi_cond_kv_cache,
+                dit=self,
+                latents=x,
+                vfi_cond_latents=vfi_cond_latents,
+                vfi_cond_frame_indices=vfi_cond_frame_indices,
+                raw_context=raw_context,
+                raw_clip_feature=raw_clip_feature,
+                vfi_token_cond_meta=vfi_token_cond_meta,
+                y=y,
+            )
+        elif has_vfi_token_cond:
             cond_idx = validate_vfi_token_cond_inputs(
                 latents=x,
                 vfi_cond_latents=vfi_cond_latents,
@@ -704,8 +1158,17 @@ class WanModel(torch.nn.Module):
         x = rearrange(x, 'b c f h w -> b (f h w) c').contiguous()
         num_target_tokens = f * h * w
         t_mod_seq: Optional[torch.Tensor] = None
+        vfi_asymmetric_split: Optional[int] = None
 
-        if has_vfi_token_cond:
+        if use_cached_vfi:
+            if (h, w) != vfi_cond_kv_cache.cond_grid_hw:
+                raise ValueError(
+                    f"Patchified target grid {(h, w)} does not match cached condition grid {vfi_cond_kv_cache.cond_grid_hw}."
+                )
+            if vfi_cond_kv_cache.embed_hook_id is not None:
+                x, _ = apply_vfi_token_cond_embeddings(self, x, None, vfi_token_cond_meta)
+            freqs = build_vfi_target_3d_rope_freqs(self, f, h, w, x.device)
+        elif has_vfi_token_cond:
             x_cond = self.patchify(vfi_cond_latents.to(dtype=x.dtype, device=x.device))
             f_cond, h_cond, w_cond = x_cond.shape[2:]
             x_cond = rearrange(x_cond, 'b c f h w -> b (f h w) c').contiguous()
@@ -718,26 +1181,43 @@ class WanModel(torch.nn.Module):
             t_mod_seq = build_vfi_separated_t_mod_seq(
                 self, timestep, t_mod, num_target_tokens, num_cond_tokens, x.dtype
             )
+            if eff_attn_mode == "asymmetric":
+                vfi_asymmetric_split = num_target_tokens
         else:
-            freqs = torch.cat([
-                self.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-                self.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-                self.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
-            ], dim=-1).reshape(f * h * w, 1, -1).to(x.device)
+            freqs = build_vfi_target_3d_rope_freqs(self, f, h, w, x.device)
 
-        for block in self.blocks:
-            if self.training:
-                x = gradient_checkpoint_forward(
-                    block,
-                    use_gradient_checkpointing,
-                    use_gradient_checkpointing_offload,
-                    x, context, t_mod if t_mod_seq is None else None, freqs,
-                    t_mod_seq=t_mod_seq,
-                )
+        for block_id, block in enumerate(self.blocks):
+            if use_cached_vfi:
+                x = block(x, context, t_mod, freqs, vfi_cond_kv=vfi_cond_kv_cache.layers[block_id])
+            elif self.training:
+                if vfi_asymmetric_split is not None:
+                    x = gradient_checkpoint_forward(
+                        block,
+                        use_gradient_checkpointing,
+                        use_gradient_checkpointing_offload,
+                        x, context, t_mod if t_mod_seq is None else None, freqs,
+                        t_mod_seq=t_mod_seq,
+                        vfi_asymmetric_split=vfi_asymmetric_split,
+                    )
+                else:
+                    x = gradient_checkpoint_forward(
+                        block,
+                        use_gradient_checkpointing,
+                        use_gradient_checkpointing_offload,
+                        x, context, t_mod if t_mod_seq is None else None, freqs,
+                        t_mod_seq=t_mod_seq,
+                    )
             else:
-                x = block(x, context, t_mod if t_mod_seq is None else None, freqs, t_mod_seq=t_mod_seq)
+                if vfi_asymmetric_split is not None:
+                    x = block(
+                        x, context, t_mod if t_mod_seq is None else None, freqs,
+                        t_mod_seq=t_mod_seq,
+                        vfi_asymmetric_split=vfi_asymmetric_split,
+                    )
+                else:
+                    x = block(x, context, t_mod if t_mod_seq is None else None, freqs, t_mod_seq=t_mod_seq)
 
-        if has_vfi_token_cond:
+        if has_vfi_token_cond and not use_cached_vfi:
             x = x[:, :num_target_tokens]
         x = self.head(x, t)
         x = self.unpatchify(x, (f, h, w))

@@ -5,12 +5,14 @@ import glob
 import json
 import math
 import os
+import random
 import sys
 import time
 import warnings
 from typing import Optional
 
 import accelerate
+import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -42,6 +44,7 @@ from diffsynth.models.wan_video_vfi import (
     DEFAULT_VFI_FIXED_PROMPT,
     VFI_COND_MODES,
     VFI_PRE_INTERP_MODES,
+    VFI_TOKEN_ATTN_MODES,
     VFI_RIFEPreInterpolator,
     compute_vfi_in_dim,
     discover_local_wan_asset,
@@ -51,6 +54,7 @@ from diffsynth.models.wan_video_vfi import (
     infer_wan_dit_base_in_dim,
     is_vfi_token_cond_mode,
     load_cached_prompt_context,
+    normalize_vfi_token_attn_mode,
     save_cached_prompt_context,
     save_vfi_model_config,
     validate_vfi_vae_compatibility,
@@ -504,6 +508,7 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         vfi_cond_mode="repeat",
         vfi_pre_interp_mode="linear",
         vfi_use_mask=True,
+        vfi_token_attn_mode="bidirectional",
         vfi_rife_repo_dir=None,
         vfi_rife_ckpt_path=None,
         vfi_rife_scale=1.0,
@@ -555,8 +560,16 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                     "(no channel phase mask); normalizing `vfi_use_mask=False`."
                 )
             self.vfi_use_mask = False
+            self.vfi_token_attn_mode = normalize_vfi_token_attn_mode(vfi_token_attn_mode)
         else:
+            eff_attn = normalize_vfi_token_attn_mode(vfi_token_attn_mode)
+            if eff_attn == "asymmetric":
+                raise ValueError(
+                    f"`vfi_token_attn_mode='asymmetric'` is only supported for token-concat modes "
+                    f"(`framewise_token`), got `vfi_cond_mode='{vfi_cond_mode}'`."
+                )
             self.vfi_use_mask = bool(vfi_use_mask)
+            self.vfi_token_attn_mode = "bidirectional"
         if self.pipe.dit is not None:
             self.vfi_base_in_dim = infer_wan_dit_base_in_dim(self.pipe.dit)
         elif self.pipe.vae is not None:
@@ -731,6 +744,11 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             "vfi_cond_mode": self.vfi_cond_mode,
             "vfi_pre_interp_mode": self.vfi_pre_interp_mode,
             "vfi_use_mask": self.vfi_use_mask,
+            "vfi_token_attn_mode": (
+                getattr(self, "vfi_token_attn_mode", "bidirectional")
+                if is_vfi_token_cond_mode(self.vfi_cond_mode)
+                else None
+            ),
             "height": gt_video[0].size[1],
             "width": gt_video[0].size[0],
             "num_frames": len(gt_video),
@@ -789,7 +807,12 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         ):
             inputs_shared = inputs[0]
             inputs_shared["vfi_cond_mode"] = self.vfi_cond_mode
+            if inputs_shared.get("vfi_cond_kv_cache") is not None:
+                raise ValueError(
+                    "`vfi_cond_kv_cache` is strictly inference-only and must never be supplied during training."
+                )
             if is_vfi_token_cond_mode(self.vfi_cond_mode):
+                inputs_shared["vfi_token_attn_mode"] = getattr(self, "vfi_token_attn_mode", "bidirectional")
                 if inputs_shared.get("first_frame_latents") is not None:
                     raise ValueError(
                         "Token-concat VFI (`framewise_token`) must not contain `first_frame_latents`; "
@@ -855,7 +878,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
 
     use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
     log_train_stats = bool(getattr(args, "log_train_stats", False))
-    if args.max_train_steps is None and not use_weights and not log_train_stats:
+    train_seed = getattr(args, "seed", None)
+    if args.max_train_steps is None and not use_weights and not log_train_stats and train_seed is None:
         res = launch_training_task(accelerator, dataset, model, model_logger, args=args)
         accelerator.wait_for_everyone()
         if accelerator.is_main_process and model_logger.num_steps > 0:
@@ -884,6 +908,34 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     if accelerator.is_main_process:
         save_training_args(args)
 
+    dl_generator: Optional[torch.Generator] = None
+    worker_init_fn = None
+    if train_seed is not None:
+        base_seed = int(train_seed)
+        rank_seed = base_seed + int(accelerator.process_index)
+        random.seed(rank_seed)
+        np.random.seed(rank_seed)
+        torch.manual_seed(rank_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(rank_seed)
+        dl_generator = torch.Generator()
+        dl_generator.manual_seed(base_seed)
+
+        def _make_worker_init_fn(seed_val: int, rank_idx: int):
+            def _worker_init(worker_id: int):
+                w_seed = (seed_val + rank_idx * 1000 + int(worker_id)) % (2 ** 32)
+                random.seed(w_seed)
+                np.random.seed(w_seed)
+                torch.manual_seed(w_seed)
+            return _worker_init
+
+        worker_init_fn = _make_worker_init_fn(base_seed, int(accelerator.process_index))
+        if accelerator.is_main_process:
+            print(
+                f"[VFI Seed] Deterministic training seed enabled: base_seed={base_seed} "
+                f"(per-rank RNG = base_seed + rank, shared DataLoader shuffle generator seeded per epoch)."
+            )
+
     optimizer_class = get_optimizer_class(args.customized_optimizer)
     optimizer = optimizer_class(
         model.trainable_modules(), lr=args.learning_rate, weight_decay=args.weight_decay
@@ -899,14 +951,23 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         else:
             sample_weights = base_weights
         sampler = torch.utils.data.WeightedRandomSampler(
-            weights=sample_weights, num_samples=len(dataset), replacement=True
+            weights=sample_weights, num_samples=len(dataset), replacement=True, generator=dl_generator
         )
         dataloader = torch.utils.data.DataLoader(
-            dataset, sampler=sampler, collate_fn=lambda x: x[0], num_workers=args.dataset_num_workers
+            dataset,
+            sampler=sampler,
+            collate_fn=lambda x: x[0],
+            num_workers=args.dataset_num_workers,
+            worker_init_fn=worker_init_fn,
         )
     else:
         dataloader = torch.utils.data.DataLoader(
-            dataset, shuffle=True, collate_fn=lambda x: x[0], num_workers=args.dataset_num_workers
+            dataset,
+            shuffle=True,
+            collate_fn=lambda x: x[0],
+            num_workers=args.dataset_num_workers,
+            generator=dl_generator,
+            worker_init_fn=worker_init_fn,
         )
 
     if args.enable_model_cpu_offload:
@@ -975,6 +1036,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     total_nonfinite_gpu = torch.zeros((), device=accelerator.device, dtype=torch.int64) if log_train_stats else None
 
     for epoch_id in range(args.num_epochs):
+        if dl_generator is not None and train_seed is not None:
+            dl_generator.manual_seed(int(train_seed) + int(epoch_id))
         for data in tqdm(dataloader, desc=f"Epoch {epoch_id}", disable=not accelerator.is_local_main_process):
             if log_train_stats and update_micro_count == 0:
                 _sync_device(accelerator.device)
@@ -1106,6 +1169,9 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             steady_durs = update_durations_s[1:] if len(update_durations_s) > 1 else update_durations_s
             summary = {
                 "world_size": int(final_gathered.shape[0]),
+                "seed": int(train_seed) if train_seed is not None else None,
+                "vfi_cond_mode": getattr(args, "vfi_cond_mode", None),
+                "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
                 "completed_updates": int(completed_updates),
                 "logger_micro_steps": int(model_logger.num_steps),
                 "gradient_accumulation_steps": int(effective_grad_accum),
@@ -1192,6 +1258,12 @@ def wan_vfi_parser():
     parser.add_argument("--vfi_channel_order", choices=["mask_first", "latent_first"], default="latent_first", help="Channel order inside 20-ch `y`: `latent_first` (default, [z_cond(16), mask(4)]) or `mask_first` ([mask(4), z_cond(16)]).")
     parser.add_argument("--vfi_cond_mode", choices=list(VFI_COND_MODES), default="repeat", help="Condition encoding mode: `repeat` (Baseline v1: 3D VAE -> repeat_interleave), `pre_interp` (17->65 pixel pre-interpolation -> 3D VAE), `framewise` (batched per-keyframe T=1 VAE encoding + channel concat), or `framewise_token` (per-keyframe T=1 VAE encoding + token-dimension concat with aligned 3D RoPE and t_cond=0).")
     parser.add_argument("--vfi_pre_interp_mode", choices=list(VFI_PRE_INTERP_MODES), default="linear", help="Pre-interpolation operator when `--vfi_cond_mode pre_interp`: `linear` (default), `nearest`, `zero`, or `rife`.")
+    parser.add_argument(
+        "--vfi_token_attn_mode",
+        choices=list(VFI_TOKEN_ATTN_MODES),
+        default="bidirectional",
+        help="Attention topology for token-concat VFI (`framewise_token`): `bidirectional` (default, full joint self-attention) or `asymmetric` (Target -> [Target, Cond], Cond -> Cond, enabling exact inference Condition KV-Cache).",
+    )
     parser.add_argument("--no_vfi_mask", dest="vfi_use_mask", action="store_false", default=True, help="Omit the 4-channel phase mask in channel-concat modes (for `framewise_token`, `vfi_use_mask` is automatically normalized to False).")
     parser.add_argument("--vfi_rife_repo_dir", type=str, default=None, help="Local path to `Practical-RIFE` repo when `--vfi_pre_interp_mode rife` (falls back to `VFI_RIFE_REPO_DIR` env var).")
     parser.add_argument("--vfi_rife_ckpt_path", type=str, default=None, help="Local path to RIFE `train_log` checkpoint directory (falls back to `VFI_RIFE_CKPT_PATH` env var or `<repo_dir>/train_log`).")
@@ -1212,6 +1284,7 @@ def wan_vfi_parser():
     parser.add_argument("--use_manifest_weights", default=False, action="store_true", help="Sample training windows proportionally to `sampling_weight` in curated JSONL manifests.")
     parser.add_argument("--max_data_items", type=int, default=None, help="Optional cap on dataset length for debugging/pilot runs.")
     parser.add_argument("--max_train_steps", type=int, default=None, help="Optional max optimizer update steps before stopping.")
+    parser.add_argument("--seed", type=int, default=None, help="Optional global training seed for reproducible DataLoader shuffling, per-rank RNG, and FlowMatchSFTLoss timestep/noise sampling.")
     parser.add_argument("--log_train_stats", default=False, action="store_true", help="Log CUDA-synced per-update latency, peak VRAM, and all-rank loss finiteness stats (and write `train_stats_summary.json`).")
 
     # VAE tiling: disabled by default at 480p on A100 for fast single-pass GPU encoding (enable via --tiled if high-res)
@@ -1232,6 +1305,11 @@ if __name__ == "__main__":
         print(
             f"[VFI Config] Mode `{args.vfi_cond_mode}` uses native pretrained `patch_embedding` "
             "(no channel phase mask); normalizing `vfi_use_mask=False`."
+        )
+    if (not is_vfi_token_cond_mode(args.vfi_cond_mode)) and args.vfi_token_attn_mode == "asymmetric":
+        raise ValueError(
+            f"`--vfi_token_attn_mode asymmetric` is only supported with `--vfi_cond_mode framewise_token`, "
+            f"got `--vfi_cond_mode {args.vfi_cond_mode}`."
         )
 
     accelerator = accelerate.Accelerator(
@@ -1275,6 +1353,7 @@ if __name__ == "__main__":
         vfi_cond_mode=args.vfi_cond_mode,
         vfi_pre_interp_mode=args.vfi_pre_interp_mode,
         vfi_use_mask=args.vfi_use_mask,
+        vfi_token_attn_mode=args.vfi_token_attn_mode,
         vfi_rife_repo_dir=args.vfi_rife_repo_dir,
         vfi_rife_ckpt_path=args.vfi_rife_ckpt_path,
         vfi_rife_scale=args.vfi_rife_scale,
@@ -1304,11 +1383,17 @@ if __name__ == "__main__":
             vfi_channel_order=model.vfi_channel_order,
             vfi_stride=model.vfi_stride,
             base_in_dim=actual_base_in_dim,
+            vfi_token_attn_mode=model.vfi_token_attn_mode,
         )
         pre_info = f" ({model.vfi_pre_interp_mode})" if model.vfi_cond_mode == "pre_interp" else ""
+        attn_info = (
+            f" | token_attn={model.vfi_token_attn_mode}"
+            if is_vfi_token_cond_mode(model.vfi_cond_mode)
+            else ""
+        )
         ch_order_info = "N/A (token-concat)" if is_vfi_token_cond_mode(model.vfi_cond_mode) else model.vfi_channel_order
         print(
-            f"[VFI Config] Saved `{cfg_file}` | cond_mode={model.vfi_cond_mode}{pre_info} | "
+            f"[VFI Config] Saved `{cfg_file}` | cond_mode={model.vfi_cond_mode}{pre_info}{attn_info} | "
             f"base_in_dim={actual_base_in_dim} -> in_dim={actual_in_dim} (use_mask={actual_use_mask}) | "
             f"channel_order={ch_order_info}"
         )

@@ -39,8 +39,10 @@ from diffsynth.models.wan_video_vfi import (
     VFI_RIFEPreInterpolator,
     VFI_STRIDE_POLICIES,
     VFI_SUPPORTED_IN_DIMS,
+    VFI_TOKEN_ATTN_MODES,
     discover_local_wan_asset,
     expand_wan_dit_for_vfi,
+    is_vfi_asymmetric_token_mode,
     is_vfi_token_cond_mode,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
@@ -240,6 +242,12 @@ def build_infer_run_config(args) -> dict:
     if stride_spec["adapted"]:
         cfg["vfi_exec_stride"] = int(stride_spec["exec_stride"])
         cfg["vfi_output_subsample"] = int(stride_spec["subsample"])
+    if is_vfi_asymmetric_token_mode(
+        getattr(args, "vfi_cond_mode", None),
+        getattr(args, "vfi_token_attn_mode", None),
+    ):
+        cfg["vfi_token_attn_mode"] = "asymmetric"
+        cfg["vfi_use_kv_cache"] = bool(not getattr(args, "disable_vfi_kv_cache", False))
     return cfg
 
 
@@ -705,6 +713,7 @@ def apply_resolved_vfi_config(args) -> dict:
         base_dit_path=getattr(args, "base_dit_path", None),
         base_model_id=getattr(args, "base_model_id", None),
         vae_path=getattr(args, "vae_path", None),
+        vfi_token_attn_mode=getattr(args, "vfi_token_attn_mode", "auto"),
     )
     args.vfi_base_in_dim = resolved["base_in_dim"]
     args.vfi_in_dim = resolved["in_dim"]
@@ -712,6 +721,7 @@ def apply_resolved_vfi_config(args) -> dict:
     args.vfi_cond_mode = resolved["vfi_cond_mode"]
     args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
     args.vfi_channel_order = resolved["vfi_channel_order"]
+    args.vfi_token_attn_mode = resolved["vfi_token_attn_mode"]
     explicit_trained_stride = getattr(args, "vfi_trained_stride", None)
     args.vfi_trained_stride = (
         int(explicit_trained_stride) if explicit_trained_stride is not None else int(resolved.get("vfi_stride", 4))
@@ -899,6 +909,8 @@ def build_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
     else:
         pipe.vfi_rife_interpolator = None
 
+    if pipe.dit is not None:
+        pipe.dit.eval()
     return pipe
 
 
@@ -928,6 +940,8 @@ def run_vfi_inference_preprocessed(
     vfi_cond_mode = getattr(args, "vfi_cond_mode", "repeat")
     vfi_pre_interp_mode = getattr(args, "vfi_pre_interp_mode", "linear")
     vfi_use_mask = getattr(args, "vfi_use_mask", True)
+    vfi_token_attn_mode = getattr(args, "vfi_token_attn_mode", None)
+    vfi_use_kv_cache = bool(not getattr(args, "disable_vfi_kv_cache", False))
     rife_interp = getattr(pipe, "vfi_rife_interpolator", None)
     stride_spec = resolve_wan_vfi_exec_stride(
         target_stride=int(args.vfi_stride),
@@ -936,6 +950,11 @@ def run_vfi_inference_preprocessed(
     )
     exec_stride = int(stride_spec["exec_stride"])
     subsample = int(stride_spec["subsample"])
+
+    vfi_token_extra_kwargs = {}
+    if is_vfi_asymmetric_token_mode(vfi_cond_mode, vfi_token_attn_mode):
+        vfi_token_extra_kwargs["vfi_token_attn_mode"] = "asymmetric"
+        vfi_token_extra_kwargs["vfi_use_kv_cache"] = vfi_use_kv_cache
 
     if chunk_size is None or chunk_size <= 0 or len(proc_frames) <= chunk_size:
         out_frames = pipe(
@@ -959,6 +978,7 @@ def run_vfi_inference_preprocessed(
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
             progress_bar_cmd=pbar,
             timing_stats=timing_stats,
+            **vfi_token_extra_kwargs,
         )
         if subsample > 1:
             out_frames = out_frames[::subsample]
@@ -972,6 +992,10 @@ def run_vfi_inference_preprocessed(
     agg_encoder_s = 0.0
     agg_dit_s = 0.0
     agg_decoder_s = 0.0
+    agg_prefill_s = 0.0
+    agg_denoise_s = 0.0
+    has_prefill_stats = False
+    agg_vram_max: dict[str, float] = {}
     agg_steps = 0
     start = 0
     chunk_idx = 0
@@ -1002,6 +1026,7 @@ def run_vfi_inference_preprocessed(
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
             progress_bar_cmd=pbar,
             timing_stats=sub_stats,
+            **vfi_token_extra_kwargs,
         )
         if subsample > 1:
             sub_out = sub_out[::subsample]
@@ -1009,6 +1034,25 @@ def run_vfi_inference_preprocessed(
             agg_encoder_s += float(sub_stats.get("encoder_s", 0.0))
             agg_dit_s += float(sub_stats.get("dit_s", 0.0))
             agg_decoder_s += float(sub_stats.get("decoder_s", 0.0))
+            if sub_stats.get("vfi_cond_prefill_s") is not None:
+                has_prefill_stats = True
+                agg_prefill_s += float(sub_stats["vfi_cond_prefill_s"])
+                agg_denoise_s += float(
+                    sub_stats.get(
+                        "dit_denoise_s",
+                        max(0.0, float(sub_stats.get("dit_s", 0.0)) - float(sub_stats["vfi_cond_prefill_s"])),
+                    )
+                )
+            for vk in (
+                "vram_alloc_post_prefill_gib",
+                "vram_alloc_post_cache_free_gib",
+                "vram_peak_post_prefill_gib",
+                "vram_peak_post_denoise_gib",
+                "vram_peak_post_decode_gib",
+            ):
+                if sub_stats.get(vk) is not None:
+                    val = float(sub_stats[vk])
+                    agg_vram_max[vk] = max(agg_vram_max.get(vk, val), val)
             agg_steps += int(sub_stats.get("num_inference_steps", args.num_inference_steps))
         sub_out = unpad_frames(sub_out, pads)
         if chunk_idx == 0:
@@ -1037,6 +1081,11 @@ def run_vfi_inference_preprocessed(
         timing_stats["num_inference_steps"] = agg_steps
         timing_stats["dit_per_step_s"] = agg_dit_s / max(1, agg_steps)
         timing_stats["num_chunks"] = chunk_idx + 1
+        if has_prefill_stats:
+            timing_stats["vfi_cond_prefill_s"] = agg_prefill_s
+            timing_stats["dit_denoise_s"] = agg_denoise_s
+            timing_stats["dit_denoise_per_step_s"] = agg_denoise_s / max(1, agg_steps)
+        timing_stats.update(agg_vram_max)
 
     return merged_frames
 
@@ -1133,13 +1182,29 @@ def run_first_clip_timed_inference(
         "num_inference_steps": num_steps,
         "resolution": f"{pred_frames[0].size[0]}x{pred_frames[0].size[1]}",
     }
+    for opt_k in (
+        "vfi_cond_prefill_s",
+        "dit_denoise_s",
+        "dit_denoise_per_step_s",
+        "vram_alloc_post_prefill_gib",
+        "vram_alloc_post_cache_free_gib",
+        "vram_peak_post_prefill_gib",
+        "vram_peak_post_denoise_gib",
+        "vram_peak_post_decode_gib",
+    ):
+        if stage_stats.get(opt_k) is not None:
+            latency_record[opt_k] = float(stage_stats[opt_k])
     return pred_frames, effective_low_frames, latency_record
 
 
 def format_latency_brief(lat: dict) -> str:
+    extra = ""
+    if lat.get("vfi_cond_prefill_s") is not None:
+        den_ms = float(lat.get("dit_denoise_per_step_s", 0.0)) * 1000.0
+        extra = f", prefill={lat['vfi_cond_prefill_s']:.3f}s, denoise={den_ms:.1f}ms/step"
     return (
         f"Latency E2E={lat['e2e_s']:.3f}s "
-        f"(encoder={lat['encoder_s']:.3f}s, dit={lat['dit_s']:.3f}s [{lat['dit_per_step_s'] * 1000:.1f}ms/step], "
+        f"(encoder={lat['encoder_s']:.3f}s, dit={lat['dit_s']:.3f}s [{lat['dit_per_step_s'] * 1000:.1f}ms/step{extra}], "
         f"decoder={lat['decoder_s']:.3f}s)"
     )
 
@@ -1149,6 +1214,14 @@ def summarize_latency_records(records: list[dict]) -> Optional[dict]:
         return None
 
     keys = ("e2e_s", "encoder_s", "dit_s", "dit_per_step_s", "decoder_s")
+    optional_timing_keys = ("vfi_cond_prefill_s", "dit_denoise_s", "dit_denoise_per_step_s")
+    optional_vram_keys = (
+        "vram_alloc_post_prefill_gib",
+        "vram_alloc_post_cache_free_gib",
+        "vram_peak_post_prefill_gib",
+        "vram_peak_post_denoise_gib",
+        "vram_peak_post_decode_gib",
+    )
 
     def _agg(subset: list[dict]) -> dict:
         out = {"num_clips": len(subset)}
@@ -1157,6 +1230,17 @@ def summarize_latency_records(records: list[dict]) -> Optional[dict]:
             out[f"mean_{k}"] = float(np.mean(arr))
             out[f"median_{k}"] = float(np.median(arr))
             out[f"std_{k}"] = float(np.std(arr))
+        for k in optional_timing_keys:
+            vals = [r[k] for r in subset if r.get(k) is not None]
+            if vals:
+                arr = np.array(vals, dtype=np.float64)
+                out[f"mean_{k}"] = float(np.mean(arr))
+                out[f"median_{k}"] = float(np.median(arr))
+                out[f"std_{k}"] = float(np.std(arr))
+        for vk in optional_vram_keys:
+            vals = [r[vk] for r in subset if r.get(vk) is not None]
+            if vals:
+                out[f"max_{vk}"] = float(np.max(vals))
         mean_e2e = out["mean_e2e_s"]
         if mean_e2e > 0:
             mean_out_frames = float(np.mean([r["num_output_frames"] for r in subset]))
@@ -1609,6 +1693,18 @@ def parse_args():
         default="auto",
         help="Pre-interpolation operator when `--vfi_cond_mode pre_interp`: `auto` (default), `linear`, `nearest`, `zero`, or `rife`.",
     )
+    parser.add_argument(
+        "--vfi_token_attn_mode",
+        choices=["auto", *VFI_TOKEN_ATTN_MODES],
+        default="auto",
+        help="Attention topology for `framewise_token`: `auto` (default, reads checkpoint metadata -> `bidirectional`), `bidirectional`, or `asymmetric`.",
+    )
+    parser.add_argument(
+        "--disable_vfi_kv_cache",
+        default=False,
+        action="store_true",
+        help="Disable inference Condition KV-Cache when running `framewise_token` with `asymmetric` attention (for numerical A/B diagnostics).",
+    )
     mask_group = parser.add_mutually_exclusive_group()
     mask_group.add_argument(
         "--vfi_use_mask",
@@ -1809,6 +1905,12 @@ def main():
             "vfi_pre_interp_mode": args.vfi_pre_interp_mode if args.vfi_cond_mode == "pre_interp" else None,
             "vfi_use_mask": args.vfi_use_mask,
             "vfi_channel_order": args.vfi_channel_order,
+            "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
+            "vfi_use_kv_cache": (
+                bool(not getattr(args, "disable_vfi_kv_cache", False))
+                if is_vfi_asymmetric_token_mode(args.vfi_cond_mode, getattr(args, "vfi_token_attn_mode", None))
+                else None
+            ),
             "metadata_source": resolved_vfi_cfg.get("metadata_source"),
         }
         if latency_summary is not None:

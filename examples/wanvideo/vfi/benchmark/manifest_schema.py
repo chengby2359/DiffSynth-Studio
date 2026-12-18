@@ -580,6 +580,8 @@ _LEGACY_WAN_VFI_ONLY_KEYS = frozenset(
         "vfi_rife_ckpt_dir",
         "vfi_rife_flownet_fp",
         "vfi_rife_model_py_fp",
+        "vfi_token_attn_mode",
+        "vfi_use_kv_cache",
         "chunk_low_frames",
         "prompt_cache_fp",
     }
@@ -589,6 +591,19 @@ _LEGACY_WAN_VFI_ONLY_KEYS = frozenset(
 # generated before those fields existed. When the key is present in `existing_cfg` (including
 # explicit `None`), strict comparison still applies.
 _SCHEMA_UPGRADE_OPTIONAL_INFER_KEYS = frozenset({"prompt_cache_fp"})
+
+# Non-default mode-extension keys that are ONLY emitted into `current_infer_config` when an
+# explicit new execution mode is active (e.g. `asymmetric` token attention, KV-cache toggle,
+# or `2x -> 4x[::2]` stride adaptation). Legacy `run_meta.json` files lacking these keys MUST
+# NOT be silently reused for these non-default modes.
+_LEGACY_NONDEFAULT_REQUIRED_INFER_KEYS = frozenset(
+    {
+        "vfi_token_attn_mode",
+        "vfi_use_kv_cache",
+        "vfi_exec_stride",
+        "vfi_output_subsample",
+    }
+)
 
 
 def _legacy_ignored_keys_for_method(method: Optional[str]) -> set[str]:
@@ -673,7 +688,11 @@ def validate_skip_existing_run_meta(method_out_dir: str, current_infer_config: d
         eff_method = current_infer_config.get("method") or existing_meta.get("method")
         ignored_keys = _legacy_ignored_keys_for_method(eff_method)
         for key, new_raw in sorted(current_infer_config.items()):
-            if key in ignored_keys or key not in existing_meta:
+            if key in ignored_keys:
+                continue
+            if key not in existing_meta:
+                if key in _LEGACY_NONDEFAULT_REQUIRED_INFER_KEYS:
+                    diffs.append(f"{key}: None -> {_normalize_compat_value(key, new_raw)!r}")
                 continue
             old_v = _normalize_compat_value(key, existing_meta.get(key))
             new_v = _normalize_compat_value(key, new_raw)

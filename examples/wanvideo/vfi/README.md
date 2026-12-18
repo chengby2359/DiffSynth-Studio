@@ -8,7 +8,9 @@
   - `repeat`（默认基线）：17 帧经 3D VAE 编码为 `T=5` 后，第 0 时间步不动、后 4 个时间步 `repeat_interleave(4)` 复制对齐至 `T=17`。
   - `pre_interp`（方法 1：预插帧 + 3D VAE 编码，免复制）：17 帧先在像素/张量空间预插帧至 65 帧（`--vfi_pre_interp_mode {linear,nearest,zero,rife}`，默认 `linear`），再经 3D VAE 直接编码为 `T=17` 通道拼接。
   - `framewise`（方法 2：并行逐帧 VAE 编码 + 通道拼接，免复制）：对 17 帧关键帧沿 Batch 分块独立做 `T=1` VAE 编码（支持 `tiled` 高分模式并自动释放缓存），直接产出 `T=17` 通道拼接。
-  - `framewise_token`（方法 3：并行逐帧 VAE 编码 + **Token 维度拼接**，零通道扩展）：Target 与 Condition **共享原版预训练 `patch_embedding`**（5B 保持 `48ch` / 1.3B 保持 `16ch`，无 Phase Mask / Stream Embedding，保留后续消融扩展位），Condition tokens 使用与目标潜帧槽位对齐的 3D RoPE `(t_k, h, w)` 与固定 `timestep=0`（通过 per-token AdaLN `t_mod_seq` 隐式区分流），全双向 Joint Self-Attention 后仅截断 Target Tokens 预测输出与计算 Loss；支持 `4x / 8x / 16x` 槽对齐倍率（`2x` 继续走 `4x -> [::2]` 自动协议）。
+  - `framewise_token`（方法 3：并行逐帧 VAE 编码 + **Token 维度拼接**，零通道扩展）：Target 与 Condition **共享原版预训练 `patch_embedding`**（5B 保持 `48ch` / 1.3B 保持 `16ch`，无 Phase Mask / Stream Embedding，保留后续消融扩展位），Condition tokens 使用与目标潜帧槽位对齐的 3D RoPE `(t_k, h, w)` 与固定 `timestep=0`（通过 per-token AdaLN `t_mod_seq` 隐式区分流），仅截断 Target Tokens 预测输出与计算 Loss；支持 `4x / 8x / 16x` 槽对齐倍率（`2x` 继续走 `4x -> [::2]` 自动协议）。支持通过 `--vfi_token_attn_mode`（环境变量 `VFI_TOKEN_ATTN_MODE`）切换两种注意力拓扑：
+    - `bidirectional`（默认，向后兼容）：全双向 Joint Self-Attention；
+    - `asymmetric`（推理加速实验分支）：`Cond -> Cond` 独立编码、`Target -> [Target, Cond]` 全访问；推理期默认单次预填充全层 `Condition KV-Cache` 跨步复用（末层仅计算 K/V，去噪完成即释放，目标将 50 步 E2E 从 `~62.9s` 降至 `~34s`），可附加 `--disable_vfi_kv_cache`（`VFI_DISABLE_KV_CACHE=1`）关闭缓存作数值等价性/独立加速消融。
   - **通道配置与自动解析**：通道拼接默认含 4ch 相位掩码（`36ch` / `100ch`），支持 `--no_vfi_mask`（`VFI_USE_MASK=0`）切换无掩码（`32ch` / `96ch`）；`framewise_token` 保持原生 `16ch` / `48ch`（自动规范化 `vfi_use_mask=False`）。训练根据**实际加载模型属性**写入 `<output_path>/vfi_model_config.json`；`infer` 与 `benchmark` 默认以 `auto` 读取同级配置（48ch/16ch 或纯 LoRA 缺少配置时拒绝猜测，需显式传 `--vfi_cond_mode framewise_token`）。
 - **输出通道（16 通道）**：Flow Matching 速度场预测，解码还原 65 帧连续视频。
 - **固定文本特征预缓存**：训练默认启用固定插帧 Prompt 特征缓存，8 卡启动时仅由 Rank 0 计算一次 `(1, 512, 4096)` 的 `UMT5-XXL` 文本特征并落盘至 `<output_path>/fixed_prompt_context.pt`，随后全部 8 张 A100 直接加载 4MB 缓存特征而**完全无需加载约 9.5GB 的 UMT5 模型**；推理时亦自动检测并复用同目录下的 `fixed_prompt_context.pt`。
@@ -94,14 +96,33 @@ NUM_EPOCHS=1 \
 OUTPUT_PATH=./models/train/_smoke_5b_framewise_token \
 bash examples/wanvideo/vfi/scripts/train_full_480p_8xa100.sh
 
-# 4b) 方法 3 (正式对照)：Wan2.2-TI2V-5B (48ch) framewise_token 在 main_100k (lr=6e-5, 3125 updates) 上同条件训练与自动评测
+# 4b) 方法 3 (正式对照)：Wan2.2-TI2V-5B (48ch) framewise_token 在 main_100k (lr=1e-5, 3125 updates) 上同条件训练与自动评测
 STAGE=framewise_token \
 BACKBONE=5b \
 OFFLINE=1 \
-LEARNING_RATE=6e-5 \
+LEARNING_RATE=1e-5 \
 MAX_TRAIN_STEPS=3125 \
-TAG_PREFIX=wan2.2_5b_main100k_lr6e5 \
-EXP_ROOT=./models/train/vfi_sel_5b_main100k_lr6e5 \
+TAG_PREFIX=wan2.2_5b_main100k_lr1e5 \
+EXP_ROOT=./models/train/vfi_sel_5b_main100k_lr1e5 \
+VIDEOS_DIR=/path/to/OpenVidHD/videos \
+CURATED_MANIFEST=./outputs/vfi_curation/manifests/curated_main_100k.jsonl \
+MANIFEST_JSON=./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+EVAL_STEPS="4000,8000,final" \
+bash examples/wanvideo/vfi/scripts/run_baseline_selection_8xa100.sh
+
+# 4c) 方法 3 提速分支 (非对称注意力 + Condition KV-Cache，独立输出目录 framewise_token_asym + 可选确定性种子 TRAIN_SEED)
+#     一次启动 3,125 updates 自动保留 step-4000 / 8000 / 12500，支持中途独立评测 step-4000 且不覆盖双向目录
+STAGE=framewise_token_asym \
+BACKBONE=5b \
+OFFLINE=1 \
+LEARNING_RATE=1e-5 \
+WARM_UP_STEPS=200 \
+MAX_TRAIN_STEPS=3125 \
+SAVE_STEPS=2000 \
+TRAIN_SEED=42 \
+LOG_TRAIN_STATS=1 \
+TAG_PREFIX=wan2.2_5b_main100k_lr1e5 \
+EXP_ROOT=./models/train/vfi_sel_5b_main100k_lr1e5 \
 VIDEOS_DIR=/path/to/OpenVidHD/videos \
 CURATED_MANIFEST=./outputs/vfi_curation/manifests/curated_main_100k.jsonl \
 MANIFEST_JSON=./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
@@ -191,6 +212,33 @@ bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 #    自动识别 100ch -> 匹配 Wan2.2_VAE、自动补跑一次 wan2.2_vae_oracle 上界锚点，并一并合入 leaderboard.{md,csv,tex}
 DIT_CKPT=/path/to/Wan2.2-VFI-TI2V-5B/step-XXXXX.safetensors \
 METHOD_TAG=wan2.2_vfi_5b_repeat_stepXXXXX \
+bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
+
+# 6) 评测 framewise_token 非对称注意力 + Condition KV-Cache 零训练四组对照 (B: 无缓存 / C: 开缓存 / D: 双向 NFE=25)
+#    注意显式传入共享 PROMPT_CACHE 与历史 Group A 对齐参数，避免额外加载 UMT5 导致时延/显存失真
+COMMON_CKPT=./models/train/vfi_sel_5b_main100k_lr1e5/framewise_token/step-12500.safetensors
+COMMON_PROMPT_CACHE=./models/train/vfi_sel_5b_main100k_lr1e5/fixed_prompt_context.pt
+COMMON_MANIFEST=./outputs/vfi_manifests/davis_val_480p_65f_4x.json
+
+# Group B: asymmetric + KV-Cache OFF (NFE=50)
+DIT_CKPT="${COMMON_CKPT}" PROMPT_CACHE="${COMMON_PROMPT_CACHE}" MANIFEST_JSON="${COMMON_MANIFEST}" \
+METHOD_TAG=wan2.2_5b_main100k_lr1e5_framewise_token_step12500_zs_asym_nocache \
+VFI_COND_MODE=framewise_token VFI_TOKEN_ATTN_MODE=asymmetric VFI_DISABLE_KV_CACHE=1 \
+NUM_STEPS=50 CFG_SCALE=1.0 SIGMA_SHIFT=5.0 SEED=0 PROTOCOLS=resize_crop_480p HEIGHT=480 WIDTH=832 \
+bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
+
+# Group C: asymmetric + KV-Cache ON (NFE=50)
+DIT_CKPT="${COMMON_CKPT}" PROMPT_CACHE="${COMMON_PROMPT_CACHE}" MANIFEST_JSON="${COMMON_MANIFEST}" \
+METHOD_TAG=wan2.2_5b_main100k_lr1e5_framewise_token_step12500_zs_asym_kv \
+VFI_COND_MODE=framewise_token VFI_TOKEN_ATTN_MODE=asymmetric VFI_DISABLE_KV_CACHE=0 \
+NUM_STEPS=50 CFG_SCALE=1.0 SIGMA_SHIFT=5.0 SEED=0 PROTOCOLS=resize_crop_480p HEIGHT=480 WIDTH=832 \
+bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
+
+# Group D: bidirectional + NFE=25 (iso-latency baseline)
+DIT_CKPT="${COMMON_CKPT}" PROMPT_CACHE="${COMMON_PROMPT_CACHE}" MANIFEST_JSON="${COMMON_MANIFEST}" \
+METHOD_TAG=wan2.2_5b_main100k_lr1e5_framewise_token_step12500_bidir_nfe25 \
+VFI_COND_MODE=framewise_token VFI_TOKEN_ATTN_MODE=bidirectional \
+NUM_STEPS=25 CFG_SCALE=1.0 SIGMA_SHIFT=5.0 SEED=0 PROTOCOLS=resize_crop_480p HEIGHT=480 WIDTH=832 \
 bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
 ```
 

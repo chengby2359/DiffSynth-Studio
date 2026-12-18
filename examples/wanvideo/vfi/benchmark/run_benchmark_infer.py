@@ -29,8 +29,10 @@ from diffsynth.models.wan_video_vfi import (
     VFI_RIFEPreInterpolator,
     VFI_STRIDE_POLICIES,
     VFI_SUPPORTED_IN_DIMS,
+    VFI_TOKEN_ATTN_MODES,
     discover_local_wan_asset,
     expand_wan_dit_for_vfi,
+    is_vfi_asymmetric_token_mode,
     is_vfi_token_cond_mode,
     load_cached_prompt_context,
     load_vfi_lora_and_patch_embedding,
@@ -207,6 +209,7 @@ def apply_resolved_wan_vfi_config(args) -> dict:
         base_dit_path=getattr(args, "base_dit_path", None),
         base_model_id=getattr(args, "base_model_id", None),
         vae_path=getattr(args, "vae_path", None),
+        vfi_token_attn_mode=getattr(args, "vfi_token_attn_mode", "auto"),
     )
     args.vfi_base_in_dim = resolved["base_in_dim"]
     args.vfi_in_dim = resolved["in_dim"]
@@ -214,6 +217,7 @@ def apply_resolved_wan_vfi_config(args) -> dict:
     args.vfi_cond_mode = resolved["vfi_cond_mode"]
     args.vfi_pre_interp_mode = resolved["vfi_pre_interp_mode"]
     args.vfi_channel_order = resolved["vfi_channel_order"]
+    args.vfi_token_attn_mode = resolved["vfi_token_attn_mode"]
     explicit_trained_stride = getattr(args, "vfi_trained_stride", None)
     args.vfi_trained_stride = (
         int(explicit_trained_stride) if explicit_trained_stride is not None else int(resolved.get("vfi_stride", 4))
@@ -364,6 +368,8 @@ def build_wan_vfi_pipeline(args, rank: int = 0) -> WanVideoPipeline:
         )
     else:
         pipe.vfi_rife_interpolator = None
+    if pipe.dit is not None:
+        pipe.dit.eval()
     return pipe
 
 
@@ -474,6 +480,8 @@ def _run_wan_vfi_on_padded(
     vfi_cond_mode = getattr(args, "vfi_cond_mode", "repeat")
     vfi_pre_interp_mode = getattr(args, "vfi_pre_interp_mode", "linear")
     vfi_use_mask = getattr(args, "vfi_use_mask", True)
+    vfi_token_attn_mode = getattr(args, "vfi_token_attn_mode", None)
+    vfi_use_kv_cache = bool(not getattr(args, "disable_vfi_kv_cache", False))
     rife_interp = getattr(pipe, "vfi_rife_interpolator", None)
     stride_spec = resolve_wan_vfi_exec_stride(
         target_stride=interp_factor,
@@ -482,6 +490,11 @@ def _run_wan_vfi_on_padded(
     )
     exec_stride = int(stride_spec["exec_stride"])
     subsample = int(stride_spec["subsample"])
+
+    vfi_token_extra_kwargs = {}
+    if is_vfi_asymmetric_token_mode(vfi_cond_mode, vfi_token_attn_mode):
+        vfi_token_extra_kwargs["vfi_token_attn_mode"] = "asymmetric"
+        vfi_token_extra_kwargs["vfi_use_kv_cache"] = vfi_use_kv_cache
 
     if chunk_size is None or chunk_size <= 0 or len(padded_keyframes) <= chunk_size:
         stage_stats: dict = {}
@@ -506,6 +519,7 @@ def _run_wan_vfi_on_padded(
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
             progress_bar_cmd=pbar,
             timing_stats=stage_stats,
+            **vfi_token_extra_kwargs,
         )
         if subsample > 1:
             out_frames = out_frames[::subsample]
@@ -515,6 +529,10 @@ def _run_wan_vfi_on_padded(
     step = chunk_size - 1
     merged: list[Image.Image] = []
     agg_stage = {"encoder_s": 0.0, "dit_s": 0.0, "decoder_s": 0.0}
+    agg_prefill_s = 0.0
+    agg_denoise_s = 0.0
+    has_prefill_stats = False
+    agg_vram_max: dict[str, float] = {}
     total_nfe = 0
     start = 0
     chunk_idx = 0
@@ -543,11 +561,31 @@ def _run_wan_vfi_on_padded(
             tile_stride=(args.tile_stride_h, args.tile_stride_w),
             progress_bar_cmd=pbar,
             timing_stats=sub_stats,
+            **vfi_token_extra_kwargs,
         )
         if subsample > 1:
             sub_out = sub_out[::subsample]
         for k in ("encoder_s", "dit_s", "decoder_s"):
             agg_stage[k] += float(sub_stats.get(k, 0.0))
+        if sub_stats.get("vfi_cond_prefill_s") is not None:
+            has_prefill_stats = True
+            agg_prefill_s += float(sub_stats["vfi_cond_prefill_s"])
+            agg_denoise_s += float(
+                sub_stats.get(
+                    "dit_denoise_s",
+                    max(0.0, float(sub_stats.get("dit_s", 0.0)) - float(sub_stats["vfi_cond_prefill_s"])),
+                )
+            )
+        for vk in (
+            "vram_alloc_post_prefill_gib",
+            "vram_alloc_post_cache_free_gib",
+            "vram_peak_post_prefill_gib",
+            "vram_peak_post_denoise_gib",
+            "vram_peak_post_decode_gib",
+        ):
+            if sub_stats.get(vk) is not None:
+                val = float(sub_stats[vk])
+                agg_vram_max[vk] = max(agg_vram_max.get(vk, val), val)
         total_nfe += int(args.num_inference_steps * cfg_mult)
         if chunk_idx == 0:
             merged.extend(sub_out)
@@ -558,7 +596,13 @@ def _run_wan_vfi_on_padded(
         start += step
         chunk_idx += 1
 
-    agg_stage["dit_per_step_s"] = agg_stage["dit_s"] / max(1, (chunk_idx + 1) * args.num_inference_steps)
+    total_steps = max(1, (chunk_idx + 1) * args.num_inference_steps)
+    agg_stage["dit_per_step_s"] = agg_stage["dit_s"] / total_steps
+    if has_prefill_stats:
+        agg_stage["vfi_cond_prefill_s"] = agg_prefill_s
+        agg_stage["dit_denoise_s"] = agg_denoise_s
+        agg_stage["dit_denoise_per_step_s"] = agg_denoise_s / total_steps
+    agg_stage.update(agg_vram_max)
     return merged, total_nfe, agg_stage
 
 
@@ -760,6 +804,18 @@ def parse_args():
     parser.add_argument("--vfi_channel_order", choices=["auto", "mask_first", "latent_first"], default="auto")
     parser.add_argument("--vfi_cond_mode", choices=["auto", *VFI_COND_MODES], default="auto")
     parser.add_argument("--vfi_pre_interp_mode", choices=["auto", *VFI_PRE_INTERP_MODES], default="auto")
+    parser.add_argument(
+        "--vfi_token_attn_mode",
+        choices=["auto", *VFI_TOKEN_ATTN_MODES],
+        default="auto",
+        help="Attention topology for `framewise_token`: `auto` (default), `bidirectional`, or `asymmetric`.",
+    )
+    parser.add_argument(
+        "--disable_vfi_kv_cache",
+        action="store_true",
+        default=False,
+        help="Disable inference Condition KV-Cache when running `framewise_token` with `asymmetric` attention.",
+    )
     mask_group = parser.add_mutually_exclusive_group()
     mask_group.add_argument("--vfi_use_mask", dest="vfi_use_mask", action="store_true", default=None)
     mask_group.add_argument("--no_vfi_mask", dest="vfi_use_mask", action="store_false")
@@ -897,6 +953,14 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         if stride_spec["adapted"]:
             cfg["vfi_exec_stride"] = int(stride_spec["exec_stride"])
             cfg["vfi_output_subsample"] = int(stride_spec["subsample"])
+        # Only extend `infer_config` for non-default `framewise_token` + `asymmetric` runs so
+        # `repeat` / `pre_interp` / `framewise` / `framewise_token(bidirectional)` preserve identical hashes.
+        if is_vfi_asymmetric_token_mode(
+            getattr(args, "vfi_cond_mode", None),
+            getattr(args, "vfi_token_attn_mode", None),
+        ):
+            cfg["vfi_token_attn_mode"] = "asymmetric"
+            cfg["vfi_use_kv_cache"] = bool(not getattr(args, "disable_vfi_kv_cache", False))
     return cfg
 
 
@@ -957,6 +1021,22 @@ def _build_run_meta_payload(
         "vfi_channel_order": (
             getattr(args, "vfi_channel_order", None)
             if (args.method == "wan_vfi" and not is_vfi_token_cond_mode(getattr(args, "vfi_cond_mode", None)))
+            else None
+        ),
+        "vfi_token_attn_mode": (
+            getattr(args, "vfi_token_attn_mode", None)
+            if (args.method == "wan_vfi" and is_vfi_token_cond_mode(getattr(args, "vfi_cond_mode", None)))
+            else None
+        ),
+        "vfi_use_kv_cache": (
+            bool(not getattr(args, "disable_vfi_kv_cache", False))
+            if (
+                args.method == "wan_vfi"
+                and is_vfi_asymmetric_token_mode(
+                    getattr(args, "vfi_cond_mode", None),
+                    getattr(args, "vfi_token_attn_mode", None),
+                )
+            )
             else None
         ),
         "vfi_config_source": resolved_vfi_cfg.get("metadata_source") if resolved_vfi_cfg else None,
@@ -1035,9 +1115,17 @@ def main():
                 if stride_spec["adapted"]
                 else ""
             )
+            attn_desc = ""
+            if is_vfi_token_cond_mode(args.vfi_cond_mode):
+                attn_mode = getattr(args, "vfi_token_attn_mode", "bidirectional") or "bidirectional"
+                if attn_mode == "asymmetric":
+                    kv_flag = "kv=off" if getattr(args, "disable_vfi_kv_cache", False) else "kv=on"
+                    attn_desc = f", attn={attn_mode}, {kv_flag}"
+                else:
+                    attn_desc = f", attn={attn_mode}"
             vfi_desc = (
                 f" | VFI Cond: `{args.vfi_cond_mode}{pre_desc}` "
-                f"({args.vfi_in_dim}ch, base={args.vfi_base_in_dim}ch, divisor={args.vfi_spatial_divisor}{stride_desc})"
+                f"({args.vfi_in_dim}ch, base={args.vfi_base_in_dim}ch, divisor={args.vfi_spatial_divisor}{attn_desc}{stride_desc})"
             )
             if manifest.interp_factor > int(stride_spec["trained_stride"]):
                 print(

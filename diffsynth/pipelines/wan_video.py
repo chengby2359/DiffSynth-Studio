@@ -19,11 +19,16 @@ from ..core.context_compress import CompressedKVCacheBlock, KVCompressor
 from ..diffusion.base_pipeline import BasePipeline, PipelineUnit
 
 from ..models.wan_video_dit import (
+    VfiCondKVCache,
     WanModel,
     apply_vfi_token_cond_embeddings,
     build_vfi_aligned_3d_rope_freqs,
     build_vfi_separated_t_mod_seq,
+    build_vfi_target_3d_rope_freqs,
+    normalize_vfi_token_attn_mode,
+    prefill_vfi_cond_kv_cache,
     sinusoidal_embedding_1d,
+    validate_vfi_cond_kv_cache,
     validate_vfi_token_cond_inputs,
 )
 from ..models.wan_video_vfi import (
@@ -33,6 +38,7 @@ from ..models.wan_video_vfi import (
     build_vfi_condition_y,
     compute_vfi_cond_frame_indices,
     encode_vfi_keyframes_framewise,
+    is_vfi_asymmetric_token_mode,
     is_vfi_token_cond_mode,
     pre_interpolate_vfi_pixel,
 )
@@ -58,6 +64,16 @@ def _sync_device_perf_counter(device) -> float:
     elif dev_str.startswith("mps") and hasattr(torch, "backends") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         torch.mps.synchronize()
     return time.perf_counter()
+
+
+def _query_cuda_mem_gib(device) -> Optional[tuple[float, float]]:
+    """Return `(current_allocated_gib, running_peak_allocated_gib)` without resetting peak stats."""
+    dev_str = str(device)
+    if dev_str.startswith("cuda") and torch.cuda.is_available():
+        alloc = float(torch.cuda.memory_allocated(device)) / (1024.0 ** 3)
+        peak = float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 3)
+        return alloc, peak
+    return None
 
 
 class WanVideoPipeline(BasePipeline):
@@ -318,6 +334,8 @@ class WanVideoPipeline(BasePipeline):
         vfi_cond_mode: Literal["repeat", "pre_interp", "framewise", "framewise_token"] = "repeat",
         vfi_pre_interp_mode: Literal["linear", "nearest", "zero", "rife"] = "linear",
         vfi_use_mask: bool = True,
+        vfi_token_attn_mode: Optional[Literal["bidirectional", "asymmetric"]] = None,
+        vfi_use_kv_cache: bool = True,
         vfi_rife_interpolator = None,
         framewise_decoding: bool = False,
         # progress_bar
@@ -368,7 +386,8 @@ class WanVideoPipeline(BasePipeline):
             "wantodance_keyframes": wantodance_keyframes, "wantodance_keyframes_mask": wantodance_keyframes_mask,
             "vfi_video": vfi_video, "vfi_stride": vfi_stride, "vfi_channel_order": vfi_channel_order,
             "vfi_cond_mode": vfi_cond_mode, "vfi_pre_interp_mode": vfi_pre_interp_mode,
-            "vfi_use_mask": vfi_use_mask, "vfi_rife_interpolator": vfi_rife_interpolator,
+            "vfi_use_mask": vfi_use_mask, "vfi_token_attn_mode": vfi_token_attn_mode,
+            "vfi_rife_interpolator": vfi_rife_interpolator,
             "framewise_decoding": framewise_decoding,
         }
         for unit in self.units:
@@ -379,36 +398,145 @@ class WanVideoPipeline(BasePipeline):
         # Denoise
         self.load_models_to_device(self.in_iteration_models)
         models = {name: getattr(self, name) for name in self.in_iteration_models}
-        for progress_id, timestep in enumerate(progress_bar_cmd(self.scheduler.timesteps)):
-            # Switch DiT if necessary
-            if timestep.item() < switch_DiT_boundary * 1000 and self.dit2 is not None and not models["dit"] is self.dit2:
-                self.load_models_to_device(self.in_iteration_models_2)
-                models["dit"] = self.dit2
-                models["vace"] = self.vace2
-                
-            # Timestep
-            timestep = timestep.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
-            
-            # Inference
-            if cfg_merge:
-                if parallel_context.get_cfg_group() is not None: raise ValueError("cfg_merge cannot be combined with CFG parallelism")
-                noise_pred_posi = self.model_fn(**models, **inputs_shared, **inputs_posi, timestep=timestep)
-                if cfg_scale != 1.0:
-                    noise_pred_posi, noise_pred_nega = noise_pred_posi.chunk(2, dim=0)
-                    noise_pred = noise_pred_nega + cfg_scale * (noise_pred_posi - noise_pred_nega)
-                else:
-                    noise_pred = noise_pred_posi
-            else:
-                noise_pred = self.cfg_guided_model_fn(
-                    self.model_fn, cfg_scale, inputs_shared, inputs_posi, inputs_nega,
-                    **models, timestep=timestep
-                )
 
-            # Scheduler
-            inputs_shared["latents"] = self.scheduler.step(noise_pred, self.scheduler.timesteps[progress_id], inputs_shared["latents"])
-            if "first_frame_latents" in inputs_shared:
-                inputs_shared["latents"][:, :, 0:1] = inputs_shared["first_frame_latents"]
-        
+        eff_vfi_attn_mode = normalize_vfi_token_attn_mode(vfi_token_attn_mode)
+        can_use_vfi_kv_cache = (
+            is_vfi_asymmetric_token_mode(vfi_cond_mode, eff_vfi_attn_mode)
+            and bool(vfi_use_kv_cache)
+            and (not self.scheduler.training)
+            and (inputs_shared.get("vfi_cond_latents") is not None)
+            and (inputs_shared.get("vfi_cond_frame_indices") is not None)
+            and (inputs_shared.get("positive_only_lora") is None)
+            and (inputs_shared.get("negative_only_lora") is None)
+            and (inputs_shared.get("motion_bucket_id") is None or models.get("motion_controller") is None)
+            and (inputs_shared.get("vace_context") is None)
+            and (models.get("vap") is None)
+            and (inputs_shared.get("pose_latents") is None)
+            and (inputs_shared.get("sliding_window_size") is None)
+            and (not inputs_shared.get("use_unified_sequence_parallel", False))
+            and (inputs_posi.get("tea_cache") is None and inputs_nega.get("tea_cache") is None)
+            and (not getattr(models.get("dit"), "wantodance_enable_music_inject", False))
+            and (parallel_context.get_cfg_group() is None)
+        )
+        vfi_kv_cache_active = False
+        vfi_cond_prefill_s = 0.0
+        vfi_kv_cached_dit_id = None
+        vram_stage_snapshots: dict = {}
+
+        def _clear_vfi_kv_caches():
+            for d in (inputs_shared, inputs_posi, inputs_nega):
+                c = d.pop("vfi_cond_kv_cache", None)
+                if isinstance(c, VfiCondKVCache):
+                    c.clear()
+
+        def _prefill_vfi_kv_caches(active_dit):
+            nonlocal vfi_cond_prefill_s, vfi_kv_cached_dit_id, vfi_kv_cache_active
+            _clear_vfi_kv_caches()
+            t_pf_start = _sync_device_perf_counter(self.device) if timing_stats is not None else None
+            cond_lat = inputs_shared["vfi_cond_latents"]
+            cond_idx = inputs_shared["vfi_cond_frame_indices"]
+            token_meta = inputs_shared.get("vfi_token_cond_meta")
+            if cfg_merge and float(cfg_scale) != 1.0:
+                inputs_shared["vfi_cond_kv_cache"] = prefill_vfi_cond_kv_cache(
+                    active_dit,
+                    vfi_cond_latents=cond_lat,
+                    vfi_cond_frame_indices=cond_idx,
+                    context=inputs_shared["context"],
+                    clip_feature=inputs_shared.get("clip_feature"),
+                    vfi_token_cond_meta=token_meta,
+                    dtype=self.torch_dtype,
+                    device=self.device,
+                )
+            elif float(cfg_scale) == 1.0:
+                inputs_posi["vfi_cond_kv_cache"] = prefill_vfi_cond_kv_cache(
+                    active_dit,
+                    vfi_cond_latents=cond_lat,
+                    vfi_cond_frame_indices=cond_idx,
+                    context=inputs_posi["context"],
+                    clip_feature=inputs_posi.get("clip_feature", inputs_shared.get("clip_feature")),
+                    vfi_token_cond_meta=token_meta,
+                    dtype=self.torch_dtype,
+                    device=self.device,
+                )
+            else:
+                inputs_posi["vfi_cond_kv_cache"] = prefill_vfi_cond_kv_cache(
+                    active_dit,
+                    vfi_cond_latents=cond_lat,
+                    vfi_cond_frame_indices=cond_idx,
+                    context=inputs_posi["context"],
+                    clip_feature=inputs_posi.get("clip_feature", inputs_shared.get("clip_feature")),
+                    vfi_token_cond_meta=token_meta,
+                    dtype=self.torch_dtype,
+                    device=self.device,
+                )
+                inputs_nega["vfi_cond_kv_cache"] = prefill_vfi_cond_kv_cache(
+                    active_dit,
+                    vfi_cond_latents=cond_lat,
+                    vfi_cond_frame_indices=cond_idx,
+                    context=inputs_nega["context"],
+                    clip_feature=inputs_nega.get("clip_feature", inputs_shared.get("clip_feature")),
+                    vfi_token_cond_meta=token_meta,
+                    dtype=self.torch_dtype,
+                    device=self.device,
+                )
+            if timing_stats is not None:
+                vfi_cond_prefill_s += float(_sync_device_perf_counter(self.device) - t_pf_start)
+            vfi_kv_cached_dit_id = id(active_dit)
+            vfi_kv_cache_active = True
+
+        try:
+            if can_use_vfi_kv_cache:
+                _prefill_vfi_kv_caches(models["dit"])
+                if timing_stats is not None:
+                    mem_pf = _query_cuda_mem_gib(self.device)
+                    if mem_pf is not None:
+                        vram_stage_snapshots["vram_alloc_post_prefill_gib"] = mem_pf[0]
+                        vram_stage_snapshots["vram_peak_post_prefill_gib"] = mem_pf[1]
+
+            for progress_id, timestep in enumerate(progress_bar_cmd(self.scheduler.timesteps)):
+                # Switch DiT if necessary
+                if timestep.item() < switch_DiT_boundary * 1000 and self.dit2 is not None and not models["dit"] is self.dit2:
+                    self.load_models_to_device(self.in_iteration_models_2)
+                    models["dit"] = self.dit2
+                    models["vace"] = self.vace2
+                    if can_use_vfi_kv_cache and vfi_kv_cached_dit_id != id(models["dit"]):
+                        _prefill_vfi_kv_caches(models["dit"])
+
+                # Timestep
+                timestep = timestep.unsqueeze(0).to(dtype=self.torch_dtype, device=self.device)
+
+                # Inference
+                if cfg_merge:
+                    if parallel_context.get_cfg_group() is not None: raise ValueError("cfg_merge cannot be combined with CFG parallelism")
+                    noise_pred_posi = self.model_fn(**models, **inputs_shared, **inputs_posi, timestep=timestep)
+                    if cfg_scale != 1.0:
+                        noise_pred_posi, noise_pred_nega = noise_pred_posi.chunk(2, dim=0)
+                        noise_pred = noise_pred_nega + cfg_scale * (noise_pred_posi - noise_pred_nega)
+                    else:
+                        noise_pred = noise_pred_posi
+                else:
+                    noise_pred = self.cfg_guided_model_fn(
+                        self.model_fn, cfg_scale, inputs_shared, inputs_posi, inputs_nega,
+                        **models, timestep=timestep
+                    )
+
+                # Scheduler
+                inputs_shared["latents"] = self.scheduler.step(noise_pred, self.scheduler.timesteps[progress_id], inputs_shared["latents"])
+                if "first_frame_latents" in inputs_shared:
+                    inputs_shared["latents"][:, :, 0:1] = inputs_shared["first_frame_latents"]
+
+            if timing_stats is not None and vfi_kv_cache_active:
+                mem_dn = _query_cuda_mem_gib(self.device)
+                if mem_dn is not None:
+                    vram_stage_snapshots["vram_peak_post_denoise_gib"] = mem_dn[1]
+        finally:
+            _clear_vfi_kv_caches()
+
+        if timing_stats is not None and vfi_kv_cache_active:
+            mem_free = _query_cuda_mem_gib(self.device)
+            if mem_free is not None:
+                vram_stage_snapshots["vram_alloc_post_cache_free_gib"] = mem_free[0]
+
         # VACE (TODO: remove it)
         if vace_reference_image is not None or (animate_pose_video is not None and animate_face_video is not None):
             if vace_reference_image is not None and isinstance(vace_reference_image, list):
@@ -437,11 +565,21 @@ class WanVideoPipeline(BasePipeline):
         self.load_models_to_device([])
         if timing_stats is not None:
             t_dec_end = _sync_device_perf_counter(self.device)
+            dit_total_s = float(t_dit_end - t_enc_end)
             timing_stats["encoder_s"] = float(t_enc_end - t_enc_start)
-            timing_stats["dit_s"] = float(t_dit_end - t_enc_end)
+            timing_stats["dit_s"] = dit_total_s
             timing_stats["decoder_s"] = float(t_dec_end - t_dit_end)
             timing_stats["num_inference_steps"] = int(num_inference_steps)
-            timing_stats["dit_per_step_s"] = float(t_dit_end - t_enc_end) / max(1, int(num_inference_steps))
+            timing_stats["dit_per_step_s"] = dit_total_s / max(1, int(num_inference_steps))
+            if vfi_kv_cache_active:
+                dit_denoise_s = max(0.0, dit_total_s - float(vfi_cond_prefill_s))
+                timing_stats["vfi_cond_prefill_s"] = float(vfi_cond_prefill_s)
+                timing_stats["dit_denoise_s"] = dit_denoise_s
+                timing_stats["dit_denoise_per_step_s"] = dit_denoise_s / max(1, int(num_inference_steps))
+                mem_dec = _query_cuda_mem_gib(self.device)
+                if mem_dec is not None:
+                    vram_stage_snapshots["vram_peak_post_decode_gib"] = mem_dec[1]
+                timing_stats.update(vram_stage_snapshots)
         return video
 
 
@@ -1785,10 +1923,34 @@ def model_fn_wan_video(
     vfi_cond_latents: Optional[torch.Tensor] = None,
     vfi_cond_frame_indices: Optional[torch.Tensor] = None,
     vfi_token_cond_meta: Optional[dict] = None,
+    vfi_token_attn_mode: Optional[str] = None,
+    vfi_cond_kv_cache: Optional[VfiCondKVCache] = None,
     **kwargs,
 ):
+    eff_vfi_attn_mode = normalize_vfi_token_attn_mode(vfi_token_attn_mode)
     is_vfi_token_mode = is_vfi_token_cond_mode(vfi_cond_mode)
-    has_vfi_token_cond = is_vfi_token_mode or (vfi_cond_latents is not None) or (vfi_cond_frame_indices is not None)
+    has_vfi_token_cond = (
+        is_vfi_token_mode
+        or (vfi_cond_latents is not None)
+        or (vfi_cond_frame_indices is not None)
+        or (vfi_cond_kv_cache is not None)
+    )
+    if (not has_vfi_token_cond) and eff_vfi_attn_mode == "asymmetric":
+        raise ValueError("`vfi_token_attn_mode='asymmetric'` is only valid with token-concat VFI (`framewise_token`).")
+    if vfi_cond_kv_cache is not None:
+        if eff_vfi_attn_mode != "asymmetric":
+            raise ValueError("`vfi_cond_kv_cache` requires `vfi_token_attn_mode='asymmetric'`.")
+        if use_gradient_checkpointing or use_gradient_checkpointing_offload:
+            raise RuntimeError("`vfi_cond_kv_cache` is inference-only and cannot be combined with gradient checkpointing.")
+        if (
+            (motion_bucket_id is not None and motion_controller is not None)
+            or (pose_latents is not None and face_pixel_values is not None)
+            or skip_9th_layer
+            or (hasattr(dit, "wantodance_enable_music_inject") and dit.wantodance_enable_music_inject)
+        ):
+            raise NotImplementedError(
+                "`vfi_cond_kv_cache` cannot be combined with motion_controller, animate_adapter, skip_9th_layer, or wantodance music injection."
+            )
     if has_vfi_token_cond:
         if sliding_window_size is not None and sliding_window_stride is not None:
             raise NotImplementedError(
@@ -1901,6 +2063,9 @@ def model_fn_wan_video(
     # Motion Controller
     if motion_bucket_id is not None and motion_controller is not None:
         t_mod = t_mod + motion_controller(motion_bucket_id).unflatten(1, (6, dit.dim))
+    raw_context = context
+    raw_clip_feature = clip_feature
+    raw_vfi_cond_latents = vfi_cond_latents
     context = dit.text_embedding(context)
 
     x = latents
@@ -1915,19 +2080,33 @@ def model_fn_wan_video(
             t = _repeat_batch_to_match(t, target_batch, "t")
         if t_mod.shape[0] != target_batch:
             t_mod = _repeat_batch_to_match(t_mod, target_batch, "t_mod")
-    if vfi_cond_latents is not None and vfi_cond_latents.shape[0] != target_batch:
-        vfi_cond_latents = _repeat_batch_to_match(vfi_cond_latents, target_batch, "vfi_cond_latents")
 
+    use_cached_vfi = has_vfi_token_cond and (vfi_cond_kv_cache is not None)
     cond_idx: Optional[torch.Tensor] = None
-    if has_vfi_token_cond:
-        cond_idx = validate_vfi_token_cond_inputs(
+    if use_cached_vfi:
+        validate_vfi_cond_kv_cache(
+            cache=vfi_cond_kv_cache,
+            dit=dit,
             latents=x,
-            vfi_cond_latents=vfi_cond_latents,
+            vfi_cond_latents=raw_vfi_cond_latents,
             vfi_cond_frame_indices=vfi_cond_frame_indices,
+            raw_context=raw_context,
+            raw_clip_feature=raw_clip_feature,
+            vfi_token_cond_meta=vfi_token_cond_meta,
             y=y,
-            target_f=x.shape[2] // dit.patch_size[0],
-            max_rope_t=dit.freqs[0].shape[0],
         )
+    else:
+        if vfi_cond_latents is not None and vfi_cond_latents.shape[0] != target_batch:
+            vfi_cond_latents = _repeat_batch_to_match(vfi_cond_latents, target_batch, "vfi_cond_latents")
+        if has_vfi_token_cond:
+            cond_idx = validate_vfi_token_cond_inputs(
+                latents=x,
+                vfi_cond_latents=vfi_cond_latents,
+                vfi_cond_frame_indices=vfi_cond_frame_indices,
+                y=y,
+                target_f=x.shape[2] // dit.patch_size[0],
+                max_rope_t=dit.freqs[0].shape[0],
+            )
 
     # Image Embedding
     if (not has_vfi_token_cond) and y is not None and dit.require_vae_embedding:
@@ -1951,8 +2130,17 @@ def model_fn_wan_video(
     x = rearrange(x, 'b c f h w -> b (f h w) c').contiguous()
     num_target_tokens = f * h * w
     vfi_t_mod_seq: Optional[torch.Tensor] = None
+    vfi_asymmetric_split: Optional[int] = None
 
-    if has_vfi_token_cond:
+    if use_cached_vfi:
+        if (h, w) != vfi_cond_kv_cache.cond_grid_hw:
+            raise ValueError(
+                f"Patchified target grid {(h, w)} does not match cached condition grid {vfi_cond_kv_cache.cond_grid_hw}."
+            )
+        if vfi_cond_kv_cache.embed_hook_id is not None:
+            x, _ = apply_vfi_token_cond_embeddings(dit, x, None, vfi_token_cond_meta)
+        freqs = build_vfi_target_3d_rope_freqs(dit, f, h, w, x.device)
+    elif has_vfi_token_cond:
         x_cond = dit.patchify(vfi_cond_latents.to(dtype=x.dtype, device=x.device))
         f_cond, h_cond, w_cond = x_cond.shape[2:]
         x_cond = rearrange(x_cond, 'b c f h w -> b (f h w) c').contiguous()
@@ -1965,6 +2153,8 @@ def model_fn_wan_video(
         vfi_t_mod_seq = build_vfi_separated_t_mod_seq(
             dit, timestep, t_mod, num_target_tokens, num_cond_tokens, x.dtype
         )
+        if eff_vfi_attn_mode == "asymmetric":
+            vfi_asymmetric_split = num_target_tokens
     else:
         # Reference image
         if reference_latents is not None:
@@ -2104,6 +2294,17 @@ def model_fn_wan_video(
                     )
                 else:
                     x, x_vap = vap(block, x, context, t_mod, freqs, x_vap, context_vap, t_mod_vap, freqs_vap, block_id)
+            elif use_cached_vfi:
+                x = block(x, context, t_mod, freqs, vfi_cond_kv=vfi_cond_kv_cache.layers[block_id])
+            elif vfi_asymmetric_split is not None:
+                x = gradient_checkpoint_forward(
+                    block,
+                    use_gradient_checkpointing,
+                    use_gradient_checkpointing_offload,
+                    x, context, t_mod if t_mod_seq is None else None, freqs,
+                    t_mod_seq=t_mod_seq,
+                    vfi_asymmetric_split=vfi_asymmetric_split,
+                )
             else:
                 x = gradient_checkpoint_forward(
                     block,
@@ -2129,7 +2330,7 @@ def model_fn_wan_video(
         if tea_cache is not None:
             tea_cache.store(x)
             
-    if has_vfi_token_cond:
+    if has_vfi_token_cond and not use_cached_vfi:
         x = x[:, :num_target_tokens]
     if hasattr(dit, "wantodance_enable_unimodel") and dit.wantodance_enable_unimodel and int(wantodance_fps + 0.5) != 30:
         x = dit.head_global(x, t)

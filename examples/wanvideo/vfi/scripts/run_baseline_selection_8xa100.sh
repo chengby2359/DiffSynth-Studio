@@ -19,7 +19,8 @@ set -euo pipefail
 #   - STAGE=repeat           Run & eval only `repeat`
 #   - STAGE=pre_interp_rife  Run & eval only `pre_interp(rife)`
 #   - STAGE=framewise        Run & eval only `framewise`
-#   - STAGE=framewise_token  Run & eval only `framewise_token` (48ch/16ch token-concat, aligned 3D RoPE, t_cond=0)
+#   - STAGE=framewise_token  Run & eval only `framewise_token` (48ch/16ch token-concat, bidirectional 3D RoPE, t_cond=0)
+#   - STAGE=framewise_token_asym  Run & eval only `framewise_token` with asymmetric attention + inference Condition KV-Cache
 #   - STAGE=oracle_cross     Run `wan2.2_vae_oracle` on CROSS_MANIFEST_JSON (DAVIS already done)
 #   - STAGE=eval_only        Skip training; evaluate all existing checkpoints & update leaderboards
 # ======================================================================================
@@ -47,6 +48,7 @@ SAVE_STEPS="${SAVE_STEPS:-2000}"                           # ModelLogger micro-s
 NUM_EPOCHS="${NUM_EPOCHS:-5}"                              # >= 2 epochs so 50k clips never truncate
 LEARNING_RATE="${LEARNING_RATE:-1e-5}"
 WARM_UP_STEPS="${WARM_UP_STEPS:-200}"
+TRAIN_SEED="${TRAIN_SEED:-}"
 VFI_USE_MASK="${VFI_USE_MASK:-1}"
 VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-latent_first}"
 OFFLINE="${OFFLINE:-1}"
@@ -182,6 +184,7 @@ eval_checkpoint_on_manifest() {
   local manifest="$3"
   local cond_mode="$4"
   local pre_mode="$5"
+  local token_attn_mode="${6:-auto}"
 
   if [[ ! -f "${ckpt_path}" ]]; then
     if [[ "${ALLOW_MISSING_CKPT}" == "1" ]]; then
@@ -223,6 +226,7 @@ eval_checkpoint_on_manifest() {
   VFI_PRE_INTERP_MODE="${pre_mode}" \
   VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER}" \
   VFI_USE_MASK="${effective_use_mask}" \
+  VFI_TOKEN_ATTN_MODE="${token_attn_mode}" \
   VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR}" \
   VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH}" \
   PROMPT_CACHE="${prompt_cache_arg}" \
@@ -248,6 +252,7 @@ eval_method_checkpoints() {
   local method_key="$1"
   local cond_mode="$2"
   local pre_mode="$3"
+  local token_attn_mode="${4:-auto}"
   local out_dir="${EXP_ROOT}/${method_key}"
 
   if [[ "${ENABLE_EVAL}" != "1" ]]; then
@@ -274,7 +279,8 @@ eval_method_checkpoints() {
       "${TAG_PREFIX}_${method_key}_${ckpt_tag}" \
       "${MANIFEST_JSON}" \
       "${cond_mode}" \
-      "${pre_mode}"
+      "${pre_mode}" \
+      "${token_attn_mode}"
   done
 
   if [[ -n "${CROSS_MANIFEST_JSON}" ]]; then
@@ -297,7 +303,8 @@ eval_method_checkpoints() {
         "${TAG_PREFIX}_${method_key}_${ckpt_tag}" \
         "${CROSS_MANIFEST_JSON}" \
         "${cond_mode}" \
-        "${pre_mode}"
+        "${pre_mode}" \
+        "${token_attn_mode}"
     done
   fi
 }
@@ -306,12 +313,17 @@ run_one_method() {
   local method_key="$1"
   local cond_mode="$2"
   local pre_mode="$3"
+  local token_attn_mode="${4:-bidirectional}"
+  local eval_token_attn_mode="auto"
+  if [[ "${cond_mode}" == "framewise_token" ]]; then
+    eval_token_attn_mode="${token_attn_mode}"
+  fi
   local out_dir="${EXP_ROOT}/${method_key}"
   local final_ckpt
   final_ckpt="$(resolve_method_final_ckpt "${out_dir}" || true)"
 
   echo "======================================================================"
-  echo "[BaselineSel] Method=${method_key} | Backbone=${BACKBONE} | Cond=${cond_mode} (${pre_mode})"
+  echo "[BaselineSel] Method=${method_key} | Backbone=${BACKBONE} | Cond=${cond_mode} (${pre_mode}, attn=${token_attn_mode})"
   echo "              Budget: ${MAX_TRAIN_STEPS} updates (nominal ~step-${FINAL_LOGGER_STEP}, authoritative via final_checkpoint.json)"
   echo "              Output: ${out_dir}"
   echo "======================================================================"
@@ -335,12 +347,14 @@ run_one_method() {
     OUTPUT_PATH="${out_dir}" \
     VFI_COND_MODE="${cond_mode}" \
     VFI_PRE_INTERP_MODE="${pre_mode}" \
+    VFI_TOKEN_ATTN_MODE="${token_attn_mode}" \
     VFI_USE_MASK="${effective_train_use_mask}" \
     VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER}" \
     VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR}" \
     VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH}" \
     LEARNING_RATE="${LEARNING_RATE}" \
     WARM_UP_STEPS="${WARM_UP_STEPS}" \
+    TRAIN_SEED="${TRAIN_SEED}" \
     GRADIENT_ACCUMULATION_STEPS="${GRADIENT_ACCUMULATION_STEPS}" \
     SAVE_STEPS="${SAVE_STEPS}" \
     MAX_TRAIN_STEPS="${MAX_TRAIN_STEPS}" \
@@ -360,7 +374,7 @@ run_one_method() {
     log_timing "TRAIN DONE  | method=${method_key} | final_ckpt=$(basename "${final_ckpt}") | elapsed=${dt}s ($((dt / 60)) min)"
   fi
 
-  eval_method_checkpoints "${method_key}" "${cond_mode}" "${pre_mode}"
+  eval_method_checkpoints "${method_key}" "${cond_mode}" "${pre_mode}" "${eval_token_attn_mode}"
 }
 
 run_oracle_on_cross() {
@@ -437,7 +451,11 @@ case "${STAGE}" in
     ;;
   framewise_token)
     preflight_check 1 0
-    run_one_method "framewise_token" "framewise_token" "linear"
+    run_one_method "framewise_token" "framewise_token" "linear" "bidirectional"
+    ;;
+  framewise_token_asym)
+    preflight_check 1 0
+    run_one_method "framewise_token_asym" "framewise_token" "linear" "asymmetric"
     ;;
   oracle_cross)
     run_oracle_on_cross
@@ -448,11 +466,14 @@ case "${STAGE}" in
     eval_method_checkpoints "preinterp_rife" "pre_interp" "rife"
     eval_method_checkpoints "framewise" "framewise" "linear"
     if [[ -d "${EXP_ROOT}/framewise_token" ]]; then
-      eval_method_checkpoints "framewise_token" "framewise_token" "linear"
+      eval_method_checkpoints "framewise_token" "framewise_token" "linear" "bidirectional"
+    fi
+    if [[ -d "${EXP_ROOT}/framewise_token_asym" ]]; then
+      eval_method_checkpoints "framewise_token_asym" "framewise_token" "linear" "asymmetric"
     fi
     ;;
   *)
-    echo "[Error] Unknown STAGE='${STAGE}'. Choose from: run_all | repeat | pre_interp_rife | framewise | framewise_token | oracle_cross | eval_only" >&2
+    echo "[Error] Unknown STAGE='${STAGE}'. Choose from: run_all | repeat | pre_interp_rife | framewise | framewise_token | framewise_token_asym | oracle_cross | eval_only" >&2
     exit 1
     ;;
 esac

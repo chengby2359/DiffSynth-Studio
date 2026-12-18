@@ -101,7 +101,20 @@ class TaskEfficiencyProfiler:
             "total_nfe": int(total_nfe),
         }
         if stage_stats:
-            for k in ("encoder_s", "dit_s", "dit_per_step_s", "decoder_s"):
+            for k in (
+                "encoder_s",
+                "dit_s",
+                "dit_per_step_s",
+                "decoder_s",
+                "vfi_cond_prefill_s",
+                "dit_denoise_s",
+                "dit_denoise_per_step_s",
+                "vram_alloc_post_prefill_gib",
+                "vram_alloc_post_cache_free_gib",
+                "vram_peak_post_prefill_gib",
+                "vram_peak_post_denoise_gib",
+                "vram_peak_post_decode_gib",
+            ):
                 if k in stage_stats and stage_stats[k] is not None:
                     rec[k] = float(stage_stats[k])
         if mem_stats:
@@ -126,6 +139,9 @@ class TaskEfficiencyProfiler:
                 "encoder_s",
                 "dit_s",
                 "dit_per_step_s",
+                "vfi_cond_prefill_s",
+                "dit_denoise_s",
+                "dit_denoise_per_step_s",
                 "decoder_s",
             )
             for k in timing_keys:
@@ -135,6 +151,18 @@ class TaskEfficiencyProfiler:
                     out[f"mean_{k}"] = float(np.mean(arr))
                     out[f"median_{k}"] = float(np.median(arr))
                     out[f"std_{k}"] = float(np.std(arr))
+
+            staged_vram_keys = (
+                "vram_alloc_post_prefill_gib",
+                "vram_alloc_post_cache_free_gib",
+                "vram_peak_post_prefill_gib",
+                "vram_peak_post_denoise_gib",
+                "vram_peak_post_decode_gib",
+            )
+            for vk in staged_vram_keys:
+                vals = [r[vk] for r in subset if r.get(vk) is not None]
+                if vals:
+                    out[f"max_{vk}"] = float(np.max(vals))
 
             mean_e2e = out.get("mean_e2e_s", 0.0)
             if mean_e2e and mean_e2e > 0:

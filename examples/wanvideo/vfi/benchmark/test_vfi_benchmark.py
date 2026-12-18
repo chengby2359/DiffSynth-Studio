@@ -2019,6 +2019,173 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertEqual(cfg_ch_4x["vfi_channel_order"], "latent_first")
             self.assertNotEqual(compute_infer_config_hash(cfg_ft_4x), compute_infer_config_hash(cfg_ch_4x))
 
+    def test_17_asymmetric_token_hash_legacy_guard_and_profiler(self):
+        from types import SimpleNamespace
+        from safetensors.torch import save_file as st_save_file
+        from diffsynth.models.wan_video_vfi import save_vfi_model_config
+        from examples.wanvideo.vfi.benchmark.efficiency_profiler import TaskEfficiencyProfiler
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            BenchmarkClipTask,
+            BenchmarkManifest,
+            compute_infer_config_hash,
+            validate_skip_existing_run_meta,
+            write_json_atomic,
+        )
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import (
+            apply_resolved_wan_vfi_config,
+            build_benchmark_infer_config,
+        )
+
+        dummy_clip_4x = BenchmarkClipTask(
+            clip_id="c4", dataset="davis_seq", subset="val", interp_factor=4, num_frames=17,
+            keyframe_positions=[0, 4, 8, 12, 16],
+            interp_positions=[1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15],
+            source_video_path="/tmp/v.mp4", gt_frame_indices=list(range(17)),
+        )
+        m4 = BenchmarkManifest(name="m4", dataset="davis_seq", subset="val", interp_factor=4, clips=[dummy_clip_4x])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d_ft = os.path.join(tmp, "ft_bidir")
+            os.makedirs(d_ft, exist_ok=True)
+            ckpt_48 = os.path.join(d_ft, "step-12500.safetensors")
+            st_save_file({"patch_embedding.weight": torch.zeros(3072, 48, 1, 2, 2)}, ckpt_48)
+            save_vfi_model_config(d_ft, vfi_cond_mode="framewise_token", vfi_use_mask=False, base_in_dim=48)
+
+            d_ch = os.path.join(tmp, "ch_100")
+            os.makedirs(d_ch, exist_ok=True)
+            ckpt_100 = os.path.join(d_ch, "step-12500.safetensors")
+            st_save_file({"patch_embedding.weight": torch.zeros(3072, 100, 1, 2, 2)}, ckpt_100)
+            save_vfi_model_config(d_ch, vfi_cond_mode="framewise", vfi_use_mask=True, base_in_dim=48)
+
+            def _make_args(**overrides):
+                base = dict(
+                    method="wan_vfi", spatial_protocol="resize_crop_480p", height=480, width=832,
+                    dit_checkpoint=ckpt_48, lora_checkpoint=None, lora_alpha=1.0,
+                    base_dit_path=None, base_model_id="Wan-AI/Wan2.1-T2V-1.3B", vae_path=None,
+                    vfi_cond_mode="auto", vfi_pre_interp_mode="auto", vfi_use_mask=None,
+                    vfi_channel_order="auto", vfi_token_attn_mode="auto", disable_vfi_kv_cache=False,
+                    vfi_trained_stride=None, vfi_stride_policy="auto",
+                    vfi_rife_scale=1.0, vfi_rife_repo_dir=None, vfi_rife_ckpt_path=None,
+                    cached_prompt_emb_path=None, chunk_low_frames=17,
+                    prompt="p", inp_prompt="", negative_prompt="", cfg_scale=1.0,
+                    num_inference_steps=50, sigma_shift=5.0, seed=0,
+                    tiled=False, tile_size_h=30, tile_size_w=52, tile_stride_h=15, tile_stride_w=26,
+                    replace_keyframes=False, low_vram=False, fp8_offload=False, vram_limit=None,
+                )
+                base.update(overrides)
+                return SimpleNamespace(**base)
+
+            # 1) Historical channel-concat modes (repeat / pre_interp / framewise) MUST NOT emit new keys
+            for ch_mode in ("repeat", "pre_interp", "framewise"):
+                a_ch = _make_args(dit_checkpoint=ckpt_100, vfi_cond_mode=ch_mode, vfi_token_attn_mode="auto")
+                apply_resolved_wan_vfi_config(a_ch)
+                self.assertIsNone(a_ch.vfi_token_attn_mode)
+                cfg_ch = build_benchmark_infer_config(a_ch, m4)
+                self.assertNotIn("vfi_token_attn_mode", cfg_ch)
+                self.assertNotIn("vfi_use_kv_cache", cfg_ch)
+
+            # 2) Historical `framewise_token` bidirectional MUST NOT emit new keys
+            a_bidir = _make_args(vfi_cond_mode="auto", vfi_token_attn_mode="auto")
+            apply_resolved_wan_vfi_config(a_bidir)
+            self.assertEqual(a_bidir.vfi_token_attn_mode, "bidirectional")
+            cfg_bidir = build_benchmark_infer_config(a_bidir, m4)
+            self.assertNotIn("vfi_token_attn_mode", cfg_bidir)
+            self.assertNotIn("vfi_use_kv_cache", cfg_bidir)
+
+            # 3) `asymmetric` cached (Group C) vs uncached (Group B) vs bidirectional (Group A) hashes are all distinct
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                a_asym_kv = _make_args(vfi_cond_mode="auto", vfi_token_attn_mode="asymmetric", disable_vfi_kv_cache=False)
+                apply_resolved_wan_vfi_config(a_asym_kv)
+                a_asym_no_kv = _make_args(vfi_cond_mode="auto", vfi_token_attn_mode="asymmetric", disable_vfi_kv_cache=True)
+                apply_resolved_wan_vfi_config(a_asym_no_kv)
+            cfg_asym_kv = build_benchmark_infer_config(a_asym_kv, m4)
+            cfg_asym_no_kv = build_benchmark_infer_config(a_asym_no_kv, m4)
+            self.assertEqual(cfg_asym_kv["vfi_token_attn_mode"], "asymmetric")
+            self.assertTrue(cfg_asym_kv["vfi_use_kv_cache"])
+            self.assertEqual(cfg_asym_no_kv["vfi_token_attn_mode"], "asymmetric")
+            self.assertFalse(cfg_asym_no_kv["vfi_use_kv_cache"])
+            self.assertEqual(
+                len({
+                    compute_infer_config_hash(cfg_bidir),
+                    compute_infer_config_hash(cfg_asym_kv),
+                    compute_infer_config_hash(cfg_asym_no_kv),
+                }),
+                3,
+            )
+
+            # 4) Modern `run_meta.json`: `--skip_existing` blocks bidir <-> asym_kv <-> asym_no_kv mixing
+            mod_dir = os.path.join(tmp, "mod_bidir")
+            os.makedirs(mod_dir, exist_ok=True)
+            write_json_atomic(os.path.join(mod_dir, "run_meta.json"), {
+                "status": "completed", "method": "wan_vfi", "infer_config": cfg_bidir,
+                "infer_config_hash": compute_infer_config_hash(cfg_bidir),
+            })
+            validate_skip_existing_run_meta(mod_dir, cfg_bidir)
+            for bad_cfg in (cfg_asym_kv, cfg_asym_no_kv):
+                with self.assertRaises(RuntimeError) as cm:
+                    validate_skip_existing_run_meta(mod_dir, bad_cfg)
+                self.assertIn("vfi_token_attn_mode", str(cm.exception))
+
+            mod_kv_dir = os.path.join(tmp, "mod_asym_kv")
+            os.makedirs(mod_kv_dir, exist_ok=True)
+            write_json_atomic(os.path.join(mod_kv_dir, "run_meta.json"), {
+                "status": "completed", "method": "wan_vfi", "infer_config": cfg_asym_kv,
+                "infer_config_hash": compute_infer_config_hash(cfg_asym_kv),
+            })
+            with self.assertRaises(RuntimeError) as cm_kv:
+                validate_skip_existing_run_meta(mod_kv_dir, cfg_asym_no_kv)
+            self.assertIn("vfi_use_kv_cache", str(cm_kv.exception))
+
+            # 5) Legacy `run_meta.json` (no `infer_config` dict): historical bidir passes, NEW asymmetric MUST fail-fast!
+            leg_dir = os.path.join(tmp, "legacy_ft_dir")
+            os.makedirs(leg_dir, exist_ok=True)
+            write_json_atomic(os.path.join(leg_dir, "run_meta.json"), {
+                "method": "wan_vfi",
+                "manifest_hash": m4.manifest_hash,
+                "spatial_protocol": "resize_crop_480p",
+                "target_480p_size": "832x480",
+                "dit_checkpoint": os.path.abspath(ckpt_48),
+                "vfi_cond_mode": "framewise_token",
+                "vfi_in_dim": 48,
+                "vfi_use_mask": False,
+                "cfg_scale": 1.0,
+                "num_inference_steps": 50,
+                "sigma_shift": 5.0,
+                "seed": 0,
+                "tiled": False,
+                "replace_keyframes": False,
+            })
+            # Historical bidirectional still compatible with legacy run_meta.json
+            validate_skip_existing_run_meta(leg_dir, cfg_bidir)
+            # New asymmetric (both cached & uncached) MUST fail-fast instead of silently reusing legacy unmarked PNGs!
+            for bad_cfg in (cfg_asym_kv, cfg_asym_no_kv):
+                with self.assertRaises(RuntimeError) as cm_leg:
+                    validate_skip_existing_run_meta(leg_dir, bad_cfg)
+                self.assertIn("vfi_token_attn_mode", str(cm_leg.exception))
+
+            # 6) TaskEfficiencyProfiler records & summarizes prefill/denoise/staged VRAM keys cleanly
+            prof = TaskEfficiencyProfiler(device="cpu")
+            prof.record_clip(
+                clip_id="c4", e2e_s=34.1, num_input_frames=17, num_output_frames=65,
+                num_interpolated_frames=48, resolution=(832, 480), total_nfe=50, is_steady_state=True,
+                stage_stats={
+                    "encoder_s": 0.33, "dit_s": 29.8, "dit_per_step_s": 0.596, "decoder_s": 3.97,
+                    "vfi_cond_prefill_s": 0.48, "dit_denoise_s": 29.32, "dit_denoise_per_step_s": 0.5864,
+                    "vram_alloc_post_prefill_gib": 14.5, "vram_alloc_post_cache_free_gib": 12.22,
+                    "vram_peak_post_prefill_gib": 14.8, "vram_peak_post_denoise_gib": 16.9,
+                    "vram_peak_post_decode_gib": 16.9,
+                },
+            )
+            summ = TaskEfficiencyProfiler.summarize_records(prof.records)
+            self.assertAlmostEqual(summ["primary_steady_state"]["mean_vfi_cond_prefill_s"], 0.48, places=6)
+            self.assertAlmostEqual(summ["primary_steady_state"]["mean_dit_denoise_s"], 29.32, places=6)
+            self.assertAlmostEqual(summ["primary_steady_state"]["mean_dit_denoise_per_step_s"], 0.5864, places=6)
+            self.assertAlmostEqual(summ["primary_steady_state"]["max_vram_alloc_post_prefill_gib"], 14.5, places=6)
+            self.assertAlmostEqual(summ["primary_steady_state"]["max_vram_alloc_post_cache_free_gib"], 12.22, places=6)
+            self.assertAlmostEqual(summ["primary_steady_state"]["max_vram_peak_post_denoise_gib"], 16.9, places=6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

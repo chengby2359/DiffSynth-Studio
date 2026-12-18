@@ -2520,6 +2520,767 @@ def test_framewise_token_concat_mode():
     print("  -> Passed!")
 
 
+def test_framewise_token_asymmetric_kv_cache():
+    print("[Test 14] Verifying asymmetric `framewise_token` + Condition KV-Cache (zero-leakage, fp32/bf16 parity, O(1) stale guards, CFG, chunking, seed & hash isolation)...")
+    import copy
+    import json
+    import warnings
+    from types import SimpleNamespace
+    import accelerate
+    from safetensors.torch import save_file as st_save_file
+    from diffsynth.diffusion import FlowMatchScheduler
+    from diffsynth.diffusion.base_pipeline import PipelineUnit
+    from diffsynth.models.wan_video_dit import (
+        VfiCondKVCache,
+        prefill_vfi_cond_kv_cache,
+    )
+    from diffsynth.models.wan_video_vfi import is_vfi_asymmetric_token_mode
+    from examples.wanvideo.vfi.train_vfi import WanVFITrainingModule, launch_vfi_training_task
+    from examples.wanvideo.vfi.infer_vfi import (
+        build_infer_run_config,
+        compute_infer_run_config_hash,
+        run_vfi_inference_preprocessed,
+        summarize_latency_records,
+    )
+
+    torch.manual_seed(1234)
+    dit = _make_mini_wan_dit(
+        in_dim=48,
+        out_dim=48,
+        seperated_timestep=True,
+        fuse_vae_embedding_in_latents=False,
+        require_vae_embedding=False,
+    ).eval()
+    expand_wan_dit_for_vfi(dit, in_dim=48, base_in_dim=48, vfi_cond_mode="framewise_token")
+
+    # ------------------------------------------------------------------
+    # 1) Zero-leakage proof: Cond stream is strictly invariant to Target & timestep under `asymmetric`
+    # ------------------------------------------------------------------
+    lat_a = torch.randn(1, 48, 5, 4, 4)
+    lat_b = torch.randn(1, 48, 5, 4, 4) * 50.0 + 17.0
+    cond_a = torch.randn(1, 48, 5, 4, 4)
+    cond_idx_4x = compute_vfi_cond_frame_indices(num_cond_frames=5, target_latent_t=5, vfi_stride=4)
+    ctx_a = torch.randn(1, 4, 64)
+    t_100 = torch.tensor([100.0])
+    t_900 = torch.tensor([900.0])
+    num_tgt_tokens = 5 * 2 * 2
+
+    captured_cond = []
+
+    def _capture_cond_hook(_mod, _inp, out):
+        captured_cond.append(out[:, num_tgt_tokens:].detach().clone())
+
+    handles = [blk.register_forward_hook(_capture_cond_hook) for blk in dit.blocks]
+    try:
+        with torch.no_grad():
+            captured_cond.clear()
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+            )
+            asym_cond_run1 = list(captured_cond)
+
+            captured_cond.clear()
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_b, timestep=t_900, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+            )
+            asym_cond_run2 = list(captured_cond)
+
+            for blk_i, (c1, c2) in enumerate(zip(asym_cond_run1, asym_cond_run2)):
+                diff = (c1 - c2).abs().max().item()
+                assert diff == 0.0, f"Asymmetric cond stream leaked Target/timestep at block {blk_i}: diff={diff}"
+
+            # Sanity check: under bidirectional, perturbing Target/timestep MUST change cond stream
+            captured_cond.clear()
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="bidirectional",
+            )
+            bidir_cond_1 = list(captured_cond)
+            captured_cond.clear()
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_b, timestep=t_900, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="bidirectional",
+            )
+            bidir_cond_2 = list(captured_cond)
+            assert (bidir_cond_1[-1] - bidir_cond_2[-1]).abs().max().item() > 1e-4, (
+                "Bidirectional sanity check failed: cond stream did not depend on target!"
+            )
+    finally:
+        for h in handles:
+            h.remove()
+
+    # ------------------------------------------------------------------
+    # 2) fp32 exact parity (model_fn_wan_video & WanModel.forward, B=1/B=2, 4x & 8x sparse)
+    # ------------------------------------------------------------------
+    for bs in (1, 2):
+        for stride, n_cond in ((4, 5), (8, 3)):
+            lat = torch.randn(bs, 48, 5, 4, 4)
+            cond = torch.randn(bs, 48, n_cond, 4, 4)
+            c_idx = compute_vfi_cond_frame_indices(num_cond_frames=n_cond, target_latent_t=5, vfi_stride=stride)
+            ctx = torch.randn(bs, 4, 64)
+            ts = torch.full((bs,), 350.0)
+            with torch.no_grad():
+                out_uncached = model_fn_wan_video(
+                    dit=dit, latents=lat, timestep=ts, context=ctx,
+                    vfi_cond_mode="framewise_token", vfi_cond_latents=cond,
+                    vfi_cond_frame_indices=c_idx, vfi_token_attn_mode="asymmetric",
+                )
+                cache = prefill_vfi_cond_kv_cache(
+                    dit, vfi_cond_latents=cond, vfi_cond_frame_indices=c_idx, context=ctx
+                )
+                out_cached = model_fn_wan_video(
+                    dit=dit, latents=lat, timestep=ts, context=ctx,
+                    vfi_cond_mode="framewise_token", vfi_cond_latents=cond,
+                    vfi_cond_frame_indices=c_idx, vfi_token_attn_mode="asymmetric",
+                    vfi_cond_kv_cache=cache,
+                )
+                diff_fn = (out_uncached - out_cached).abs().max().item()
+                assert diff_fn < 1e-5, f"model_fn fp32 mismatch (B={bs}, stride={stride}): {diff_fn}"
+
+                # Direct WanModel.forward parity
+                out_dit_uncached = dit(
+                    lat, ts, ctx,
+                    vfi_cond_latents=cond, vfi_cond_frame_indices=c_idx,
+                    vfi_token_attn_mode="asymmetric",
+                )
+                out_dit_cached = dit(
+                    lat, ts, ctx,
+                    vfi_cond_latents=cond, vfi_cond_frame_indices=c_idx,
+                    vfi_token_attn_mode="asymmetric", vfi_cond_kv_cache=cache,
+                )
+                diff_dit = (out_dit_uncached - out_dit_cached).abs().max().item()
+                assert diff_dit < 1e-5, f"WanModel.forward fp32 mismatch (B={bs}, stride={stride}): {diff_dit}"
+                cache.clear()
+
+    # ------------------------------------------------------------------
+    # 3) Real bf16 single-step & 10-step FlowMatchScheduler multi-step cumulative error check
+    # ------------------------------------------------------------------
+    bf16_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dit_bf16 = copy.deepcopy(dit).to(device=bf16_dev, dtype=torch.bfloat16).eval()
+    lat0_bf16 = torch.randn(1, 48, 5, 4, 4, device=bf16_dev, dtype=torch.bfloat16)
+    cond_bf16 = torch.randn(1, 48, 5, 4, 4, device=bf16_dev, dtype=torch.bfloat16)
+    ctx_bf16 = torch.randn(1, 4, 64, device=bf16_dev, dtype=torch.bfloat16)
+    sched_u = FlowMatchScheduler("Wan")
+    sched_c = FlowMatchScheduler("Wan")
+    sched_u.set_timesteps(10, shift=5.0)
+    sched_c.set_timesteps(10, shift=5.0)
+    with torch.no_grad():
+        x_u = lat0_bf16.clone()
+        x_c = lat0_bf16.clone()
+        cache_bf16 = prefill_vfi_cond_kv_cache(
+            dit_bf16, vfi_cond_latents=cond_bf16, vfi_cond_frame_indices=cond_idx_4x,
+            context=ctx_bf16, dtype=torch.bfloat16, device=bf16_dev,
+        )
+        for step_i, ts_val in enumerate(sched_u.timesteps):
+            ts_t = ts_val.unsqueeze(0).to(device=bf16_dev, dtype=torch.bfloat16)
+            pred_u = model_fn_wan_video(
+                dit=dit_bf16, latents=x_u, timestep=ts_t, context=ctx_bf16,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_bf16,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+            )
+            pred_c = model_fn_wan_video(
+                dit=dit_bf16, latents=x_c, timestep=ts_t, context=ctx_bf16,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_bf16,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_bf16,
+            )
+            if step_i == 0:
+                step0_max = (pred_u.float() - pred_c.float()).abs().max().item()
+                assert step0_max < 5e-2, f"bf16 step-0 mismatch too large: {step0_max}"
+            x_u = sched_u.step(pred_u, sched_u.timesteps[step_i], x_u)
+            x_c = sched_c.step(pred_c, sched_c.timesteps[step_i], x_c)
+        multi_mean_diff = (x_u.float() - x_c.float()).abs().mean().item()
+        multi_max_diff = (x_u.float() - x_c.float()).abs().max().item()
+        assert multi_mean_diff < 5e-3 and multi_max_diff < 5e-2, (
+            f"bf16 10-step cumulative error too large: mean={multi_mean_diff:.6f}, max={multi_max_diff:.6f}"
+        )
+        cache_bf16.clear()
+
+    # ------------------------------------------------------------------
+    # 4) Training gradient flow, Gradient Checkpointing parity & inference-only guard
+    # ------------------------------------------------------------------
+    dit_tr1 = copy.deepcopy(dit).train()
+    dit_tr2 = copy.deepcopy(dit).train()
+    lat_tr = torch.randn(1, 48, 5, 4, 4, requires_grad=True)
+    cond_tr1 = torch.randn(1, 48, 5, 4, 4, requires_grad=True)
+    cond_tr2 = cond_tr1.detach().clone().requires_grad_(True)
+    ctx_tr = torch.randn(1, 4, 64)
+    ts_tr = torch.tensor([500.0])
+
+    out_no_gc = model_fn_wan_video(
+        dit=dit_tr1, latents=lat_tr, timestep=ts_tr, context=ctx_tr,
+        use_gradient_checkpointing=False,
+        vfi_cond_mode="framewise_token", vfi_cond_latents=cond_tr1,
+        vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+    )
+    loss_no_gc = out_no_gc.pow(2).mean()
+    loss_no_gc.backward()
+
+    out_gc = model_fn_wan_video(
+        dit=dit_tr2, latents=lat_tr.detach().clone().requires_grad_(True), timestep=ts_tr, context=ctx_tr,
+        use_gradient_checkpointing=True,
+        vfi_cond_mode="framewise_token", vfi_cond_latents=cond_tr2,
+        vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+    )
+    loss_gc = out_gc.pow(2).mean()
+    loss_gc.backward()
+
+    assert abs(loss_no_gc.item() - loss_gc.item()) < 1e-5
+    assert cond_tr1.grad is not None and torch.isfinite(cond_tr1.grad).all() and cond_tr1.grad.abs().max().item() > 0
+    assert (cond_tr1.grad - cond_tr2.grad).abs().max().item() < 1e-5
+    for pname in (
+        "patch_embedding.weight",
+        "blocks.0.self_attn.q.weight",
+        "blocks.0.self_attn.k.weight",
+        "blocks.0.self_attn.v.weight",
+        "blocks.0.self_attn.o.weight",
+        "blocks.0.cross_attn.q.weight",
+        "blocks.0.ffn.0.weight",
+        "time_embedding.0.weight",
+    ):
+        p1 = dict(dit_tr1.named_parameters())[pname]
+        p2 = dict(dit_tr2.named_parameters())[pname]
+        assert p1.grad is not None and torch.isfinite(p1.grad).all() and p1.grad.abs().max().item() > 0, (
+            f"Missing/zero grad on `{pname}` under asymmetric training!"
+        )
+        assert (p1.grad - p2.grad).abs().max().item() < 1e-5, f"GC grad mismatch on `{pname}`!"
+
+    # Inference-only guard: autograd enabled or gradient checkpointing MUST fail
+    with torch.no_grad():
+        cache_ro = prefill_vfi_cond_kv_cache(
+            dit, vfi_cond_latents=cond_a, vfi_cond_frame_indices=cond_idx_4x, context=ctx_a
+        )
+    try:
+        _ = prefill_vfi_cond_kv_cache(dit, vfi_cond_latents=cond_a, vfi_cond_frame_indices=cond_idx_4x, context=ctx_a)
+        raise AssertionError("Expected RuntimeError calling prefill with grad enabled!")
+    except RuntimeError:
+        pass
+    try:
+        _ = model_fn_wan_video(
+            dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+            vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+            vfi_cond_kv_cache=cache_ro,
+        )
+        raise AssertionError("Expected RuntimeError using vfi_cond_kv_cache with grad enabled!")
+    except RuntimeError:
+        pass
+    with torch.no_grad():
+        try:
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                use_gradient_checkpointing=True,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_ro,
+            )
+            raise AssertionError("Expected RuntimeError combining vfi_cond_kv_cache with gradient checkpointing!")
+        except RuntimeError:
+            pass
+
+    # WanVFITrainingModule.forward MUST reject `vfi_cond_kv_cache`
+    tm_guard = WanVFITrainingModule.__new__(WanVFITrainingModule)
+    torch.nn.Module.__init__(tm_guard)
+    tm_guard.pipe = SimpleNamespace(device="cpu", torch_dtype=torch.float32, units=[])
+    tm_guard.task = "sft:train"
+    tm_guard.vfi_cond_mode = "framewise_token"
+    tm_guard.vfi_token_attn_mode = "asymmetric"
+    tm_guard.vfi_stride = 4
+    tm_guard.vfi_use_mask = False
+    try:
+        tm_guard.forward(
+            {},
+            inputs=(
+                {
+                    "vfi_cond_mode": "framewise_token",
+                    "vfi_cond_latents": cond_a,
+                    "vfi_cond_frame_indices": cond_idx_4x,
+                    "vfi_cond_kv_cache": cache_ro,
+                },
+                {"context": ctx_a},
+                {},
+            ),
+        )
+        raise AssertionError("Expected ValueError passing vfi_cond_kv_cache to WanVFITrainingModule.forward!")
+    except ValueError as err:
+        assert "inference-only" in str(err)
+
+    # ------------------------------------------------------------------
+    # 5) P1-4: O(1) zero-sync cache invalidation / stale reuse rejection tests
+    # ------------------------------------------------------------------
+    with torch.no_grad():
+        cond_same_shape_diff_vid = torch.randn_like(cond_a)
+        ctx_same_shape_diff_txt = torch.randn_like(ctx_a)
+        # 5a) Same-size different video -> ValueError
+        try:
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_same_shape_diff_vid,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_ro,
+            )
+            raise AssertionError("Expected ValueError for same-shape different condition video!")
+        except ValueError as err:
+            assert "vfi_cond_latents" in str(err)
+
+        # 5b) Same video, different text prompt -> ValueError
+        try:
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_same_shape_diff_txt,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_ro,
+            )
+            raise AssertionError("Expected ValueError for same video with different text context!")
+        except ValueError as err:
+            assert "context" in str(err)
+
+        # 5c) CFG positive/negative cache swap -> ValueError
+        cache_nega = prefill_vfi_cond_kv_cache(
+            dit, vfi_cond_latents=cond_a, vfi_cond_frame_indices=cond_idx_4x, context=ctx_same_shape_diff_txt
+        )
+        try:
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_nega,
+            )
+            raise AssertionError("Expected ValueError when swapping CFG negative cache onto positive branch!")
+        except ValueError as err:
+            assert "context" in str(err)
+        cache_nega.clear()
+
+        # 5d) In-place mutation of bound condition video -> _version changes -> ValueError
+        cond_mut = cond_a.clone()
+        cache_mut = prefill_vfi_cond_kv_cache(
+            dit, vfi_cond_latents=cond_mut, vfi_cond_frame_indices=cond_idx_4x, context=ctx_a
+        )
+        cond_mut.add_(0.25)
+        try:
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_mut,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_mut,
+            )
+            raise AssertionError("Expected ValueError on in-place mutation of vfi_cond_latents!")
+        except ValueError as err:
+            assert "vfi_cond_latents" in str(err)
+        cache_mut.clear()
+
+        # 5e) DiT switch (`dit2`) or in-place weight mutation -> ValueError
+        dit_other = copy.deepcopy(dit).eval()
+        try:
+            _ = model_fn_wan_video(
+                dit=dit_other, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_ro,
+            )
+            raise AssertionError("Expected ValueError when DiT instance switched!")
+        except ValueError as err:
+            assert "DiT" in str(err)
+
+        cache_wmut = prefill_vfi_cond_kv_cache(
+            dit_other, vfi_cond_latents=cond_a, vfi_cond_frame_indices=cond_idx_4x, context=ctx_a
+        )
+        dit_other.blocks[0].self_attn.k.weight.add_(1e-3)
+        try:
+            _ = model_fn_wan_video(
+                dit=dit_other, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_wmut,
+            )
+            raise AssertionError("Expected ValueError when DiT weights mutated in-place!")
+        except ValueError as err:
+            assert "DiT" in str(err)
+        cache_wmut.clear()
+
+        # 5f) Bidirectional mode + KV cache -> ValueError; cleared cache -> ValueError
+        try:
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="bidirectional",
+                vfi_cond_kv_cache=cache_ro,
+            )
+            raise AssertionError("Expected ValueError combining bidirectional with vfi_cond_kv_cache!")
+        except ValueError:
+            pass
+        cache_ro.clear()
+        try:
+            _ = model_fn_wan_video(
+                dit=dit, latents=lat_a, timestep=t_100, context=ctx_a,
+                vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+                vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+                vfi_cond_kv_cache=cache_ro,
+            )
+            raise AssertionError("Expected ValueError reusing cleared cache!")
+        except ValueError:
+            pass
+
+        # 5g) Future `dit.vfi_token_cond_embed` hook guard
+        dit_hook = copy.deepcopy(dit).eval()
+        dit_hook.vfi_token_cond_embed = lambda xt, xc, meta: (xt, xc)
+        try:
+            _ = prefill_vfi_cond_kv_cache(
+                dit_hook, vfi_cond_latents=cond_a, vfi_cond_frame_indices=cond_idx_4x, context=ctx_a
+            )
+            raise AssertionError("Expected NotImplementedError when hook lacks `is_cond_target_independent=True`!")
+        except NotImplementedError:
+            pass
+
+        def _indep_hook(xt, xc, meta):
+            return (xt + 0.1 if xt is not None else None), (xc - 0.1 if xc is not None else None)
+
+        _indep_hook.is_cond_target_independent = True
+        dit_hook.vfi_token_cond_embed = _indep_hook
+        cache_hk = prefill_vfi_cond_kv_cache(
+            dit_hook, vfi_cond_latents=cond_a, vfi_cond_frame_indices=cond_idx_4x, context=ctx_a
+        )
+        out_hk_u = model_fn_wan_video(
+            dit=dit_hook, latents=lat_a, timestep=t_100, context=ctx_a,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+            vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+        )
+        out_hk_c = model_fn_wan_video(
+            dit=dit_hook, latents=lat_a, timestep=t_100, context=ctx_a,
+            vfi_cond_mode="framewise_token", vfi_cond_latents=cond_a,
+            vfi_cond_frame_indices=cond_idx_4x, vfi_token_attn_mode="asymmetric",
+            vfi_cond_kv_cache=cache_hk,
+        )
+        assert (out_hk_u - out_hk_c).abs().max().item() < 1e-5
+        cache_hk.clear()
+
+    # ------------------------------------------------------------------
+    # 6) End-to-end WanVideoPipeline.__call__ (CFG 1.0 / 2.5 split / 2.5 merge, consecutive calls, multi-chunk)
+    # ------------------------------------------------------------------
+    import diffsynth.pipelines.wan_video as wan_video_mod
+
+    class _MiniVAE48(torch.nn.Module):
+        z_dim = 48
+        upsampling_factor = 16
+        model = SimpleNamespace(z_dim=48, clear_cache=lambda: None)
+
+        def single_encode(self, x, device):
+            b = x.shape[0]
+            # Deterministic pixel-dependent latent so different videos produce different latents
+            h_l, w_l = x.shape[3] // 16, x.shape[4] // 16
+            pooled = torch.nn.functional.adaptive_avg_pool2d(x[:, :, 0], (h_l, w_l))
+            return pooled.repeat(1, 16, 1, 1).unsqueeze(2).to(device=device)
+
+        def decode(self, z, device, tiled=False, tile_size=None, tile_stride=None):
+            b, c, t, h, w = z.shape
+            nf = (t - 1) * 4 + 1
+            base = z[:, :3].mean(dim=2, keepdim=True).expand(b, 3, nf, h, w)
+            return torch.nn.functional.interpolate(
+                base.reshape(b * nf, 3, h, w), size=(h * 16, w * 16), mode="nearest"
+            ).reshape(b, nf, 3, h * 16, w * 16).permute(0, 2, 1, 3, 4).clamp(-1.0, 1.0)
+
+    class _StubPromptEmbedder(PipelineUnit):
+        def __init__(self):
+            super().__init__(
+                seperate_cfg=True,
+                input_params_posi={"prompt": "prompt", "positive": "positive"},
+                input_params_nega={"prompt": "negative_prompt", "positive": "positive"},
+                output_params=("context",),
+            )
+
+        def process(self, pipe, prompt, positive):
+            val = float((sum(ord(ch) for ch in str(prompt or "")) % 97) + (1 if positive else 101)) / 100.0
+            return {"context": torch.full((1, 4, 64), val, dtype=pipe.torch_dtype, device=pipe.device)}
+
+    pipe_e2e = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    pipe_e2e.dit = copy.deepcopy(dit).eval()
+    pipe_e2e.vae = _MiniVAE48()
+    pipe_e2e.height_division_factor = 32
+    pipe_e2e.width_division_factor = 32
+    pipe_e2e.units = [
+        _StubPromptEmbedder() if u.__class__.__name__ == "WanVideoUnit_PromptEmbedder" else u
+        for u in pipe_e2e.units
+    ]
+
+    orig_prefill = wan_video_mod.prefill_vfi_cond_kv_cache
+    prefill_counter = {"n": 0}
+
+    def _counting_prefill(*p_args, **p_kwargs):
+        prefill_counter["n"] += 1
+        return orig_prefill(*p_args, **p_kwargs)
+
+    wan_video_mod.prefill_vfi_cond_kv_cache = _counting_prefill
+    try:
+        kf_vid1 = [Image.fromarray(np.full((64, 64, 3), 30 + i * 25, dtype=np.uint8)) for i in range(3)]
+        kf_vid2 = [Image.fromarray(np.full((64, 64, 3), 200 - i * 35, dtype=np.uint8)) for i in range(3)]
+        for cfg_s, cfg_m, exp_prefills in ((1.0, False, 1), (2.5, False, 2), (2.5, True, 1)):
+            ts_cached: dict = {}
+            prefill_counter["n"] = 0
+            out_c = pipe_e2e(
+                prompt="smooth cat", negative_prompt="blurry",
+                vfi_video=kf_vid1, vfi_stride=4, vfi_cond_mode="framewise_token",
+                vfi_token_attn_mode="asymmetric", vfi_use_kv_cache=True,
+                height=64, width=64, cfg_scale=cfg_s, cfg_merge=cfg_m,
+                num_inference_steps=3, seed=7, tiled=False, output_type="floatpoint",
+                progress_bar_cmd=lambda it: it, timing_stats=ts_cached,
+            )
+            assert prefill_counter["n"] == exp_prefills, (
+                f"Expected {exp_prefills} prefills for cfg_scale={cfg_s}, cfg_merge={cfg_m}, got {prefill_counter['n']}"
+            )
+            assert ts_cached.get("vfi_cond_prefill_s") is not None and ts_cached["vfi_cond_prefill_s"] >= 0.0
+            assert ts_cached.get("dit_denoise_s") is not None and ts_cached.get("dit_denoise_per_step_s") is not None
+            out_u = pipe_e2e(
+                prompt="smooth cat", negative_prompt="blurry",
+                vfi_video=kf_vid1, vfi_stride=4, vfi_cond_mode="framewise_token",
+                vfi_token_attn_mode="asymmetric", vfi_use_kv_cache=False,
+                height=64, width=64, cfg_scale=cfg_s, cfg_merge=cfg_m,
+                num_inference_steps=3, seed=7, tiled=False, output_type="floatpoint",
+                progress_bar_cmd=lambda it: it,
+            )
+            diff_pipe = (out_c - out_u).abs().max().item()
+            assert diff_pipe < 1e-5, f"Pipeline CFG ({cfg_s}, merge={cfg_m}) mismatch: {diff_pipe}"
+
+        # Consecutive calls with different video & different prompt: must freshly prefill and match uncached
+        prefill_counter["n"] = 0
+        out_v2_c = pipe_e2e(
+            prompt="fast ocean waves", negative_prompt="blurry",
+            vfi_video=kf_vid2, vfi_stride=4, vfi_cond_mode="framewise_token",
+            vfi_token_attn_mode="asymmetric", vfi_use_kv_cache=True,
+            height=64, width=64, cfg_scale=1.0, num_inference_steps=3, seed=7,
+            tiled=False, output_type="floatpoint", progress_bar_cmd=lambda it: it,
+        )
+        assert prefill_counter["n"] == 1
+        out_v2_u = pipe_e2e(
+            prompt="fast ocean waves", negative_prompt="blurry",
+            vfi_video=kf_vid2, vfi_stride=4, vfi_cond_mode="framewise_token",
+            vfi_token_attn_mode="asymmetric", vfi_use_kv_cache=False,
+            height=64, width=64, cfg_scale=1.0, num_inference_steps=3, seed=7,
+            tiled=False, output_type="floatpoint", progress_bar_cmd=lambda it: it,
+        )
+        assert (out_v2_c - out_v2_u).abs().max().item() < 1e-5
+
+        # Multi-chunk sliding window via `infer_vfi.py:run_vfi_inference_preprocessed` (5 kf, chunk=3 -> 2 chunks)
+        kf_5 = [Image.fromarray(np.full((64, 64, 3), 20 + i * 40, dtype=np.uint8)) for i in range(5)]
+        chunk_args = SimpleNamespace(
+            vfi_stride=4, vfi_trained_stride=4, vfi_stride_policy="auto",
+            vfi_channel_order="latent_first", vfi_cond_mode="framewise_token",
+            vfi_pre_interp_mode="linear", vfi_use_mask=False,
+            vfi_token_attn_mode="asymmetric", disable_vfi_kv_cache=False,
+            chunk_low_frames=3, prompt="chunk test", negative_prompt="",
+            cfg_scale=1.0, num_inference_steps=2, sigma_shift=5.0, seed=11,
+            tiled=False, tile_size_h=30, tile_size_w=52, tile_stride_h=15, tile_stride_w=26,
+        )
+        prefill_counter["n"] = 0
+        chunk_stats_c: dict = {}
+        frames_chunk_c = run_vfi_inference_preprocessed(
+            pipe_e2e, kf_5, (0, 0, 0, 0), chunk_args, show_progress=False, timing_stats=chunk_stats_c
+        )
+        assert prefill_counter["n"] == 2, f"Expected 2 chunk prefills, got {prefill_counter['n']}"
+        assert len(frames_chunk_c) == 17
+        assert chunk_stats_c.get("num_chunks") == 2
+        assert chunk_stats_c.get("vfi_cond_prefill_s") is not None and chunk_stats_c["vfi_cond_prefill_s"] >= 0.0
+        assert chunk_stats_c.get("dit_denoise_s") is not None and chunk_stats_c.get("dit_denoise_per_step_s") is not None
+
+        chunk_args_u = SimpleNamespace(**{**vars(chunk_args), "disable_vfi_kv_cache": True})
+        frames_chunk_u = run_vfi_inference_preprocessed(
+            pipe_e2e, kf_5, (0, 0, 0, 0), chunk_args_u, show_progress=False, timing_stats={}
+        )
+        for fi, (im_c, im_u) in enumerate(zip(frames_chunk_c, frames_chunk_u)):
+            assert np.array_equal(np.asarray(im_c), np.asarray(im_u)), f"Chunked cached vs uncached frame {fi} mismatch!"
+
+        lat_sum = summarize_latency_records([{
+            "e2e_s": 1.0, "encoder_s": 0.1, "dit_s": 0.7, "dit_per_step_s": 0.175,
+            "decoder_s": 0.2, "vfi_cond_prefill_s": 0.05, "dit_denoise_s": 0.65,
+            "dit_denoise_per_step_s": 0.1625, "num_output_frames": 17, "num_inference_steps": 4,
+            "resolution": "64x64", "is_steady_state": True,
+        }])
+        assert abs(lat_sum["all_clips"]["mean_vfi_cond_prefill_s"] - 0.05) < 1e-9
+        assert abs(lat_sum["all_clips"]["mean_dit_denoise_per_step_s"] - 0.1625) < 1e-9
+    finally:
+        wan_video_mod.prefill_vfi_cond_kv_cache = orig_prefill
+
+    # ------------------------------------------------------------------
+    # 7) P1-3: Config resolution, `infer_vfi.py` hash isolation, and `--seed` training reproducibility
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory() as tmp:
+        # 7a) Legacy `vfi_model_config.json` without `vfi_token_attn_mode` defaults to `bidirectional`
+        d_old = os.path.join(tmp, "old_ft")
+        os.makedirs(d_old, exist_ok=True)
+        ckpt_old = os.path.join(d_old, "step-12500.safetensors")
+        st_save_file({"patch_embedding.weight": torch.zeros(3072, 48, 1, 2, 2)}, ckpt_old)
+        with open(os.path.join(d_old, "vfi_model_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"base_in_dim": 48, "in_dim": 48, "vfi_cond_mode": "framewise_token", "vfi_use_mask": False, "vfi_stride": 4}, f)
+        r_old_auto = resolve_vfi_cond_config(dit_checkpoint=ckpt_old, vfi_cond_mode="auto", vfi_token_attn_mode="auto")
+        assert r_old_auto["vfi_token_attn_mode"] == "bidirectional"
+
+        # Explicit asymmetric override on bidirectional checkpoint warns and succeeds
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r_old_override = resolve_vfi_cond_config(
+                dit_checkpoint=ckpt_old, vfi_cond_mode="auto", vfi_token_attn_mode="asymmetric"
+            )
+        assert r_old_override["vfi_token_attn_mode"] == "asymmetric"
+        assert any("overrides checkpoint trained topology" in str(w.message) for w in caught)
+
+        # 7b) Saved asymmetric config auto-resolves to `asymmetric`
+        d_asym = os.path.join(tmp, "asym_ft")
+        os.makedirs(d_asym, exist_ok=True)
+        ckpt_asym = os.path.join(d_asym, "step-4000.safetensors")
+        st_save_file({"patch_embedding.weight": torch.zeros(3072, 48, 1, 2, 2)}, ckpt_asym)
+        save_vfi_model_config(
+            d_asym, vfi_cond_mode="framewise_token", vfi_use_mask=False,
+            vfi_stride=4, base_in_dim=48, vfi_token_attn_mode="asymmetric",
+        )
+        r_asym = resolve_vfi_cond_config(dit_checkpoint=ckpt_asym, vfi_cond_mode="auto", vfi_token_attn_mode="auto")
+        assert r_asym["vfi_token_attn_mode"] == "asymmetric"
+
+        # 7c) Channel-concat + `asymmetric` MUST fail-fast; channel-concat returns `vfi_token_attn_mode=None`
+        d_fw = os.path.join(tmp, "fw_100")
+        os.makedirs(d_fw, exist_ok=True)
+        ckpt_fw = os.path.join(d_fw, "step-12500.safetensors")
+        st_save_file({"patch_embedding.weight": torch.zeros(3072, 100, 1, 2, 2)}, ckpt_fw)
+        save_vfi_model_config(d_fw, vfi_cond_mode="framewise", vfi_use_mask=True, base_in_dim=48)
+        r_fw = resolve_vfi_cond_config(dit_checkpoint=ckpt_fw, vfi_cond_mode="auto", vfi_token_attn_mode="auto")
+        assert r_fw["vfi_token_attn_mode"] is None
+        assert not is_vfi_asymmetric_token_mode("framewise", r_fw["vfi_token_attn_mode"])
+        try:
+            resolve_vfi_cond_config(dit_checkpoint=ckpt_fw, vfi_cond_mode="auto", vfi_token_attn_mode="asymmetric")
+            raise AssertionError("Expected ValueError for channel-concat + asymmetric!")
+        except ValueError:
+            pass
+
+        # 7d) `infer_vfi.py` hash preservation for repeat/pre_interp/framewise/bidir & isolation for asym cached/uncached
+        base_inf = SimpleNamespace(
+            gt_video="dummy.mp4", dit_checkpoint=ckpt_fw, lora_checkpoint=None, lora_alpha=1.0,
+            vfi_in_dim=100, vfi_cond_mode="repeat", vfi_pre_interp_mode="linear",
+            vfi_use_mask=True, vfi_channel_order="latent_first", vfi_token_attn_mode=None,
+            disable_vfi_kv_cache=False, vfi_stride=4, vfi_trained_stride=4, vfi_stride_policy="auto",
+            spatial_mode="resize_crop", height=480, width=832, first_clip_only=True,
+            num_low_frames=None, num_gt_frames=None, chunk_low_frames=17, cfg_scale=1.0,
+            num_inference_steps=50, sigma_shift=5.0, seed=0, replace_keyframes=False, tiled=False,
+        )
+        for ch_mode in ("repeat", "pre_interp", "framewise"):
+            cfg_ch = build_infer_run_config(SimpleNamespace(**{**vars(base_inf), "vfi_cond_mode": ch_mode}))
+            assert "vfi_token_attn_mode" not in cfg_ch and "vfi_use_kv_cache" not in cfg_ch, (
+                f"Historical channel mode `{ch_mode}` config hash must not gain token attn keys: {cfg_ch}"
+            )
+        cfg_ft_bidir = build_infer_run_config(
+            SimpleNamespace(**{
+                **vars(base_inf), "dit_checkpoint": ckpt_old, "vfi_in_dim": 48,
+                "vfi_cond_mode": "framewise_token", "vfi_use_mask": False,
+                "vfi_token_attn_mode": "bidirectional", "disable_vfi_kv_cache": False,
+            })
+        )
+        assert "vfi_token_attn_mode" not in cfg_ft_bidir and "vfi_use_kv_cache" not in cfg_ft_bidir
+        cfg_ft_asym_kv = build_infer_run_config(
+            SimpleNamespace(**{
+                **vars(base_inf), "dit_checkpoint": ckpt_old, "vfi_in_dim": 48,
+                "vfi_cond_mode": "framewise_token", "vfi_use_mask": False,
+                "vfi_token_attn_mode": "asymmetric", "disable_vfi_kv_cache": False,
+            })
+        )
+        cfg_ft_asym_no_kv = build_infer_run_config(
+            SimpleNamespace(**{
+                **vars(base_inf), "dit_checkpoint": ckpt_old, "vfi_in_dim": 48,
+                "vfi_cond_mode": "framewise_token", "vfi_use_mask": False,
+                "vfi_token_attn_mode": "asymmetric", "disable_vfi_kv_cache": True,
+            })
+        )
+        assert cfg_ft_asym_kv["vfi_token_attn_mode"] == "asymmetric" and cfg_ft_asym_kv["vfi_use_kv_cache"] is True
+        assert cfg_ft_asym_no_kv["vfi_token_attn_mode"] == "asymmetric" and cfg_ft_asym_no_kv["vfi_use_kv_cache"] is False
+        hashes = {
+            compute_infer_run_config_hash(cfg_ft_bidir),
+            compute_infer_run_config_hash(cfg_ft_asym_kv),
+            compute_infer_run_config_hash(cfg_ft_asym_no_kv),
+        }
+        assert len(hashes) == 3, "Expected strictly distinct infer_vfi hashes for bidir vs asym_kv vs asym_no_kv!"
+
+        # 7e) Seeded training determinism check (`--seed 42` reproduces identical order, noise & final weights)
+        class _SeedDataset(torch.utils.data.Dataset):
+            load_from_cache = False
+
+            def __len__(self):
+                return 8
+
+            def __getitem__(self, idx):
+                return {"val": float(idx + 1)}
+
+        class _SeedModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.tensor([1.0, -0.5]))
+
+            def trainable_modules(self):
+                return self.parameters()
+
+            def forward(self, data):
+                noise = torch.randn(2)
+                return ((self.w * data["val"] - noise) ** 2).mean()
+
+        class _StubLogger:
+            def __init__(self, out_dir):
+                self.out_dir = out_dir
+                self.num_steps = 0
+
+            def save_model(self, accelerator, model, file_name):
+                p = os.path.join(self.out_dir, file_name)
+                st_save_file({"w": model.w.detach().cpu()}, p)
+
+            def on_step_end(self, accelerator, model, save_steps, loss=None):
+                self.num_steps += 1
+                if save_steps is not None and self.num_steps % save_steps == 0:
+                    self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
+
+            def on_epoch_end(self, accelerator, model, epoch_id):
+                pass
+
+            def on_training_end(self, accelerator, model, save_steps):
+                pass
+
+        final_ws = []
+        seen_orders = []
+        for run_i in range(2):
+            r_dir = os.path.join(tmp, f"seed_run_{run_i}")
+            os.makedirs(r_dir, exist_ok=True)
+            acc_s = accelerate.Accelerator(gradient_accumulation_steps=1, cpu=True)
+            m_s = _SeedModel()
+            order_buf = []
+            orig_fwd = m_s.forward
+
+            def _rec_fwd(data, _orig=orig_fwd, _buf=order_buf):
+                _buf.append(data["val"])
+                return _orig(data)
+
+            m_s.forward = _rec_fwd
+            args_s = SimpleNamespace(
+                output_path=r_dir, gradient_accumulation_steps=1, num_epochs=2, max_train_steps=4,
+                save_steps=None, learning_rate=1e-2, weight_decay=0.0, warm_up_steps=1,
+                customized_optimizer=None, dataset_num_workers=0,
+                enable_model_cpu_offload=False, enable_optimizer_cpu_offload=False,
+                cpu_offload_split_threshold=None, use_manifest_weights=False,
+                log_train_stats=True, seed=42,
+            )
+            launch_vfi_training_task(acc_s, _SeedDataset(), m_s, _StubLogger(r_dir), args_s)
+            final_ws.append(m_s.w.detach().clone())
+            seen_orders.append(order_buf)
+            with open(os.path.join(r_dir, "train_stats_summary.json"), "r", encoding="utf-8") as f:
+                st_s = json.load(f)
+            assert st_s.get("seed") == 42, f"Expected seed=42 in train_stats_summary.json, got {st_s}"
+        assert seen_orders[0] == seen_orders[1] and len(seen_orders[0]) == 4, (
+            f"Seeded DataLoader sample order diverged: {seen_orders}"
+        )
+        assert torch.equal(final_ws[0], final_ws[1]), (
+            f"Seeded training runs diverged: {final_ws[0]} vs {final_ws[1]}"
+        )
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -2534,4 +3295,5 @@ if __name__ == "__main__":
     test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe()
     test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing()
     test_framewise_token_concat_mode()
-    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/channel condition modes & multi-GPU tests passed!")
+    test_framewise_token_asymmetric_kv_cache()
+    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache & multi-GPU tests passed!")

@@ -87,6 +87,8 @@ VFI_COND_MODE="${VFI_COND_MODE:-auto}"
 VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE:-auto}"
 VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-auto}"
 VFI_USE_MASK="${VFI_USE_MASK:-auto}"
+VFI_TOKEN_ATTN_MODE="${VFI_TOKEN_ATTN_MODE:-auto}"
+VFI_DISABLE_KV_CACHE="${VFI_DISABLE_KV_CACHE:-0}"
 VFI_RIFE_REPO_DIR="${VFI_RIFE_REPO_DIR:-}"
 VFI_RIFE_CKPT_PATH="${VFI_RIFE_CKPT_PATH:-}"
 SKIP_EXISTING="${SKIP_EXISTING:-0}"
@@ -131,9 +133,10 @@ cfg = resolve_vfi_cond_config(
     vfi_channel_order=sys.argv[6] or 'auto',
     base_dit_path=sys.argv[7] or None,
     vae_path=sys.argv[8] or None,
+    vfi_token_attn_mode=sys.argv[9] or 'auto',
 )
 print(cfg['base_in_dim'])
-" "${DIT_CKPT}" "${LORA_CKPT}" "${VFI_COND_MODE}" "${VFI_PRE_INTERP_MODE}" "${VFI_USE_MASK}" "${VFI_CHANNEL_ORDER}" "${BASE_DIT_PATH:-}" "${VAE_PATH}")"
+" "${DIT_CKPT}" "${LORA_CKPT}" "${VFI_COND_MODE}" "${VFI_PRE_INTERP_MODE}" "${VFI_USE_MASK}" "${VFI_CHANNEL_ORDER}" "${BASE_DIT_PATH:-}" "${VAE_PATH}" "${VFI_TOKEN_ATTN_MODE}")"
 if [[ "${RESOLVED_BASE_IN_DIM}" != "16" && "${RESOLVED_BASE_IN_DIM}" != "48" ]]; then
   echo "[Error] Failed to resolve valid VFI base_in_dim (16 or 48), got '${RESOLVED_BASE_IN_DIM}'." >&2
   exit 1
@@ -187,6 +190,9 @@ if [[ -n "${VFI_RIFE_REPO_DIR}" ]]; then
 fi
 if [[ -n "${VFI_RIFE_CKPT_PATH}" ]]; then
   OPT_INFER_ARGS+=(--vfi_rife_ckpt_path "${VFI_RIFE_CKPT_PATH}")
+fi
+if [[ "${VFI_DISABLE_KV_CACHE}" == "1" || "${VFI_DISABLE_KV_CACHE,,}" == "true" ]]; then
+  OPT_INFER_ARGS+=(--disable_vfi_kv_cache)
 fi
 
 OPT_EVAL_ARGS=()
@@ -250,6 +256,7 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
     --vfi_cond_mode "${VFI_COND_MODE}" \
     --vfi_pre_interp_mode "${VFI_PRE_INTERP_MODE}" \
     --vfi_channel_order "${VFI_CHANNEL_ORDER}" \
+    --vfi_token_attn_mode "${VFI_TOKEN_ATTN_MODE}" \
     --num_inference_steps "${NUM_STEPS}" \
     --cfg_scale "${CFG_SCALE}" \
     --sigma_shift "${SIGMA_SHIFT}" \

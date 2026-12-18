@@ -13,10 +13,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .wan_video_dit import (
+    VFI_TOKEN_ATTN_MODES,
+    VfiCondKVCache,
     WanModel,
     apply_vfi_token_cond_embeddings,
     build_vfi_aligned_3d_rope_freqs,
+    build_vfi_cond_3d_rope_freqs,
     build_vfi_separated_t_mod_seq,
+    build_vfi_target_3d_rope_freqs,
+    normalize_vfi_token_attn_mode,
+    prefill_vfi_cond_kv_cache,
+    validate_vfi_cond_kv_cache,
     validate_vfi_token_cond_inputs,
 )
 from ..core.loader import load_state_dict
@@ -59,6 +66,20 @@ VFI_MODEL_CONFIG_FILENAME = "vfi_model_config.json"
 def is_vfi_token_cond_mode(vfi_cond_mode: Optional[str]) -> bool:
     """Return True when `vfi_cond_mode` injects keyframes via token-dimension concatenation."""
     return str(vfi_cond_mode or "") in VFI_TOKEN_COND_MODES
+
+
+def is_vfi_asymmetric_token_mode(
+    vfi_cond_mode: Optional[str],
+    vfi_token_attn_mode: Optional[str] = None,
+) -> bool:
+    """
+    Return True ONLY when token-concat conditioning (`framewise_token`) is active AND
+    attention topology is explicitly `asymmetric`. Always returns False for channel-concat
+    modes (including when `vfi_token_attn_mode` is `None`) and for `bidirectional` token mode.
+    """
+    if not is_vfi_token_cond_mode(vfi_cond_mode):
+        return False
+    return normalize_vfi_token_attn_mode(vfi_token_attn_mode) == "asymmetric"
 
 
 def infer_vfi_channel_spec(in_dim: int) -> tuple[int, bool]:
@@ -1183,6 +1204,7 @@ def save_vfi_model_config(
     vfi_channel_order: str = "latent_first",
     vfi_stride: int = 4,
     base_in_dim: int = 16,
+    vfi_token_attn_mode: Optional[str] = "bidirectional",
 ) -> str:
     """
     Persist VFI condition injection metadata to `<output_dir>/vfi_model_config.json` on Rank 0
@@ -1191,6 +1213,12 @@ def save_vfi_model_config(
     os.makedirs(os.path.abspath(output_dir), exist_ok=True)
     save_path = os.path.join(output_dir, VFI_MODEL_CONFIG_FILENAME)
     is_token = is_vfi_token_cond_mode(vfi_cond_mode)
+    eff_token_attn_mode = normalize_vfi_token_attn_mode(vfi_token_attn_mode)
+    if (not is_token) and eff_token_attn_mode == "asymmetric":
+        raise ValueError(
+            f"`vfi_token_attn_mode='asymmetric'` is only supported for token-concat modes "
+            f"{VFI_TOKEN_COND_MODES}, got `vfi_cond_mode='{vfi_cond_mode}'`."
+        )
     effective_use_mask = False if is_token else bool(vfi_use_mask)
     payload = {
         "base_in_dim": int(base_in_dim),
@@ -1206,6 +1234,7 @@ def save_vfi_model_config(
         "vfi_stride": int(vfi_stride),
     }
     if is_token:
+        payload["vfi_token_attn_mode"] = eff_token_attn_mode
         # Reserved future ablation flags for token-level Phase Mask / Stream Embedding
         payload["vfi_token_use_mask"] = False
         payload["vfi_token_use_stream_emb"] = False
@@ -1368,6 +1397,7 @@ def resolve_vfi_cond_config(
     base_dit_path: Optional[Union[str, list[str]]] = None,
     base_model_id: Optional[str] = None,
     vae_path: Optional[str] = None,
+    vfi_token_attn_mode: Optional[str] = "auto",
 ) -> dict:
     """
     Resolve effective VFI condition & backbone configuration (`base_in_dim`, `in_dim`, `vfi_use_mask`,
@@ -1595,6 +1625,49 @@ def resolve_vfi_cond_config(
     except (TypeError, ValueError):
         resolved_trained_stride = 4
 
+    meta_token_attn_raw = sibling_meta.get("vfi_token_attn_mode")
+    meta_token_attn: Optional[str] = None
+    if meta_token_attn_raw is not None:
+        meta_token_attn = str(meta_token_attn_raw)
+        if meta_token_attn not in VFI_TOKEN_ATTN_MODES:
+            raise ValueError(
+                f"Invalid `vfi_token_attn_mode='{meta_token_attn}'` in `{meta_source}`; "
+                f"expected one of {VFI_TOKEN_ATTN_MODES}."
+            )
+
+    explicit_token_attn = None if vfi_token_attn_mode in (None, "auto") else str(vfi_token_attn_mode)
+    if explicit_token_attn is not None and explicit_token_attn not in VFI_TOKEN_ATTN_MODES:
+        raise ValueError(
+            f"Unsupported `vfi_token_attn_mode='{explicit_token_attn}'`. Expected 'auto' or one of {VFI_TOKEN_ATTN_MODES}."
+        )
+
+    if is_token_mode:
+        default_meta_attn = meta_token_attn if meta_token_attn is not None else "bidirectional"
+        if explicit_token_attn is not None:
+            resolved_token_attn_mode: Optional[str] = explicit_token_attn
+            if meta_source is not None and explicit_token_attn != default_meta_attn:
+                warnings.warn(
+                    f"[VFI Config] Explicit `--vfi_token_attn_mode {explicit_token_attn}` overrides checkpoint "
+                    f"trained topology `{default_meta_attn}` (from `{meta_source}`). Proceeding as requested "
+                    "(e.g. zero-shot attention topology diagnostic).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        else:
+            resolved_token_attn_mode = default_meta_attn
+    else:
+        if meta_token_attn == "asymmetric":
+            raise ValueError(
+                f"Corrupted metadata in `{meta_source}`: channel-concat `vfi_cond_mode='{resolved_cond_mode}'` "
+                "cannot have `vfi_token_attn_mode='asymmetric'`."
+            )
+        if explicit_token_attn == "asymmetric":
+            raise ValueError(
+                f"`vfi_token_attn_mode='asymmetric'` is only valid for token-concat modes "
+                f"{VFI_TOKEN_COND_MODES}, got channel-concat `vfi_cond_mode='{resolved_cond_mode}'`."
+            )
+        resolved_token_attn_mode = None
+
     return {
         "base_in_dim": base_in_dim,
         "in_dim": in_dim,
@@ -1602,6 +1675,7 @@ def resolve_vfi_cond_config(
         "vfi_cond_mode": resolved_cond_mode,
         "vfi_pre_interp_mode": resolved_pre_interp,
         "vfi_channel_order": resolved_order,
+        "vfi_token_attn_mode": resolved_token_attn_mode,
         "vfi_stride": resolved_trained_stride,
         "is_direct_vfi_ckpt": is_direct_vfi_ckpt,
         "metadata_source": meta_source,
