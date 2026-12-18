@@ -1948,33 +1948,68 @@ def test_compare_datasets_viz():
         assert "Exact `Q_VFI` Weighted Component Decomposition" in md_txt
         assert "x4k1000fps_train" in md_txt
 
-        # Verify multi-grid `--preview_video_grids 2` exports 2 independent 2x2 MP4s even with `samples_per_dataset=4`
-        out_dir_multi = os.path.join(tmpdir, "compare_viz_multi")
-        cmd_multi = [
+        # Verify `--samples_only` + `--sample_datasets` on an existing compare output_dir:
+        # 1) Leaves existing metric SVGs & diagnostics untouched (zero metric recomputation);
+        # 2) Cleans stale single MP4 for `inter4k` and writes 2 multi-grid MP4s at default 416x240 tile -> 832x560;
+        # 3) Preserves untouched dataset artifacts (`bvi_hfr_preview_2x2.mp4`) and refreshes HTML in-place.
+        diag_mtime_before = os.path.getmtime(os.path.join(out_dir, "comparison_diagnostics.json"))
+        svg_before = open(os.path.join(out_dir, "01_overview_buckets_strides.svg"), "r", encoding="utf-8").read()
+        cmd_samples_only = [
             sys.executable,
             os.path.join(os.path.dirname(__file__), "compare_datasets_viz.py"),
             "--reference_jsonl", ref_path,
-            "--reference_name", "main_100k",
             "--external_scores_dir", ext_dir,
             "--videos_dir", multi_base,
-            "--openvid_basename_index", ov_idx_path,
-            "--output_dir", out_dir_multi,
+            "--output_dir", out_dir,
+            "--samples_only",
+            "--sample_datasets", "inter4k",
             "--samples_per_dataset", "4",
-            "--showcase_per_dataset", "1",
             "--preview_video_grids", "2",
+            "--preview_tile_size", "416x240",
         ]
-        subprocess.run(cmd_multi, check=True)
-        for rel_mp4 in (
-            os.path.join("samples", "inter4k_preview_2x2_01.mp4"),
-            os.path.join("samples", "inter4k_preview_2x2_02.mp4"),
-            os.path.join("samples", "x4k1000fps_train_preview_2x2_01.mp4"),
-        ):
-            fp_m = os.path.join(out_dir_multi, rel_mp4)
-            assert os.path.isfile(fp_m) and os.path.getsize(fp_m) > 0, f"Missing multi-grid MP4: {fp_m}"
-        assert not os.path.exists(os.path.join(out_dir_multi, "samples", "x4k1000fps_train_preview_2x2_02.mp4"))
-        with open(os.path.join(out_dir_multi, "dataset_comparison_report.html"), "r", encoding="utf-8") as hf2:
-            html_multi = hf2.read()
-        assert "inter4k_preview_2x2_01.mp4" in html_multi and "inter4k_preview_2x2_02.mp4" in html_multi
+        subprocess.run(cmd_samples_only, check=True)
+        assert os.path.getmtime(os.path.join(out_dir, "comparison_diagnostics.json")) == diag_mtime_before
+        assert open(os.path.join(out_dir, "01_overview_buckets_strides.svg"), "r", encoding="utf-8").read() == svg_before
+        # Stale single MP4 for `inter4k` cleaned up; new 01/02 MP4s created; untouched `bvi_hfr` preserved
+        assert not os.path.exists(os.path.join(out_dir, "samples", "inter4k_preview_2x2.mp4"))
+        mp4_01 = os.path.join(out_dir, "samples", "inter4k_preview_2x2_01.mp4")
+        mp4_02 = os.path.join(out_dir, "samples", "inter4k_preview_2x2_02.mp4")
+        assert os.path.isfile(mp4_01) and os.path.getsize(mp4_01) > 0
+        assert os.path.isfile(mp4_02) and os.path.getsize(mp4_02) > 0
+        assert os.path.isfile(os.path.join(out_dir, "samples", "bvi_hfr_preview_2x2.mp4"))
+
+        # Verify 2-line HUD MP4 frame geometry: 2x2 tiles of 416x240 + 40px HUD each => 832x560
+        rdr_check = imageio.get_reader(mp4_01)
+        try:
+            f0 = np.asarray(rdr_check.get_data(0))
+        finally:
+            rdr_check.close()
+        assert f0.shape[0] == (240 + 40) * 2 and f0.shape[1] == 416 * 2, f"Unexpected 2x2 MP4 shape: {f0.shape}"
+
+        with open(os.path.join(out_dir, "dataset_comparison_report.html"), "r", encoding="utf-8") as hf_refreshed:
+            html_ref = hf_refreshed.read()
+        assert html_ref.count("<svg") >= 4
+        assert "inter4k_preview_2x2_01.mp4" in html_ref and "inter4k_preview_2x2_02.mp4" in html_ref
+        assert "bvi_hfr_preview_2x2.mp4" in html_ref
+
+        # Verify `--samples_only` works on a fresh output_dir WITHOUT `--reference_jsonl`
+        out_dir_fresh = os.path.join(tmpdir, "samples_only_fresh")
+        cmd_fresh = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "compare_datasets_viz.py"),
+            "--external_scores_dir", ext_dir,
+            "--videos_dir", multi_base,
+            "--output_dir", out_dir_fresh,
+            "--samples_only",
+            "--sample_datasets", "bvi_hfr",
+            "--samples_per_dataset", "3",
+            "--preview_video_grids", "1",
+        ]
+        subprocess.run(cmd_fresh, check=True)
+        assert os.path.isfile(os.path.join(out_dir_fresh, "samples", "bvi_hfr_samples.png"))
+        assert os.path.isfile(os.path.join(out_dir_fresh, "samples", "bvi_hfr_preview_2x2.mp4"))
+        assert not os.path.exists(os.path.join(out_dir_fresh, "01_overview_buckets_strides.svg"))
+        assert not os.path.exists(os.path.join(out_dir_fresh, "comparison_diagnostics.json"))
 
         # Verify explicit `--preview_video_grids 0` overrides `--export_preview_videos` and exports 0 MP4s
         out_dir_zero = os.path.join(tmpdir, "compare_viz_zero")

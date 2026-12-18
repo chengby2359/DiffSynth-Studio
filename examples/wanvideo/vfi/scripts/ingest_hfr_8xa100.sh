@@ -19,10 +19,11 @@ set -euo pipefail
 #   - STAGE=prep_bvi     : Stream-transcode BVI-HFR (.yuv zip/dir) & BVI-VFI (GT .mp4 zip/dir)
 #                          -> 1080p 120fps CRF15 short-GOP MP4 (dedups BVI-VFI vs BVI-HFR)
 #   - STAGE=ingest       : 8-GPU lock-free sharded SEA-RAFT scoring + resume
-#   - STAGE=compare      : Per-dataset visual sample galleries + 6D metric visual comparison vs main_100k
-#   - STAGE=merge        : Merge OpenVidHD + external HFR JSONLs -> manifests_with_hfr/
-#   - STAGE=smoke        : 10s OpenVidHDVFIDataset multi-source 5B DataLoader verification
-#   - STAGE=all          : Run ingest -> compare -> merge -> smoke (run prep_inter4k/prep_bvi beforehand)
+#   - STAGE=compare         : Per-dataset visual sample galleries + 6D metric visual comparison vs main_100k
+#   - STAGE=compare_samples : Re-render `samples/` PNGs & 2x2 MP4 previews only (skip metric/SVG recomputation)
+#   - STAGE=merge           : Merge OpenVidHD + external HFR JSONLs -> manifests_with_hfr/
+#   - STAGE=smoke           : 10s OpenVidHDVFIDataset multi-source 5B DataLoader verification
+#   - STAGE=all             : Run ingest -> compare -> merge -> smoke (run prep_inter4k/prep_bvi beforehand)
 # ======================================================================================
 
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
@@ -31,7 +32,7 @@ if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
 
-STAGE="${STAGE:-all}"  # prep_inter4k | prep_bvi | ingest | compare | merge | smoke | all
+STAGE="${STAGE:-all}"  # prep_inter4k | prep_bvi | ingest | compare | compare_samples | merge | smoke | all
 NUM_GPUS="${NUM_GPUS:-8}"
 MASTER_PORT="${MASTER_PORT:-}"
 RESUME="${RESUME:-1}"
@@ -79,9 +80,12 @@ MANIFEST_OUT_DIR="${MANIFEST_OUT_DIR:-./outputs/vfi_curation/manifests_with_hfr}
 VISUALS_OUT_DIR="${VISUALS_OUT_DIR:-./outputs/vfi_curation/visuals_with_hfr}"
 COMPARE_OUT_DIR="${COMPARE_OUT_DIR:-./outputs/vfi_curation/hfr_vs_main100k_viz}"
 COMPARE_DATASETS="${COMPARE_DATASETS:-}"
+COMPARE_SAMPLES_ONLY="${COMPARE_SAMPLES_ONLY:-0}"
+COMPARE_SAMPLE_DATASETS="${COMPARE_SAMPLE_DATASETS:-}"
 COMPARE_SAMPLES_PER_DATASET="${COMPARE_SAMPLES_PER_DATASET:-8}"
 COMPARE_SHOWCASE_PER_DATASET="${COMPARE_SHOWCASE_PER_DATASET:-2}"
 COMPARE_EXPORT_VIDEOS="${COMPARE_EXPORT_VIDEOS:-1}"  # integer: 0=off, 1=1x 2x2 MP4/dataset, N>=2=Nx 2x2 MP4/dataset (4 clips each)
+COMPARE_PREVIEW_TILE_SIZE="${COMPARE_PREVIEW_TILE_SIZE:-416x240}"
 COMPARE_PREVIEW_FPS="${COMPARE_PREVIEW_FPS:-16}"
 
 # Comma-separated subset of datasets to ingest (defaults to all 6 target HFR corpora; missing dirs auto-skip)
@@ -352,7 +356,8 @@ run_merge() {
 }
 
 run_compare() {
-  if [[ ! -f "${MAIN_100K_JSONL}" ]]; then
+  local samples_only="${1:-${COMPARE_SAMPLES_ONLY}}"
+  if [[ "${samples_only}" != "1" && ! -f "${MAIN_100K_JSONL}" ]]; then
     echo "[Error] Reference main_100k manifest not found: ${MAIN_100K_JSONL}" >&2
     echo "        Set MAIN_100K_JSONL=/path/to/curated_main_100k.jsonl and re-run." >&2
     exit 1
@@ -361,14 +366,23 @@ run_compare() {
   local multi_base
   multi_base="$(build_multi_base_path)"
   local cmp_args=(
-    --reference_jsonl "${MAIN_100K_JSONL}"
     --reference_name "main_100k"
     --output_dir "${COMPARE_OUT_DIR}"
     --videos_dir "${multi_base}"
     --samples_per_dataset "${COMPARE_SAMPLES_PER_DATASET}"
     --showcase_per_dataset "${COMPARE_SHOWCASE_PER_DATASET}"
+    --preview_tile_size "${COMPARE_PREVIEW_TILE_SIZE}"
     --preview_fps "${COMPARE_PREVIEW_FPS}"
   )
+  if [[ -f "${MAIN_100K_JSONL}" ]]; then
+    cmp_args+=(--reference_jsonl "${MAIN_100K_JSONL}")
+  fi
+  if [[ "${samples_only}" == "1" ]]; then
+    cmp_args+=(--samples_only)
+    if [[ -n "${COMPARE_SAMPLE_DATASETS}" ]]; then
+      cmp_args+=(--sample_datasets "${COMPARE_SAMPLE_DATASETS}")
+    fi
+  fi
   if [[ -n "${COMPARE_DATASETS}" ]]; then
     cmp_args+=(--datasets "${COMPARE_DATASETS}")
   else
@@ -385,11 +399,17 @@ run_compare() {
   fi
   cmp_args+=(--preview_video_grids "${COMPARE_EXPORT_VIDEOS}")
 
-  echo "[Compare] Generating per-dataset sample galleries & 6D metric comparisons vs main_100k -> '${COMPARE_OUT_DIR}' (preview_video_grids=${COMPARE_EXPORT_VIDEOS})..."
+  if [[ "${samples_only}" == "1" ]]; then
+    echo "[Compare][SamplesOnly] Re-rendering sample galleries & 2x2 MP4s -> '${COMPARE_OUT_DIR}/samples' (grids=${COMPARE_EXPORT_VIDEOS}, tile=${COMPARE_PREVIEW_TILE_SIZE}, subset='${COMPARE_SAMPLE_DATASETS:-all}')..."
+  else
+    echo "[Compare] Generating per-dataset sample galleries & 6D metric comparisons vs main_100k -> '${COMPARE_OUT_DIR}' (grids=${COMPARE_EXPORT_VIDEOS}, tile=${COMPARE_PREVIEW_TILE_SIZE})..."
+  fi
   python examples/wanvideo/vfi/data_curation/compare_datasets_viz.py "${cmp_args[@]}"
 
-  echo ""
-  cat "${COMPARE_OUT_DIR}/comparison_summary.md"
+  if [[ "${samples_only}" != "1" && -f "${COMPARE_OUT_DIR}/comparison_summary.md" ]]; then
+    echo ""
+    cat "${COMPARE_OUT_DIR}/comparison_summary.md"
+  fi
 }
 
 run_smoke() {
@@ -454,7 +474,10 @@ case "${STAGE}" in
     run_ingest
     ;;
   compare|compare_hfr)
-    run_compare
+    run_compare "${COMPARE_SAMPLES_ONLY}"
+    ;;
+  compare_samples|samples_only)
+    run_compare "1"
     ;;
   merge)
     run_merge
@@ -465,13 +488,13 @@ case "${STAGE}" in
   all)
     run_ingest
     if [[ -f "${MAIN_100K_JSONL}" ]]; then
-      run_compare
+      run_compare "0"
     fi
     run_merge
     run_smoke "${MANIFEST_OUT_DIR}/curated_main_100k.jsonl"
     ;;
   *)
-    echo "Unknown STAGE=${STAGE}. Choose from: prep_inter4k | prep_bvi | ingest | compare | merge | smoke | all" >&2
+    echo "Unknown STAGE=${STAGE}. Choose from: prep_inter4k | prep_bvi | ingest | compare | compare_samples | merge | smoke | all" >&2
     exit 1
     ;;
 esac

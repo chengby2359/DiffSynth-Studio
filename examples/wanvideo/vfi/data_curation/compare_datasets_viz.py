@@ -1669,6 +1669,36 @@ def _interleave_by_bucket(
     return ordered
 
 
+def _parse_tile_size(spec: Optional[str], default: tuple[int, int] = (416, 240)) -> tuple[int, int]:
+    """Parse `WxH` (e.g. `416x240`, `832x480`) into `(width, height)` with even dimensions."""
+    if not spec:
+        return default
+    raw = spec.strip().lower().replace(",", "x").replace("*", "x")
+    parts = [p.strip() for p in raw.split("x") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid `--preview_tile_size` value `{spec}`; expected `WxH` like `416x240` or `832x480`.")
+    w_val, h_val = int(parts[0]), int(parts[1])
+    if w_val < 64 or h_val < 64:
+        raise ValueError(f"`--preview_tile_size` must be >= 64x64, got {w_val}x{h_val}.")
+    # Enforce even dimensions for yuv420p MP4 compatibility
+    w_val = (w_val // 2) * 2
+    h_val = (h_val // 2) * 2
+    return w_val, h_val
+
+
+def _cleanup_stale_dataset_mp4s(samples_dir: str, safe_dataset_name: str) -> None:
+    patterns = (
+        os.path.join(samples_dir, f"{safe_dataset_name}_preview_2x2.mp4"),
+        os.path.join(samples_dir, f"{safe_dataset_name}_preview_2x2_*.mp4"),
+    )
+    for pat in patterns:
+        for old_fp in glob.glob(pat):
+            try:
+                os.remove(old_fp)
+            except OSError:
+                pass
+
+
 def render_dataset_samples(
     cohorts: dict[str, list[CuratedWindowRecord]],
     diag: dict,
@@ -1680,6 +1710,8 @@ def render_dataset_samples(
     export_preview_videos: bool = False,
     preview_video_grids: Optional[int] = None,
     preview_fps: float = 16.0,
+    preview_tile_size: tuple[int, int] = (416, 240),
+    write_showcase: bool = True,
     openvid_basename_index: Optional[str] = None,
 ) -> dict:
     if preview_video_grids is not None:
@@ -1687,6 +1719,7 @@ def render_dataset_samples(
     else:
         num_preview_grids = 1 if export_preview_videos else 0
 
+    tile_w, tile_h = int(preview_tile_size[0]), int(preview_tile_size[1])
     default_root, source_map = _parse_base_paths(videos_dir)
     basename_cache: dict[str, dict[str, str]] = {}
 
@@ -1703,7 +1736,7 @@ def render_dataset_samples(
     os.makedirs(samples_dir, exist_ok=True)
 
     pooled_name = diag.get("pooled_name")
-    dataset_names = [c for c in diag["cohort_order"] if c != pooled_name]
+    dataset_names = [c for c in diag["cohort_order"] if c != pooled_name and c in cohorts]
     summaries = diag["cohorts"]
 
     per_dataset_pngs: dict[str, Optional[str]] = {}
@@ -1829,6 +1862,7 @@ def render_dataset_samples(
 
             # Optional 2x2 65-frame MP4 preview video(s): supports 1 or N grids per dataset (4 distinct clips/grid)
             exported_mp4s: list[str] = []
+            _cleanup_stale_dataset_mp4s(samples_dir, safe_c)
             if num_preview_grids > 0:
                 target_clips = 4 * num_preview_grids
                 seen_vid_ids: set[str] = set()
@@ -1855,8 +1889,8 @@ def render_dataset_samples(
                         default_root=default_root,
                         source_map=source_map,
                         basename_cache=basename_cache,
-                        target_h=180,
-                        target_w=312,
+                        target_h=tile_h,
+                        target_w=tile_w,
                         local_indices=None,
                         allow_walk_fallback=allow_walk,
                     )
@@ -1907,7 +1941,7 @@ def render_dataset_samples(
             print(f"[SampleViz] Warning: 0 readable sample clips decoded for `{cname}` (roots={available_roots}){tip}.")
 
     showcase_png = None
-    if showcase_rows:
+    if write_showcase and showcase_rows:
         showcase_png = _render_dataset_contact_sheet_png(
             showcase_rows,
             os.path.join(output_dir, "05_cross_dataset_showcase.png"),
@@ -2283,22 +2317,29 @@ def _label_from_score_path(path: str) -> str:
     return stem
 
 
-def resolve_comparison_inputs(args) -> tuple[str, str, list[tuple[str, str]], Optional[str]]:
-    if not args.reference_jsonl:
+def resolve_comparison_inputs(args) -> tuple[Optional[str], Optional[str], list[tuple[str, str]], Optional[str]]:
+    samples_only = bool(getattr(args, "samples_only", False))
+    ref_name: Optional[str] = None
+    ref_path: Optional[str] = None
+    seen_labels: set[str] = set()
+
+    if args.reference_jsonl:
+        if "=" in args.reference_jsonl and not os.path.isfile(args.reference_jsonl):
+            ref_name, ref_path = args.reference_jsonl.split("=", 1)
+            ref_name, ref_path = ref_name.strip(), ref_path.strip()
+        else:
+            ref_path = args.reference_jsonl.strip()
+            ref_name = (args.reference_name or _label_from_score_path(ref_path) or "main_100k").strip()
+        if not os.path.isfile(ref_path):
+            if not samples_only:
+                raise FileNotFoundError(f"Reference JSONL not found: `{ref_path}`")
+            ref_name, ref_path = None, None
+        else:
+            seen_labels.add(ref_name)
+    elif not samples_only:
         raise ValueError("Provide `--reference_jsonl` (e.g. `./outputs/vfi_curation/manifests/curated_main_100k.jsonl`).")
 
-    if "=" in args.reference_jsonl and not os.path.isfile(args.reference_jsonl):
-        ref_name, ref_path = args.reference_jsonl.split("=", 1)
-        ref_name, ref_path = ref_name.strip(), ref_path.strip()
-    else:
-        ref_path = args.reference_jsonl.strip()
-        ref_name = (args.reference_name or _label_from_score_path(ref_path) or "main_100k").strip()
-
-    if not os.path.isfile(ref_path):
-        raise FileNotFoundError(f"Reference JSONL not found: `{ref_path}`")
-
     target_pairs: list[tuple[str, str]] = []
-    seen_labels: set[str] = {ref_name}
 
     if args.external_scores_dir:
         if not os.path.isdir(args.external_scores_dir):
@@ -2324,7 +2365,7 @@ def resolve_comparison_inputs(args) -> tuple[str, str, list[tuple[str, str]], Op
                 target_pairs.append((lbl, fp))
                 seen_labels.add(lbl)
 
-    if not target_pairs:
+    if not target_pairs and not (samples_only and ref_path):
         raise ValueError(
             "No external datasets discovered. Provide `--external_scores_dir` containing non-empty `*_scores.jsonl` "
             "or pass explicit `--datasets name=path,...`."
@@ -2332,7 +2373,7 @@ def resolve_comparison_inputs(args) -> tuple[str, str, list[tuple[str, str]], Op
 
     # Auto-detect OpenVidHD basename index if not explicitly supplied
     ov_idx = args.openvid_basename_index
-    if not ov_idx:
+    if not ov_idx and ref_path:
         ref_parent = os.path.dirname(os.path.abspath(ref_path))
         for cand in (
             os.path.join(ref_parent, "_video_basename_index.json"),
@@ -2345,12 +2386,165 @@ def resolve_comparison_inputs(args) -> tuple[str, str, list[tuple[str, str]], Op
     return ref_name, ref_path, target_pairs, ov_idx
 
 
+def _scan_existing_sample_artifacts(output_dir: str, cohort_names: list[str]) -> dict:
+    """Discover existing per-dataset sample PNGs, MP4s, and showcase PNG under `output_dir`."""
+    samples_dir = os.path.join(output_dir, "samples")
+    showcase_cand = os.path.join(output_dir, "05_cross_dataset_showcase.png")
+    showcase_png = showcase_cand if os.path.isfile(showcase_cand) and os.path.getsize(showcase_cand) > 0 else None
+    per_ds_pngs: dict[str, Optional[str]] = {}
+    per_ds_mp4s: dict[str, list[str]] = {}
+    for cname in cohort_names:
+        safe_c = _safe_filename(cname)
+        png_cand = os.path.join(samples_dir, f"{safe_c}_samples.png")
+        per_ds_pngs[cname] = png_cand if os.path.isfile(png_cand) and os.path.getsize(png_cand) > 0 else None
+        mp4s: list[str] = []
+        single_mp4 = os.path.join(samples_dir, f"{safe_c}_preview_2x2.mp4")
+        if os.path.isfile(single_mp4) and os.path.getsize(single_mp4) > 0:
+            mp4s.append(single_mp4)
+        for p in sorted(glob.glob(os.path.join(samples_dir, f"{safe_c}_preview_2x2_*.mp4"))):
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                mp4s.append(p)
+        per_ds_mp4s[cname] = mp4s
+    return {"showcase_png": showcase_png, "per_dataset_pngs": per_ds_pngs, "per_dataset_mp4s": per_ds_mp4s}
+
+
+def _run_samples_only(args, ref_name: Optional[str], ref_path: Optional[str], target_pairs: list[tuple[str, str]], openvid_idx: Optional[str]) -> dict:
+    out_dir = args.output_dir
+    if not out_dir:
+        raise ValueError("Provide `--output_dir`.")
+    if not args.videos_dir:
+        raise ValueError("`--samples_only` requires `--videos_dir` so media files can be decoded.")
+    os.makedirs(out_dir, exist_ok=True)
+    tile_size = _parse_tile_size(args.preview_tile_size)
+
+    all_sources: list[tuple[str, str]] = []
+    if ref_name and ref_path:
+        all_sources.append((ref_name, ref_path))
+    all_sources.extend(target_pairs)
+
+    subset_filter: Optional[set[str]] = None
+    if args.sample_datasets:
+        subset_filter = {s.strip().lower() for s in args.sample_datasets.split(",") if s.strip()}
+        selected_sources = [(lbl, fp) for lbl, fp in all_sources if lbl.lower() in subset_filter]
+        if not selected_sources:
+            avail = [lbl for lbl, _ in all_sources]
+            raise ValueError(
+                f"`--sample_datasets={args.sample_datasets}` matched 0 datasets. Available: {avail}"
+            )
+    else:
+        selected_sources = list(all_sources)
+
+    # Reuse existing `comparison_diagnostics.json` if present (avoids recomputing metrics)
+    diag_path = os.path.join(out_dir, "comparison_diagnostics.json")
+    existing_diag = None
+    if os.path.isfile(diag_path):
+        try:
+            with open(diag_path, "r", encoding="utf-8") as f:
+                existing_diag = json.load(f)
+        except Exception:
+            existing_diag = None
+
+    cohorts: dict[str, list[CuratedWindowRecord]] = {}
+    for lbl, fp in selected_sources:
+        recs = load_window_records_jsonl(fp)
+        if not recs:
+            print(f"[SamplesOnly] Skipping empty score file `{fp}` for `{lbl}`.")
+            continue
+        cohorts[lbl] = recs
+        print(f"[SamplesOnly] Loaded `{lbl}`: {len(recs):,} records from `{fp}`")
+
+    if not cohorts:
+        raise ValueError("Loaded 0 records across selected datasets for `--samples_only`.")
+
+    eff_ref = (existing_diag.get("reference_name") if existing_diag else None) or ref_name or next(iter(cohorts.keys()))
+    order_all = (
+        list(existing_diag["cohort_order"])
+        if existing_diag and isinstance(existing_diag.get("cohort_order"), list)
+        else list(cohorts.keys())
+    )
+    for cname in cohorts:
+        if cname not in order_all:
+            order_all.append(cname)
+    colors = _assign_cohort_colors(order_all, reference_name=eff_ref)
+
+    # Build lightweight `diag_for_samples` reusing cached cohort stats when available
+    cached_cohorts = (existing_diag.get("cohorts") or {}) if existing_diag else {}
+    sample_cohort_stats: dict[str, dict] = {}
+    for cname, recs in cohorts.items():
+        if cname in cached_cohorts:
+            sample_cohort_stats[cname] = cached_cohorts[cname]
+        else:
+            sample_cohort_stats[cname] = _summarize_cohort(recs, cname)
+
+    diag_for_samples = {
+        "reference_name": eff_ref,
+        "pooled_name": existing_diag.get("pooled_name") if existing_diag else None,
+        "cohort_order": [c for c in order_all if c in cohorts],
+        "cohorts": sample_cohort_stats,
+    }
+
+    showcase_exists = os.path.isfile(os.path.join(out_dir, "05_cross_dataset_showcase.png"))
+    write_showcase = (subset_filter is None) or (not showcase_exists)
+    sample_outputs = render_dataset_samples(
+        cohorts=cohorts,
+        diag=diag_for_samples,
+        colors=colors,
+        videos_dir=args.videos_dir,
+        output_dir=out_dir,
+        samples_per_dataset=max(1, int(args.samples_per_dataset)),
+        showcase_per_dataset=max(0, int(args.showcase_per_dataset)),
+        export_preview_videos=bool(args.export_preview_videos),
+        preview_video_grids=args.preview_video_grids,
+        preview_fps=float(args.preview_fps),
+        preview_tile_size=tile_size,
+        write_showcase=write_showcase,
+        openvid_basename_index=openvid_idx,
+    )
+
+    all_mp4s = [p for lst in (sample_outputs.get("per_dataset_mp4s") or {}).values() for p in (lst or [])]
+    print(f"[SamplesOnly] Re-rendered sample galleries for {list(cohorts.keys())} (tile={tile_size[0]}x{tile_size[1]}, mp4s={len(all_mp4s)})")
+
+    # If existing metric SVGs & diagnostics are present in `out_dir`, refresh HTML report in-place cleanly
+    svg_keys = (
+        "01_overview_buckets_strides",
+        "02_metric_boxplots_vs_main100k",
+        "03_qvfi_decomposition_and_heatmap",
+        "04_motion_physics_and_strides",
+    )
+    report_path = os.path.join(out_dir, "dataset_comparison_report.html")
+    if existing_diag and all(os.path.isfile(os.path.join(out_dir, f"{k}.svg")) for k in svg_keys):
+        svg_map = {}
+        for k in svg_keys:
+            with open(os.path.join(out_dir, f"{k}.svg"), "r", encoding="utf-8") as sf:
+                svg_map[k] = sf.read()
+        merged_samples = _scan_existing_sample_artifacts(out_dir, existing_diag["cohort_order"])
+        report_html = render_html_comparison_report(existing_diag, colors, svg_map, merged_samples)
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write(report_html)
+        print(f"[SamplesOnly] Refreshed HTML report using existing metric SVGs -> `{report_path}`")
+    else:
+        report_path = None
+
+    return {
+        "output_dir": out_dir,
+        "report_html": report_path,
+        "summary_md": os.path.join(out_dir, "comparison_summary.md") if os.path.isfile(os.path.join(out_dir, "comparison_summary.md")) else None,
+        "diagnostics_json": diag_path if existing_diag else None,
+        "sample_outputs": sample_outputs,
+    }
+
+
 def run_dataset_comparison(args) -> dict:
     ref_name, ref_path, target_pairs, openvid_idx = resolve_comparison_inputs(args)
+    if getattr(args, "samples_only", False):
+        return _run_samples_only(args, ref_name, ref_path, target_pairs, openvid_idx)
+
+    assert ref_name is not None and ref_path is not None
     out_dir = args.output_dir
     if not out_dir:
         raise ValueError("Provide `--output_dir`.")
     os.makedirs(out_dir, exist_ok=True)
+    tile_size = _parse_tile_size(args.preview_tile_size)
 
     cohorts: dict[str, list[CuratedWindowRecord]] = {}
     ref_recs = load_window_records_jsonl(ref_path)
@@ -2414,6 +2608,7 @@ def run_dataset_comparison(args) -> dict:
             export_preview_videos=bool(args.export_preview_videos),
             preview_video_grids=args.preview_video_grids,
             preview_fps=float(args.preview_fps),
+            preview_tile_size=tile_size,
             openvid_basename_index=openvid_idx,
         )
 
@@ -2445,8 +2640,8 @@ def parse_args():
     p.add_argument(
         "--reference_jsonl",
         type=str,
-        required=True,
-        help="Reference baseline manifest JSONL (e.g. `./outputs/vfi_curation/manifests/curated_main_100k.jsonl`, or `label=path`).",
+        default=None,
+        help="Reference baseline manifest JSONL (required unless `--samples_only` is set; e.g. `./outputs/vfi_curation/manifests/curated_main_100k.jsonl`, or `label=path`).",
     )
     p.add_argument("--reference_name", type=str, default="main_100k", help="Display label for the reference baseline.")
     p.add_argument(
@@ -2460,6 +2655,17 @@ def parse_args():
         type=str,
         default=None,
         help="Optional comma-separated `label=path` or `path` list of additional/explicit dataset score JSONLs.",
+    )
+    p.add_argument(
+        "--samples_only",
+        action="store_true",
+        help="Skip metric recomputation & SVG/MD/JSON chart generation; only re-render `samples/` PNGs/MP4s (and refresh HTML if existing SVGs & diagnostics exist).",
+    )
+    p.add_argument(
+        "--sample_datasets",
+        type=str,
+        default=None,
+        help="Optional comma-separated dataset subset to re-render under `--samples_only` (e.g. `adobe240fps,bvi_hfr`).",
     )
     p.add_argument(
         "--no_include_hfr_pooled",
@@ -2489,6 +2695,12 @@ def parse_args():
         type=int,
         default=None,
         help="Number of 65-frame 2x2 MP4 preview grids to export per dataset (0=off, 1=`<ds>_preview_2x2.mp4`, N>=2=`<ds>_preview_2x2_01..0N.mp4`, 4 distinct clips/grid).",
+    )
+    p.add_argument(
+        "--preview_tile_size",
+        type=str,
+        default="416x240",
+        help="Single-tile `WxH` resolution for 2x2 MP4 previews (default: `416x240`, exact 1/2 of 832x480; use `832x480` for native training resolution).",
     )
     p.add_argument("--preview_fps", type=float, default=16.0)
     p.add_argument("--seed", type=int, default=42)

@@ -880,6 +880,41 @@ def _render_contact_sheet_png(
     return output_path
 
 
+def _fit_text_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: float,
+) -> str:
+    """Truncate `text` with `..` only if its rendered pixel width exceeds `max_width`."""
+    if max_width <= 8:
+        return ""
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    ell = ".."
+    ell_w = draw.textlength(ell, font=font)
+    if ell_w >= max_width:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid], font=font) + ell_w <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ell
+
+
+def _compact_clip_name(rec: CuratedWindowRecord) -> str:
+    p = (rec.path or "").replace("\\", "/").strip().rstrip("/")
+    if not p or p in (".", "./"):
+        return os.path.basename((rec.clip_id or "clip").replace("\\", "/"))
+    parts = [seg for seg in p.split("/") if seg]
+    if rec.media_type == "frame_dir" and len(parts) >= 2:
+        return "/".join(parts[-2:])
+    return parts[-1]
+
+
 def _save_grid_preview_mp4(
     items: list[tuple[str, CuratedWindowRecord, dict[int, np.ndarray]]],
     output_path: str,
@@ -896,24 +931,52 @@ def _save_grid_preview_mp4(
         return None
     sample_arr = next(iter(items[0][2].values()))
     fh, fw = sample_arr.shape[0], sample_arr.shape[1]
-    hdr_h = 28
-    f_hud = _load_font(12)
+    # 2-line compact HUD header (40px) guarantees full legibility with zero cross-tile truncation
+    hdr_h = 40
+    f_line1 = _load_font(12 if fw >= 380 else 11)
+    f_line2 = _load_font(11 if fw >= 380 else 10)
+    total_w = fw * 2
+    total_h = (fh + hdr_h) * 2
+
+    # Pre-format invariant per-tile line1/line2 strings once (strictly pixel-fitted inside tile width)
+    probe_im = Image.new("RGB", (total_w, total_h), (15, 23, 42))
+    probe_draw = ImageDraw.Draw(probe_im)
+    max_t_badge = f"t={n_frames - 1:02d}/{n_frames - 1:02d}"
+    t_badge_w = probe_draw.textlength(max_t_badge, font=f_line1)
+    tile_meta: list[tuple[tuple[int, int, int], str, str]] = []
+    for label, rec, _ in items:
+        bkt_hex = BUCKET_COLORS.get(rec.motion_bucket, "#64748b").lstrip("#")
+        bkt_rgb = (int(bkt_hex[0:2], 16), int(bkt_hex[2:4], 16), int(bkt_hex[4:6], 16))
+        clip_nm = _compact_clip_name(rec)
+        raw_l1 = f"{label} | {clip_nm}"
+        fit_l1 = _fit_text_to_width(probe_draw, raw_l1, f_line1, max_width=float(fw) - t_badge_w - 20.0)
+        raw_l2 = (
+            f"Q={rec.vfi_quality_score:.2f}  S={rec.sharpness:.0f}  "
+            f"flow={rec.flow_p95_480p:.1f}  fg={rec.flow_residual_p95:.1f}  "
+            f"nl={rec.flow_nonlinearity:.2f}  g={rec.vfi_info_gain:.1f}dB"
+        )
+        fit_l2 = _fit_text_to_width(probe_draw, raw_l2, f_line2, max_width=float(fw) - 16.0)
+        tile_meta.append((bkt_rgb, fit_l1, fit_l2))
 
     frames_out: list[np.ndarray] = []
     for t in range(n_frames):
-        grid = Image.new("RGB", (fw * 2, (fh + hdr_h) * 2), (15, 23, 42))
+        grid = Image.new("RGB", (total_w, total_h), (15, 23, 42))
         draw = ImageDraw.Draw(grid)
-        for q_i, (label, rec, fdict) in enumerate(items):
+        t_str = f"t={t:02d}/{n_frames - 1:02d}"
+        for q_i, (_, _, fdict) in enumerate(items):
+            bkt_rgb, fit_l1, fit_l2 = tile_meta[q_i]
             gx = (q_i % 2) * fw
             gy = (q_i // 2) * (fh + hdr_h)
-            draw.rectangle([gx, gy, gx + fw - 1, gy + hdr_h - 1], fill=(30, 41, 59))
-            draw.text(
-                (gx + 6, gy + 6),
-                f"{label} | {os.path.basename(rec.path)[:22]} | res={rec.flow_residual_p95:.1f} Q={rec.vfi_quality_score:.2f} t={t}",
-                fill=(248, 250, 252),
-                font=f_hud,
-            )
+            draw.rectangle([gx, gy, gx + fw - 1, gy + hdr_h - 1], fill=(24, 34, 52))
+            draw.rectangle([gx, gy, gx + 4, gy + hdr_h - 1], fill=bkt_rgb)
+            draw.text((gx + 10, gy + 4), fit_l1, fill=(248, 250, 252), font=f_line1)
+            tw_cur = draw.textlength(t_str, font=f_line1)
+            draw.text((gx + fw - tw_cur - 6, gy + 4), t_str, fill=(148, 163, 184), font=f_line1)
+            draw.text((gx + 10, gy + 22), fit_l2, fill=(203, 213, 225), font=f_line2)
             grid.paste(Image.fromarray(fdict[t]), (gx, gy + hdr_h))
+        # Subtle tile divider lines
+        draw.line([(fw, 0), (fw, total_h - 1)], fill=(71, 85, 105), width=1)
+        draw.line([(0, fh + hdr_h), (total_w - 1, fh + hdr_h)], fill=(71, 85, 105), width=1)
         frames_out.append(np.asarray(grid))
 
     try:
