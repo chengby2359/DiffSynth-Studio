@@ -1746,6 +1746,206 @@ def test_bvi_hfr_and_bvi_vfi_prep_dedup_and_ingest():
     print("  -> Passed!")
 
 
+def test_compare_datasets_viz():
+    print("[Test 11] Verifying compare_datasets_viz.py multi-dataset metric charts, Q_VFI decomposition & per-dataset samples...")
+    from examples.wanvideo.vfi.data_curation.compare_datasets_viz import (
+        QVFI_COMPONENTS,
+        compute_qvfi_component_breakdown,
+    )
+    from examples.wanvideo.vfi.data_curation.quality_metrics import compute_composite_vfi_score
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ref_dir = os.path.join(tmpdir, "manifests")
+        ext_dir = os.path.join(tmpdir, "external_scores")
+        out_dir = os.path.join(tmpdir, "compare_viz")
+        ov_root = os.path.join(tmpdir, "openvid_videos")
+        ov_sub = os.path.join(ov_root, "part_00")
+        inter_root = os.path.join(tmpdir, "inter4k")
+        bvi_root = os.path.join(tmpdir, "bvi_hfr")
+        xtrain_root = os.path.join(tmpdir, "x4k1000fps_train")
+        xtrain_seq1 = os.path.join(xtrain_root, "002", "occ008.320")
+        xtrain_seq2 = os.path.join(xtrain_root, "003", "occ009.640")
+        for d in (ref_dir, ext_dir, ov_sub, inter_root, bvi_root, xtrain_seq1, xtrain_seq2):
+            os.makedirs(d, exist_ok=True)
+
+        # Create lightweight synthetic media: 260-frame video for stride 1/2/4 & 65-frame PNG frame_dirs for x4k
+        clip_265 = _make_textured_moving_clip(265, h=144, w=256, mode="clean_fg_accel")
+        ov_mp4 = os.path.join(ov_sub, "ov_sample_01.mp4")
+        inter_mp4_1 = os.path.join(inter_root, "1.mp4")
+        inter_mp4_2 = os.path.join(inter_root, "2.mp4")
+        bvi_mp4_1 = os.path.join(bvi_root, "bvi_01.mp4")
+        bvi_mp4_2 = os.path.join(bvi_root, "bvi_02.mp4")
+        for mp in (ov_mp4, inter_mp4_1, inter_mp4_2, bvi_mp4_1, bvi_mp4_2):
+            imageio.mimwrite(mp, clip_265, fps=60)
+
+        # 65 square PNG frames mimicking X-TRAIN (768x768 -> here 192x192 for fast test)
+        clip_sq = _make_textured_moving_clip(65, h=192, w=192, mode="clean_fg_accel")
+        for sdir in (xtrain_seq1, xtrain_seq2):
+            for fi in range(65):
+                Image.fromarray(clip_sq[fi]).save(os.path.join(sdir, f"{fi:05d}.png"))
+
+        # OpenVidHD basename index for O(1) nested lookup
+        ov_idx_path = os.path.join(tmpdir, "_video_basename_index.json")
+        with open(ov_idx_path, "w", encoding="utf-8") as f:
+            json.dump({"ov_sample_01.mp4": ov_mp4}, f)
+
+        def _make_rec(
+            cid: str,
+            ds: str,
+            rel_path: str,
+            start: int,
+            stride: int,
+            media_type: str,
+            sharp: float,
+            blur: float,
+            flow: float,
+            fg_res: float,
+            nonlin: float,
+            occ: float,
+            unc: float,
+            lin_psnr: float,
+            aes: float = 5.5,
+            fps: float = 60.0,
+        ) -> CuratedWindowRecord:
+            gain = max(0.0, 36.0 - lin_psnr)
+            m = {
+                "sharpness": sharp,
+                "blur_ratio": blur,
+                "flow_residual_p95": fg_res,
+                "flow_nonlinearity": nonlin,
+                "occlusion_ratio": occ,
+                "flow_uncertainty": unc,
+                "vfi_info_gain": gain,
+                "aesthetic_score": aes,
+            }
+            q = compute_composite_vfi_score(m)
+            bkt = "easy" if flow < 8.0 else ("medium" if flow < 20.0 else ("hard" if flow < 45.0 else "extreme"))
+            return CuratedWindowRecord(
+                clip_id=cid,
+                source_dataset=ds,
+                path=rel_path,
+                start_frame=start,
+                end_frame=start + 64 * stride,
+                sample_stride=stride,
+                num_frames=65,
+                media_type=media_type,
+                fps=fps,
+                sharpness=sharp,
+                blur_ratio=blur,
+                flow_p95_480p=flow,
+                flow_residual_p95=fg_res,
+                flow_nonlinearity=nonlin,
+                occlusion_ratio=occ,
+                flow_uncertainty=unc,
+                linear_psnr=lin_psnr,
+                vfi_info_gain=gain,
+                aesthetic_score=aes,
+                vfi_quality_score=q,
+                motion_bucket=bkt,
+            )
+
+        ref_recs = [
+            _make_rec("ov/e1", "openvidhd", "ov_sample_01.mp4", 0, 1, "video", 52.0, 0.94, 6.0, 4.5, 0.22, 0.02, 0.08, 30.0, fps=30.0),
+            _make_rec("ov/m1", "openvidhd", "ov_sample_01.mp4", 30, 1, "video", 58.0, 0.95, 14.0, 10.5, 0.30, 0.03, 0.11, 26.5, fps=30.0),
+            _make_rec("ov/h1", "openvidhd", "ov_sample_01.mp4", 60, 1, "video", 62.0, 0.96, 30.0, 22.0, 0.42, 0.04, 0.16, 23.0, fps=30.0),
+            _make_rec("ov/x1", "openvidhd", "ov_sample_01.mp4", 90, 1, "video", 65.0, 0.96, 52.0, 34.0, 0.50, 0.05, 0.19, 20.5, fps=30.0),
+        ]
+        # Verify exact Q_VFI component decomposition matches compute_composite_vfi_score
+        bd = compute_qvfi_component_breakdown(ref_recs)
+        comp_sum = sum(bd[k] for k, _, _, _ in QVFI_COMPONENTS)
+        assert abs(comp_sum - bd["recomputed_q_mean"]) < 1e-3
+        assert abs(bd["q_calibration_gap"]) < 1e-3, f"Unexpected Q calibration gap: {bd}"
+
+        inter_recs = [
+            _make_rec("inter/1_e", "inter4k", "1.mp4", 0, 1, "video", 78.0, 0.99, 7.0, 6.0, 0.25, 0.02, 0.09, 29.0, fps=60.0),
+            _make_rec("inter/1_m", "inter4k", "1.mp4", 0, 2, "video", 82.0, 0.99, 17.0, 14.5, 0.36, 0.04, 0.15, 25.0, fps=60.0),
+            _make_rec("inter/2_h", "inter4k", "2.mp4", 0, 2, "video", 84.0, 0.99, 34.0, 28.0, 0.48, 0.05, 0.20, 21.5, fps=60.0),
+            _make_rec("inter/2_x", "inter4k", "2.mp4", 0, 4, "video", 86.0, 0.99, 58.0, 42.0, 0.58, 0.06, 0.22, 19.0, fps=60.0),
+        ]
+        bvi_recs = [
+            _make_rec("bvi/1_m", "bvi_hfr", "bvi_01.mp4", 0, 1, "video", 70.0, 0.99, 16.0, 13.0, 0.38, 0.04, 0.16, 25.0, fps=120.0),
+            _make_rec("bvi/1_h", "bvi_hfr", "bvi_01.mp4", 0, 2, "video", 72.0, 0.99, 32.0, 27.0, 0.50, 0.05, 0.20, 21.0, fps=120.0),
+            _make_rec("bvi/2_x", "bvi_hfr", "bvi_02.mp4", 0, 4, "video", 74.0, 0.99, 54.0, 40.0, 0.60, 0.06, 0.22, 18.5, fps=120.0),
+        ]
+        # Mimic x4k1000fps_train: softer crop, stride=1 only, low nonlin & fg_res -> markedly lower Q_VFI
+        xtrain_recs = [
+            _make_rec("x4k/s1", "x4k1000fps_train", "002/occ008.320", 0, 1, "frame_dir", 44.0, 0.98, 16.0, 4.0, 0.09, 0.006, 0.04, 31.5, fps=1000.0),
+            _make_rec("x4k/s2", "x4k1000fps_train", "003/occ009.640", 0, 1, "frame_dir", 47.0, 0.98, 26.0, 6.0, 0.11, 0.008, 0.05, 30.5, fps=1000.0),
+        ]
+        # Dataset without mounted media root: must still compare metrics cleanly and skip sample strips gracefully
+        unmounted_recs = [
+            _make_rec("unm/1", "unmounted_hfr", "missing.mp4", 0, 1, "video", 68.0, 0.97, 25.0, 18.0, 0.35, 0.03, 0.12, 24.0, fps=120.0),
+        ]
+
+        ref_path = os.path.join(ref_dir, "curated_main_100k.jsonl")
+        save_window_records_jsonl(ref_recs, ref_path)
+        save_window_records_jsonl(inter_recs, os.path.join(ext_dir, "inter4k_scores.jsonl"))
+        save_window_records_jsonl(bvi_recs, os.path.join(ext_dir, "bvi_hfr_scores.jsonl"))
+        save_window_records_jsonl(xtrain_recs, os.path.join(ext_dir, "x4k1000fps_train_scores.jsonl"))
+        save_window_records_jsonl(unmounted_recs, os.path.join(ext_dir, "unmounted_hfr_scores.jsonl"))
+
+        multi_base = f"openvidhd={ov_root},inter4k={inter_root},bvi_hfr={bvi_root},x4k1000fps_train={xtrain_root}"
+        cmd = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "compare_datasets_viz.py"),
+            "--reference_jsonl", ref_path,
+            "--reference_name", "main_100k",
+            "--external_scores_dir", ext_dir,
+            "--videos_dir", multi_base,
+            "--openvid_basename_index", ov_idx_path,
+            "--output_dir", out_dir,
+            "--samples_per_dataset", "4",
+            "--showcase_per_dataset", "2",
+            "--export_preview_videos",
+        ]
+        subprocess.run(cmd, check=True)
+
+        expected_files = (
+            "01_overview_buckets_strides.svg",
+            "02_metric_boxplots_vs_main100k.svg",
+            "03_qvfi_decomposition_and_heatmap.svg",
+            "04_motion_physics_and_strides.svg",
+            "05_cross_dataset_showcase.png",
+            "comparison_diagnostics.json",
+            "comparison_summary.md",
+            "dataset_comparison_report.html",
+            os.path.join("samples", "main_100k_samples.png"),
+            os.path.join("samples", "inter4k_samples.png"),
+            os.path.join("samples", "bvi_hfr_samples.png"),
+            os.path.join("samples", "x4k1000fps_train_samples.png"),
+            os.path.join("samples", "inter4k_preview_2x2.mp4"),
+            os.path.join("samples", "x4k1000fps_train_preview_2x2.mp4"),
+        )
+        for rel_f in expected_files:
+            fp = os.path.join(out_dir, rel_f)
+            assert os.path.isfile(fp) and os.path.getsize(fp) > 0, f"Missing or empty comparison output: {fp}"
+
+        # Unmounted dataset must NOT cross-read another root
+        assert not os.path.exists(os.path.join(out_dir, "samples", "unmounted_hfr_samples.png"))
+
+        with open(os.path.join(out_dir, "comparison_diagnostics.json"), "r", encoding="utf-8") as df:
+            diag = json.load(df)
+        assert diag["reference_name"] == "main_100k"
+        assert diag["pooled_name"] == "hfr_all"
+        assert diag["cohorts"]["hfr_all"]["num_windows"] == len(inter_recs) + len(bvi_recs) + len(xtrain_recs) + len(unmounted_recs)
+        alert_codes = {a["code"] for a in diag["alerts"]}
+        assert "low_qvfi_x4k1000fps_train" in alert_codes, f"Expected low-Q alert for x4k1000fps_train, got {alert_codes}"
+        assert "hfr_sharpness_advantage" in alert_codes, f"Expected sharpness advantage alert, got {alert_codes}"
+
+        with open(os.path.join(out_dir, "dataset_comparison_report.html"), "r", encoding="utf-8") as hf:
+            html_txt = hf.read()
+        assert html_txt.count("<svg") >= 4
+        assert "data:image/png;base64," in html_txt
+        for token in ("main_100k", "inter4k", "bvi_hfr", "x4k1000fps_train", "hfr_all"):
+            assert token in html_txt, f"Missing `{token}` in HTML report"
+
+        with open(os.path.join(out_dir, "comparison_summary.md"), "r", encoding="utf-8") as mf:
+            md_txt = mf.read()
+        assert "Exact `Q_VFI` Weighted Component Decomposition" in md_txt
+        assert "x4k1000fps_train" in md_txt
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
@@ -1757,4 +1957,5 @@ if __name__ == "__main__":
     test_window_level_dhash_dedup_in_long_video()
     test_codex_hfr_remediation_and_multigpu_ingest()
     test_bvi_hfr_and_bvi_vfi_prep_dedup_and_ingest()
+    test_compare_datasets_viz()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

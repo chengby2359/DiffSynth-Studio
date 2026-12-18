@@ -103,7 +103,7 @@
 STAGE=prep_inter4k bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 STAGE=prep_bvi bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 
-# Step 2) 一键执行：8 卡打分入库 (ingest) -> 合并 OpenVidHD 生成 manifests_with_hfr (merge) -> 10 秒 DataLoader 冒烟 (smoke)
+# Step 2) 一键执行：8 卡打分入库 (ingest) -> HFR 样例可视化与 main_100k 指标对比 (compare) -> 合并 OpenVidHD 生成 manifests_with_hfr (merge) -> 10 秒 DataLoader 冒烟 (smoke)
 # 注：只会处理本地已存在的 HFR 子目录，缺哪个库会自动提示跳过；若先下好了其中两三个库也能直接跑
 OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
 OPENVID_SCORES=./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl \
@@ -113,6 +113,18 @@ bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 
 > **分阶段/部分库运行示例**：
 > - 只先跑某几个已下载好的库：`DATASETS="inter4k,adobe240fps" STAGE=ingest bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh`
+> - **单独生成每组 HFR 样例可视化 + 与 `main_100k` 的 6D 指标可视化对比**（`< 30s`，产出单文件交互式 HTML 报告、4 张矢量 SVG 图表、跨库同屏对照图、分库分层采样图集及 2×2 动态 MP4 预览）：
+>   ```bash
+>   MAIN_100K_JSONL=./outputs/vfi_curation/manifests/curated_main_100k.jsonl \
+>   OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
+>   STAGE=compare bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+>   ```
+>   产物默认输出至 `./outputs/vfi_curation/hfr_vs_main100k_viz/`：
+>   - `dataset_comparison_report.html`（单文件自包含报告，含所有 SVG 与 Base64 样例图集，可直接下载到本地浏览器打开）；
+>   - `01_overview_buckets_strides.svg` / `02_metric_boxplots_vs_main100k.svg` / `03_qvfi_decomposition_and_heatmap.svg` / `04_motion_physics_and_strides.svg`；
+>   - `05_cross_dataset_showcase.png`（全库代表样例同屏横比）与 `samples/<dataset>_samples.png` + `samples/<dataset>_preview_2x2.mp4`；
+>   - `comparison_summary.md` & `comparison_diagnostics.json`。
+>   （若暂不导出 MP4 可加 `COMPARE_EXPORT_VIDEOS=0`；若想调整每库样例数可设 `COMPARE_SAMPLES_PER_DATASET=12`。）
 > - 仅重跑 Stage-3 合并与 HTML 可视化（`< 15s`，零视频重解码）：
 >   ```bash
 >   OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \

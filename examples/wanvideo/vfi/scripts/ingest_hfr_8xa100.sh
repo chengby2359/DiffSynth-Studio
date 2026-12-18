@@ -19,9 +19,10 @@ set -euo pipefail
 #   - STAGE=prep_bvi     : Stream-transcode BVI-HFR (.yuv zip/dir) & BVI-VFI (GT .mp4 zip/dir)
 #                          -> 1080p 120fps CRF15 short-GOP MP4 (dedups BVI-VFI vs BVI-HFR)
 #   - STAGE=ingest       : 8-GPU lock-free sharded SEA-RAFT scoring + resume
+#   - STAGE=compare      : Per-dataset visual sample galleries + 6D metric visual comparison vs main_100k
 #   - STAGE=merge        : Merge OpenVidHD + external HFR JSONLs -> manifests_with_hfr/
 #   - STAGE=smoke        : 10s OpenVidHDVFIDataset multi-source 5B DataLoader verification
-#   - STAGE=all          : Run ingest -> merge -> smoke (run prep_inter4k/prep_bvi beforehand)
+#   - STAGE=all          : Run ingest -> compare -> merge -> smoke (run prep_inter4k/prep_bvi beforehand)
 # ======================================================================================
 
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
@@ -30,7 +31,7 @@ if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
 
-STAGE="${STAGE:-all}"  # prep_inter4k | prep_bvi | ingest | merge | smoke | all
+STAGE="${STAGE:-all}"  # prep_inter4k | prep_bvi | ingest | compare | merge | smoke | all
 NUM_GPUS="${NUM_GPUS:-8}"
 MASTER_PORT="${MASTER_PORT:-}"
 RESUME="${RESUME:-1}"
@@ -66,6 +67,7 @@ BVI_FFMPEG_THREADS="${BVI_FFMPEG_THREADS:-4}"
 
 OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-./data/OpenVidHD/videos}"
 OPENVID_SCORES="${OPENVID_SCORES:-./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl}"
+MAIN_100K_JSONL="${MAIN_100K_JSONL:-./outputs/vfi_curation/manifests/curated_main_100k.jsonl}"
 SYNTH_SCORES="${SYNTH_SCORES:-}"
 SYNTH_DIR="${SYNTH_DIR:-./outputs/vfi_curation/synth_parallax}"
 
@@ -75,6 +77,12 @@ EXT_SCORES_DIR="${EXT_SCORES_DIR:-./outputs/vfi_curation/external_scores}"
 BENCHMARK_DHASH_CACHE="${BENCHMARK_DHASH_CACHE:-${EXT_SCORES_DIR}/benchmark_dhash_cache.npz}"
 MANIFEST_OUT_DIR="${MANIFEST_OUT_DIR:-./outputs/vfi_curation/manifests_with_hfr}"
 VISUALS_OUT_DIR="${VISUALS_OUT_DIR:-./outputs/vfi_curation/visuals_with_hfr}"
+COMPARE_OUT_DIR="${COMPARE_OUT_DIR:-./outputs/vfi_curation/hfr_vs_main100k_viz}"
+COMPARE_DATASETS="${COMPARE_DATASETS:-}"
+COMPARE_SAMPLES_PER_DATASET="${COMPARE_SAMPLES_PER_DATASET:-8}"
+COMPARE_SHOWCASE_PER_DATASET="${COMPARE_SHOWCASE_PER_DATASET:-2}"
+COMPARE_EXPORT_VIDEOS="${COMPARE_EXPORT_VIDEOS:-1}"
+COMPARE_PREVIEW_FPS="${COMPARE_PREVIEW_FPS:-16}"
 
 # Comma-separated subset of datasets to ingest (defaults to all 6 target HFR corpora; missing dirs auto-skip)
 DATASETS="${DATASETS:-inter4k,x4k1000fps_train,sportsslomo,adobe240fps,bvi_hfr,bvi_vfi}"
@@ -343,6 +351,45 @@ run_merge() {
   fi
 }
 
+run_compare() {
+  if [[ ! -f "${MAIN_100K_JSONL}" ]]; then
+    echo "[Error] Reference main_100k manifest not found: ${MAIN_100K_JSONL}" >&2
+    echo "        Set MAIN_100K_JSONL=/path/to/curated_main_100k.jsonl and re-run." >&2
+    exit 1
+  fi
+
+  local multi_base
+  multi_base="$(build_multi_base_path)"
+  local cmp_args=(
+    --reference_jsonl "${MAIN_100K_JSONL}"
+    --reference_name "main_100k"
+    --output_dir "${COMPARE_OUT_DIR}"
+    --videos_dir "${multi_base}"
+    --samples_per_dataset "${COMPARE_SAMPLES_PER_DATASET}"
+    --showcase_per_dataset "${COMPARE_SHOWCASE_PER_DATASET}"
+    --preview_fps "${COMPARE_PREVIEW_FPS}"
+  )
+  if [[ -n "${COMPARE_DATASETS}" ]]; then
+    cmp_args+=(--datasets "${COMPARE_DATASETS}")
+  else
+    cmp_args+=(--external_scores_dir "${EXT_SCORES_DIR}")
+  fi
+  local ov_idx
+  ov_idx="$(dirname "${OPENVID_SCORES}")/_video_basename_index.json"
+  if [[ -f "${ov_idx}" ]]; then
+    cmp_args+=(--openvid_basename_index "${ov_idx}")
+  fi
+  if [[ "${COMPARE_EXPORT_VIDEOS}" == "1" ]]; then
+    cmp_args+=(--export_preview_videos)
+  fi
+
+  echo "[Compare] Generating per-dataset sample galleries & 6D metric comparisons vs main_100k -> '${COMPARE_OUT_DIR}'..."
+  python examples/wanvideo/vfi/data_curation/compare_datasets_viz.py "${cmp_args[@]}"
+
+  echo ""
+  cat "${COMPARE_OUT_DIR}/comparison_summary.md"
+}
+
 run_smoke() {
   local manifest="${1:-${MANIFEST_OUT_DIR}/curated_main_100k.jsonl}"
   if [[ ! -f "${manifest}" ]]; then
@@ -404,6 +451,9 @@ case "${STAGE}" in
   ingest)
     run_ingest
     ;;
+  compare|compare_hfr)
+    run_compare
+    ;;
   merge)
     run_merge
     ;;
@@ -412,11 +462,14 @@ case "${STAGE}" in
     ;;
   all)
     run_ingest
+    if [[ -f "${MAIN_100K_JSONL}" ]]; then
+      run_compare
+    fi
     run_merge
     run_smoke "${MANIFEST_OUT_DIR}/curated_main_100k.jsonl"
     ;;
   *)
-    echo "Unknown STAGE=${STAGE}. Choose from: prep_inter4k | prep_bvi | ingest | merge | smoke | all" >&2
+    echo "Unknown STAGE=${STAGE}. Choose from: prep_inter4k | prep_bvi | ingest | compare | merge | smoke | all" >&2
     exit 1
     ;;
 esac

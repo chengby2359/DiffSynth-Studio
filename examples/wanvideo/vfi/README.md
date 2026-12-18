@@ -274,6 +274,11 @@ OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
 OPENVID_SCORES=./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl \
 STAGE=all bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 
+# 单独生成每组外部 HFR 样例可视化（含 2x2 MP4）+ 与 `main_100k` 的 6D 指标可视化对比报告：
+MAIN_100K_JSONL=./outputs/vfi_curation/manifests/curated_main_100k.jsonl \
+OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
+STAGE=compare bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+
 # 也可手动单库 8 卡入库并合并多源分数表重生成三档预设 (<15s，无需重跑视频解码)：
 # torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/data_curation/ingest_external_datasets.py \
 #   --data_root /DATA/cby/data/vfi_hfr/inter4k_1080p_train --dataset_name inter4k \
