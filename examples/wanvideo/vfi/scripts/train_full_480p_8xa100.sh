@@ -60,6 +60,29 @@ LOG_TRAIN_STATS="${LOG_TRAIN_STATS:-0}"              # 1/true -> log CUDA-synced
 DATASET_NUM_WORKERS="${DATASET_NUM_WORKERS:-4}"
 EXCLUDE_VIDEOS_TXT="${EXCLUDE_VIDEOS_TXT:-}"
 CACHED_PROMPT_EMB_PATH="${CACHED_PROMPT_EMB_PATH:-}"
+RESUME_FROM_CHECKPOINT="${RESUME_FROM_CHECKPOINT:-}"
+
+# Stage-1 VFI Motion-Focused Loss & Optional Latent Temporal-Difference (all default off -> 100% native FlowMatchSFTLoss)
+VFI_LOSS_MODE="${VFI_LOSS_MODE:-standard}"                    # "standard" (default) or "vfi_motion"
+VFI_MOTION_WEIGHT_SOURCE="${VFI_MOTION_WEIGHT_SOURCE:-flow_pwc}" # "flow_pwc", "flow_sea_raft", "struct_residual", "ltd", "none"
+VFI_MOTION_ALPHA="${VFI_MOTION_ALPHA:-1.5}"
+VFI_MOTION_FLOW_FG_RATIO="${VFI_MOTION_FLOW_FG_RATIO:-}"
+VFI_MOTION_FLOW_OCC_WEIGHT="${VFI_MOTION_FLOW_OCC_WEIGHT:-}"
+VFI_MOTION_MEAN_NORM_MODE="${VFI_MOTION_MEAN_NORM_MODE:-}"
+VFI_LAMBDA_TEMP_LAT="${VFI_LAMBDA_TEMP_LAT:-0.0}"
+VFI_LAMBDA_TEMP_LAT_2ND="${VFI_LAMBDA_TEMP_LAT_2ND:-0.0}"
+METRIC_WEIGHTS_DIR="${METRIC_WEIGHTS_DIR:-}"
+SEA_RAFT_REPO_DIR="${SEA_RAFT_REPO_DIR:-}"
+SEA_RAFT_CKPT_PATH="${SEA_RAFT_CKPT_PATH:-}"
+SEA_RAFT_CFG="${SEA_RAFT_CFG:-}"
+SEA_RAFT_ITERS="${SEA_RAFT_ITERS:-}"
+
+# Reserved Phase-3 Training Timestep / Shift Interface (default empty/0 -> zero change vs native Wan shift=5.0 uniform)
+VFI_TRAIN_SIGMA_SHIFT="${VFI_TRAIN_SIGMA_SHIFT:-}"
+VFI_TIMESTEP_SAMPLING="${VFI_TIMESTEP_SAMPLING:-}"
+VFI_LOGIT_NORMAL_MEAN="${VFI_LOGIT_NORMAL_MEAN:-}"
+VFI_LOGIT_NORMAL_STD="${VFI_LOGIT_NORMAL_STD:-}"
+VFI_DISABLE_BELL_WEIGHT="${VFI_DISABLE_BELL_WEIGHT:-0}"
 
 # Guardrail: when MAX_TRAIN_STEPS is set and NUM_EPOCHS is not explicitly provided,
 # default NUM_EPOCHS=20 so smaller curated manifests (e.g. ablation_50k) are never truncated at 1 epoch.
@@ -98,6 +121,57 @@ if [[ -n "${EXCLUDE_VIDEOS_TXT}" && -f "${EXCLUDE_VIDEOS_TXT}" ]]; then
 fi
 if [[ -n "${CACHED_PROMPT_EMB_PATH}" ]]; then
   VFI_EXTRA_ARGS+=(--cached_prompt_emb_path "${CACHED_PROMPT_EMB_PATH}")
+fi
+if [[ -n "${RESUME_FROM_CHECKPOINT}" ]]; then
+  VFI_EXTRA_ARGS+=(--resume_from_checkpoint "${RESUME_FROM_CHECKPOINT}")
+fi
+if [[ "${VFI_LOSS_MODE}" != "standard" ]]; then
+  VFI_EXTRA_ARGS+=(
+    --vfi_loss_mode "${VFI_LOSS_MODE}"
+    --vfi_motion_weight_source "${VFI_MOTION_WEIGHT_SOURCE}"
+    --vfi_motion_alpha "${VFI_MOTION_ALPHA}"
+    --vfi_lambda_temp_lat "${VFI_LAMBDA_TEMP_LAT}"
+    --vfi_lambda_temp_lat_2nd "${VFI_LAMBDA_TEMP_LAT_2ND}"
+  )
+fi
+if [[ -n "${VFI_MOTION_FLOW_FG_RATIO}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_motion_flow_fg_ratio "${VFI_MOTION_FLOW_FG_RATIO}")
+fi
+if [[ -n "${VFI_MOTION_FLOW_OCC_WEIGHT}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_motion_flow_occ_weight "${VFI_MOTION_FLOW_OCC_WEIGHT}")
+fi
+if [[ -n "${VFI_MOTION_MEAN_NORM_MODE}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_motion_mean_norm_mode "${VFI_MOTION_MEAN_NORM_MODE}")
+fi
+if [[ -n "${METRIC_WEIGHTS_DIR}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_metric_weights_dir "${METRIC_WEIGHTS_DIR}")
+fi
+if [[ -n "${SEA_RAFT_REPO_DIR}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_sea_raft_repo_dir "${SEA_RAFT_REPO_DIR}")
+fi
+if [[ -n "${SEA_RAFT_CKPT_PATH}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_sea_raft_ckpt_path "${SEA_RAFT_CKPT_PATH}")
+fi
+if [[ -n "${SEA_RAFT_CFG}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_sea_raft_cfg "${SEA_RAFT_CFG}")
+fi
+if [[ -n "${SEA_RAFT_ITERS}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_sea_raft_iters "${SEA_RAFT_ITERS}")
+fi
+if [[ -n "${VFI_TRAIN_SIGMA_SHIFT}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_train_sigma_shift "${VFI_TRAIN_SIGMA_SHIFT}")
+fi
+if [[ -n "${VFI_TIMESTEP_SAMPLING}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_timestep_sampling "${VFI_TIMESTEP_SAMPLING}")
+fi
+if [[ -n "${VFI_LOGIT_NORMAL_MEAN}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_logit_normal_mean "${VFI_LOGIT_NORMAL_MEAN}")
+fi
+if [[ -n "${VFI_LOGIT_NORMAL_STD}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_logit_normal_std "${VFI_LOGIT_NORMAL_STD}")
+fi
+if [[ "${VFI_DISABLE_BELL_WEIGHT}" == "1" || "${VFI_DISABLE_BELL_WEIGHT,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_disable_bell_weight)
 fi
 
 accelerate launch --config_file "${ACCELERATE_CONFIG}" \

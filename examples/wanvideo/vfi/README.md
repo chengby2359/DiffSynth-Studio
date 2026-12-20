@@ -138,6 +138,42 @@ OUTPUT_PATH=./models/train/Wan2.1-VFI-1.3B_480p_lora \
 bash examples/wanvideo/vfi/scripts/train_lora_480p_8xa100.sh
 ```
 
+### 方式 C：复杂快速运动阶段一运动聚焦损失与严格单因素消融（`run_loss_ablation_8xa100.sh`）
+- 全部逻辑收口在 `examples/wanvideo/vfi/vfi_loss.py`（默认 `--vfi_loss_mode standard` 与原生 `FlowMatchSFTLoss` 100% 兼容、零推理开销、`vfi_model_config.json` 不变）。
+- `run_loss_ablation_8xa100.sh` 严格锁定原生 Wan `shift=5.0` 均匀时间步分布与 `TRAIN_SEED=42`，支持 `MODE=posttrain`（从 `RESUME_CKPT` 续训 1,000 updates 快速裁决）与 `MODE=scratch`（从基模 3,125 updates 对比），并将分项统计（`loss/fm`、`loss/temp_lat`、`stats/sigma`、`stats/motion_w_p95`、`stats/motion_w_max`、`stats/motion_top5_ratio`）同步写入 TensorBoard、`loss.csv` 与 `train_stats_summary.json`。
+
+```bash
+# 1) 10-update 冒烟体检：核对 flow_pwc 真实单步耗时增量 (<3%)、显存与运动权重分布
+STAGE=smoke \
+MODE=posttrain \
+RESUME_CKPT=./models/train/vfi_sel_5b_main100k_lr1e5/framewise_token/step-12500.safetensors \
+VIDEOS_DIR=/path/to/OpenVidHD/videos \
+CURATED_MANIFEST=./outputs/vfi_curation/manifests/curated_main_100k.jsonl \
+METRIC_WEIGHTS_DIR=./vfi_metric_weights \
+bash examples/wanvideo/vfi/scripts/run_loss_ablation_8xa100.sh
+
+# 2) 核心三组单因素消融 (P1-0 ctrl_std -> P1-1a flow_pwc alpha=1.5 -> P1-2 temp_lat=0.15)
+#    自动评测 DAVIS-480p + SNU-FILM Hard/Extreme + X-Test 4x
+STAGE=p1_core \
+MODE=posttrain \
+RESUME_CKPT=./models/train/vfi_sel_5b_main100k_lr1e5/framewise_token/step-12500.safetensors \
+VIDEOS_DIR=/path/to/OpenVidHD/videos \
+CURATED_MANIFEST=./outputs/vfi_curation/manifests/curated_main_100k.jsonl \
+METRIC_WEIGHTS_DIR=./vfi_metric_weights \
+MANIFEST_JSON=./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+CROSS_MANIFEST_JSON=./outputs/vfi_manifests/snu_film_split_hard_2x.json \
+EXTRA_CROSS_MANIFESTS="./outputs/vfi_manifests/snu_film_split_extreme_2x.json,./outputs/vfi_manifests/xtest_33f_4x.json" \
+bash examples/wanvideo/vfi/scripts/run_loss_ablation_8xa100.sh
+
+# 3) 按需扩展对照 (P1-1b struct_residual / P1-1c ltd / P1-3 flow_pwc+temp_lat)
+STAGE=p1_ext MODE=posttrain RESUME_CKPT=... bash examples/wanvideo/vfi/scripts/run_loss_ablation_8xa100.sh
+
+# 4) 单独使用 train_full_480p_8xa100.sh 透传运动聚焦损失（或独立 Phase-3 时间步/shift 消融）：
+#    VFI_LOSS_MODE=vfi_motion VFI_MOTION_WEIGHT_SOURCE=flow_pwc VFI_MOTION_ALPHA=1.5 VFI_LAMBDA_TEMP_LAT=0.0
+#    预留 Phase-3 时间步接口（默认留空/0，请勿与 Phase-1 损失消融混用）：
+#    VFI_TRAIN_SIGMA_SHIFT=3.0 | VFI_TIMESTEP_SAMPLING=logit_normal VFI_DISABLE_BELL_WEIGHT=1
+```
+
 ---
 
 ## 3. 480p 推理与定量评测（支持单视频 / 文件夹 8 卡并行）

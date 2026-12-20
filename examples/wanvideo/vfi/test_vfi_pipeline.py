@@ -3281,6 +3281,728 @@ def test_framewise_token_asymmetric_kv_cache():
     print("  -> Passed!")
 
 
+def test_vfi_motion_weight_physical_robustness():
+    print("[Test 15] Verifying motion weight physical robustness (static noise, brightness flicker, affine camera stripping, 2% small fast target & top-5% window selection)...")
+    from vfi_loss import (
+        build_vfi_motion_weights,
+        compute_flow_motion_map_from_bidirectional_flows,
+        compute_ltd_latent_motion_map,
+        compute_struct_residual_motion_map,
+        select_top_tail_motion_window,
+    )
+
+    torch.manual_seed(2026)
+    b, f_len, h_px, w_px = 1, 17, 128, 128
+    t_lat, h_lat, w_lat = 5, 8, 8
+    alpha = 1.5
+
+    # ------------------------------------------------------------------
+    # (a) Static noisy video: all 3 sources stay near uniform W ≈ 1.0
+    # ------------------------------------------------------------------
+    yy = torch.linspace(-1.0, 1.0, h_px).view(1, 1, 1, h_px, 1)
+    xx = torch.linspace(-1.0, 1.0, w_px).view(1, 1, 1, 1, w_px)
+    base_pattern = 0.5 * torch.sin(4.0 * xx) * torch.cos(4.0 * yy)  # (1, 1, 1, H, W)
+    static_noisy = (base_pattern.expand(b, 3, f_len, h_px, w_px) + 0.015 * torch.randn(b, 3, f_len, h_px, w_px)).clamp(-1.0, 1.0)
+
+    # Flow proxy with tiny estimation noise (~0.15 px on 128x128)
+    tiny_f_fwd = 0.15 * torch.randn(4, 2, h_px, w_px)
+    tiny_f_bwd = -tiny_f_fwd + 0.05 * torch.randn(4, 2, h_px, w_px)
+    zero_occ = torch.zeros(4, 1, h_px, w_px)
+    m_flow_static = compute_flow_motion_map_from_bidirectional_flows(
+        tiny_f_fwd, tiny_f_bwd, zero_occ, zero_occ,
+        batch_size=1, num_intervals=4, target_latent_t=t_lat, target_hw=(h_lat, w_lat), vfi_stride=4,
+    )
+    w_flow_static, _, st_flow_static = build_vfi_motion_weights(m_flow_static, alpha=alpha)
+    assert float(w_flow_static.min()) >= 0.95 and float(w_flow_static.max()) <= 1.15, (
+        f"Static noisy flow weights drifted from 1.0: min={w_flow_static.min()}, max={w_flow_static.max()}"
+    )
+    assert float(st_flow_static["motion_top5_ratio"]) <= 1.12
+
+    m_struct_static = compute_struct_residual_motion_map(
+        static_noisy, target_latent_t=t_lat, target_hw=(h_lat, w_lat), vfi_stride=4
+    )
+    w_struct_static, _, st_struct_static = build_vfi_motion_weights(m_struct_static, alpha=alpha)
+    assert float(w_struct_static.min()) >= 0.95 and float(w_struct_static.max()) <= 1.15, (
+        f"Static noisy struct_residual weights drifted from 1.0: min={w_struct_static.min()}, max={w_struct_static.max()}"
+    )
+    assert float(st_struct_static["motion_top5_ratio"]) <= 1.12
+
+    z_static = torch.randn(1, 48, 1, h_lat, w_lat).expand(1, 48, t_lat, h_lat, w_lat).clone()
+    z_static = z_static + 0.015 * torch.randn_like(z_static)
+    m_ltd_static = compute_ltd_latent_motion_map(z_static)
+    w_ltd_static, _, st_ltd_static = build_vfi_motion_weights(m_ltd_static, alpha=alpha)
+    assert float(w_ltd_static.min()) >= 0.95 and float(w_ltd_static.max()) <= 1.15, (
+        f"Static noisy LTD weights drifted from 1.0: min={w_ltd_static.min()}, max={w_ltd_static.max()}"
+    )
+    assert float(st_ltd_static["motion_top5_ratio"]) <= 1.12
+
+    # ------------------------------------------------------------------
+    # (b) Global brightness-flickering static video: struct_residual immune vs naive raw RGB diff
+    # ------------------------------------------------------------------
+    base_clean = (0.35 * torch.sin(5.0 * xx) * torch.cos(5.0 * yy)).expand(b, 3, f_len, h_px, w_px).clone()
+    flicker_deltas = torch.tensor(
+        [0.0, 0.25, -0.25, 0.20, -0.15, 0.25, -0.22, 0.18, 0.0, -0.25, 0.25, -0.20, 0.15, -0.25, 0.22, -0.18, 0.0],
+        dtype=torch.float32,
+    ).view(1, 1, f_len, 1, 1)
+    flicker_vid = (base_clean + flicker_deltas).clamp(-1.0, 1.0)
+    # Confirm no pixel clipped so additive shift is exact
+    assert float((base_clean + flicker_deltas).abs().max()) < 0.99
+
+    naive_lin = pre_interpolate_vfi_pixel(flicker_vid[:, :, ::4], vfi_stride=4, mode="linear")
+    naive_rgb_err = float((flicker_vid - naive_lin).abs().mean())
+    assert naive_rgb_err > 0.10, f"Expected naive RGB residual to be strongly fooled by flicker, got {naive_rgb_err}"
+
+    m_struct_flicker = compute_struct_residual_motion_map(
+        flicker_vid, target_latent_t=t_lat, target_hw=(h_lat, w_lat), vfi_stride=4
+    )
+    w_struct_flicker, _, _ = build_vfi_motion_weights(m_struct_flicker, alpha=alpha)
+    assert float(m_struct_flicker.max()) < 1e-4, (
+        f"`struct_residual` falsely triggered on global brightness flicker: max={m_struct_flicker.max()}"
+    )
+    assert float((w_struct_flicker - 1.0).abs().max()) < 1e-3
+
+    # ------------------------------------------------------------------
+    # (c) Rigid camera pan + localized fast foreground object: affine stripping boosts FG over BG
+    # ------------------------------------------------------------------
+    cam_flow_fwd = torch.zeros(4, 2, h_px, w_px)
+    cam_flow_fwd[:, 0] = 6.0   # uniform horizontal pan
+    cam_flow_fwd[:, 1] = 2.0   # uniform vertical tilt
+    # Fast foreground object in latent region [2:4, 2:4] -> pixels [32:64, 32:64]
+    cam_flow_fwd[:, 0, 32:64, 32:64] = 26.0
+    cam_flow_fwd[:, 1, 32:64, 32:64] = -10.0
+    cam_flow_bwd = -cam_flow_fwd
+
+    m_stripped = compute_flow_motion_map_from_bidirectional_flows(
+        cam_flow_fwd, cam_flow_bwd, zero_occ, zero_occ,
+        batch_size=1, num_intervals=4, target_latent_t=t_lat, target_hw=(h_lat, w_lat),
+        vfi_stride=4, fg_ratio=0.7, occ_weight=0.0,
+    )
+    w_stripped, _, _ = build_vfi_motion_weights(m_stripped, alpha=alpha, dilate_kernel=1)
+    fg_w = float(w_stripped[0, 0, 1:, 2:4, 2:4].mean())
+    bg_w = float(w_stripped[0, 0, 1:, 6:8, 6:8].mean())
+    assert fg_w > bg_w * 1.5 and fg_w > 1.5, (
+        f"Affine camera stripping failed to separate fast FG from panning BG: fg_w={fg_w:.3f}, bg_w={bg_w:.3f}"
+    )
+
+    m_nostrip = compute_flow_motion_map_from_bidirectional_flows(
+        cam_flow_fwd, cam_flow_bwd, zero_occ, zero_occ,
+        batch_size=1, num_intervals=4, target_latent_t=t_lat, target_hw=(h_lat, w_lat),
+        vfi_stride=4, fg_ratio=0.0, occ_weight=0.0,
+    )
+    w_nostrip, _, _ = build_vfi_motion_weights(m_nostrip, alpha=alpha, dilate_kernel=1)
+    fg_bg_ratio_stripped = fg_w / max(bg_w, 1e-6)
+    fg_bg_ratio_nostrip = float(w_nostrip[0, 0, 1:, 2:4, 2:4].mean()) / max(
+        float(w_nostrip[0, 0, 1:, 6:8, 6:8].mean()), 1e-6
+    )
+    assert fg_bg_ratio_stripped > fg_bg_ratio_nostrip * 1.25, (
+        f"Expected affine camera stripping to improve FG/BG contrast: stripped={fg_bg_ratio_stripped:.3f} vs raw={fg_bg_ratio_nostrip:.3f}"
+    )
+
+    # ------------------------------------------------------------------
+    # (d1) 2%-area high-speed small target on static background (18x18 px on 128x128 = 1.98% area):
+    #      physical scale normalization keeps start/midpoint/end weight near full (1 + alpha) = 2.5
+    # ------------------------------------------------------------------
+    small_static_fwd = torch.zeros(4, 2, h_px, w_px)
+    small_static_bwd = torch.zeros(4, 2, h_px, w_px)
+    # Start box [48:66, 16:34] (latent row 3, col 1) -> End box [48:66, 80:98] (latent row 3, col 5)
+    # Midpoint trajectory passes through latent row 3, cols 2, 3, 4!
+    small_static_fwd[2, 0, 48:66, 16:34] = 64.0
+    small_static_bwd[2, 0, 48:66, 80:98] = -64.0
+
+    m_small_pure = compute_flow_motion_map_from_bidirectional_flows(
+        small_static_fwd, small_static_bwd, zero_occ, zero_occ,
+        batch_size=1, num_intervals=4, target_latent_t=t_lat, target_hw=(h_lat, w_lat),
+        vfi_stride=4, fg_ratio=0.7, occ_weight=0.0,
+    )
+    w_small_pure, _, _ = build_vfi_motion_weights(m_small_pure, alpha=alpha, dilate_kernel=1)
+    w_start = float(w_small_pure[0, 0, 3, 3, 1])
+    w_mid = float(w_small_pure[0, 0, 3, 3, 3])
+    w_end = float(w_small_pure[0, 0, 3, 3, 5])
+    w_bg_t3 = float(w_small_pure[0, 0, 3, 0, 0])
+    assert w_start >= 2.25 and w_end >= 2.25, (
+        f"2% small fast target lost weight on static bg (expected >=2.25): start={w_start:.3f}, end={w_end:.3f}"
+    )
+    assert w_mid >= 2.25, (
+        f"Intermediate trajectory splatting missed midpoint cell (expected >=2.25): mid={w_mid:.3f}"
+    )
+    assert w_mid > w_bg_t3 * 2.2, f"Midpoint {w_mid:.3f} should strongly exceed static bg {w_bg_t3:.3f}"
+
+    # ------------------------------------------------------------------
+    # (d2) Window selection under competing full-frame wobble: global mean fails, top-5% tail picks slot 3
+    # ------------------------------------------------------------------
+    small_wob_fwd = small_static_fwd.clone()
+    small_wob_bwd = small_static_bwd.clone()
+    for k_wob in (0, 1, 3):
+        small_wob_fwd[k_wob, 0] = 5.0
+        small_wob_bwd[k_wob, 0] = -5.0
+    m_small_wob = compute_flow_motion_map_from_bidirectional_flows(
+        small_wob_fwd, small_wob_bwd, zero_occ, zero_occ,
+        batch_size=1, num_intervals=4, target_latent_t=t_lat, target_hw=(h_lat, w_lat),
+        vfi_stride=4, fg_ratio=0.7, occ_weight=0.0,
+    )
+    _, m_small_eff, _ = build_vfi_motion_weights(m_small_wob, alpha=alpha, dilate_kernel=1)
+
+    global_slot_means = m_small_eff[0, 0, 1:].mean(dim=(-2, -1))  # slots 1..4
+    best_global_slot = int(torch.argmax(global_slot_means).item()) + 1
+    assert best_global_slot != 3, (
+        f"Synthetic scene design check: expected global mean to be fooled by full-frame wobble, got slot {best_global_slot} (means={global_slot_means.tolist()})"
+    )
+    best_tail_starts, _ = select_top_tail_motion_window(m_small_eff, window_chunks=1, tail_frac=0.05, min_start=1)
+    assert int(best_tail_starts[0].item()) == 3, (
+        f"Top-5% tail window selector failed to pick small-target slot 3, got {int(best_tail_starts[0].item())}"
+    )
+    print("  -> Passed!")
+
+
+def test_vfi_stage1_loss_modes_backward_and_cache_failfast():
+    print("[Test 16] Verifying Stage-1 loss parity, flow_pwc/struct_residual/ltd backward (framewise 100ch & framewise_token 48ch), frozen flow export isolation, temp_lat semantics, and .pth cache Fail-Fast...")
+    from types import SimpleNamespace
+    from diffsynth.diffusion import FlowMatchScheduler
+    from train_vfi import WanVFITrainingModule
+    from vfi_loss import VFILossConfig, VFILossEngine
+
+    class _TinyVAE48(torch.nn.Module):
+        z_dim = 48
+        upsampling_factor = 16
+        model = SimpleNamespace(z_dim=48, clear_cache=lambda: None)
+
+        def encode(self, x, device, tiled=False, tile_size=None, tile_stride=None):
+            b, _, f, h, w = x.shape
+            t_l = (f - 1) // 4 + 1
+            h_l, w_l = h // 16, w // 16
+            x_sub = x[:, :, ::4]  # (B, 3, t_l, H, W)
+            pooled = torch.nn.functional.adaptive_avg_pool2d(
+                x_sub.permute(0, 2, 1, 3, 4).reshape(b * t_l, 3, h, w), (h_l, w_l)
+            ).reshape(b, t_l, 3, h_l, w_l).permute(0, 2, 1, 3, 4)
+            return pooled.repeat(1, 16, 1, 1, 1).to(device=device)
+
+        def single_encode(self, x, device):
+            h_l, w_l = x.shape[3] // 16, x.shape[4] // 16
+            pooled = torch.nn.functional.adaptive_avg_pool2d(x[:, :, 0], (h_l, w_l))
+            return pooled.repeat(1, 16, 1, 1).unsqueeze(2).to(device=device)
+
+    def _make_stub_training_module(cond_mode: str, loss_cfg: VFILossConfig):
+        dit = _make_mini_wan_dit(
+            in_dim=48,
+            out_dim=48,
+            seperated_timestep=(cond_mode == "framewise_token"),
+            fuse_vae_embedding_in_latents=False,
+            require_vae_embedding=False,
+        )
+        use_mask = (cond_mode != "framewise_token")
+        in_dim = compute_vfi_in_dim(base_in_dim=48, use_mask=use_mask, vfi_cond_mode=cond_mode)
+        expand_wan_dit_for_vfi(dit, in_dim=in_dim, base_in_dim=48, vfi_cond_mode=cond_mode)
+        dit.train()
+        dit.requires_grad_(True)
+
+        pipe = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+        pipe.dit = dit
+        pipe.vae = _TinyVAE48()
+        pipe.vae.eval()
+        pipe.vae.requires_grad_(False)
+        pipe.scheduler = FlowMatchScheduler("Wan")
+        pipe.scheduler.set_timesteps(1000, training=True)
+        pipe.height_division_factor = 32
+        pipe.width_division_factor = 32
+        pipe.units = [u for u in pipe.units if u.__class__.__name__ != "WanVideoUnit_PromptEmbedder"]
+
+        mod = object.__new__(WanVFITrainingModule)
+        torch.nn.Module.__init__(mod)
+        mod.pipe = pipe
+        mod.task = "sft"
+        mod.vfi_stride = 4
+        mod.vfi_channel_order = "latent_first"
+        mod.vfi_cond_mode = cond_mode
+        mod.vfi_pre_interp_mode = "linear"
+        mod.vfi_use_mask = use_mask
+        mod.vfi_token_attn_mode = "bidirectional"
+        mod.vfi_base_in_dim = 48
+        mod.vfi_in_dim = in_dim
+        mod.use_fixed_prompt = True
+        mod.fixed_prompt = DEFAULT_VFI_FIXED_PROMPT
+        mod.cached_prompt_context = torch.randn(1, 4, 64)
+        mod.use_gradient_checkpointing = False
+        mod.use_gradient_checkpointing_offload = False
+        mod.extra_inputs = []
+        mod.fp8_models = None
+        mod.tiled = False
+        mod.tile_size = (30, 52)
+        mod.tile_stride = (15, 26)
+        mod.max_timestep_boundary = 1.0
+        mod.min_timestep_boundary = 0.0
+        mod.last_loss_components = None
+        mod.vfi_loss_config = loss_cfg
+        mod.vfi_loss_engine = VFILossEngine(loss_cfg) if loss_cfg.uses_custom_engine() else None
+
+        def _sft_fn(p, ish, ipo, ine):
+            if mod.vfi_loss_engine is None:
+                mod.last_loss_components = None
+                return FlowMatchSFTLoss(p, **ish, **ipo)
+            lv, lm = mod.vfi_loss_engine.compute_loss(p, ish, ipo, ine)
+            mod.last_loss_components = lm
+            return lv
+
+        mod.task_to_loss = {"sft": _sft_fn, "sft:train": _sft_fn}
+        return mod
+
+    # Build a synthetic moving-block 9-frame PIL video (64x64 -> 4x4 latent, T_lat=3)
+    gt_pil = []
+    for t in range(9):
+        arr = np.full((64, 64, 3), 30, dtype=np.uint8)
+        x0 = 4 + t * 5
+        arr[20:36, x0 : x0 + 16] = 220
+        gt_pil.append(Image.fromarray(arr))
+    sample = {"video": gt_pil, "vfi_video": gt_pil[::4]}
+
+    # ------------------------------------------------------------------
+    # (a) Exact numerical parity: `standard` FlowMatchSFTLoss vs VFILossEngine(standard)
+    # ------------------------------------------------------------------
+    mod_std = _make_stub_training_module("framewise_token", VFILossConfig(loss_mode="standard"))
+    engine_std = VFILossEngine(VFILossConfig(loss_mode="standard"))
+    inputs_std = mod_std.get_pipeline_inputs(sample)
+    for unit in mod_std.pipe.units:
+        inputs_std = mod_std.pipe.unit_runner(unit, mod_std.pipe, *inputs_std)
+
+    torch.manual_seed(777)
+    loss_ref = FlowMatchSFTLoss(mod_std.pipe, **inputs_std[0], **inputs_std[1])
+    torch.manual_seed(777)
+    loss_eng, metrics_std = engine_std.compute_loss(mod_std.pipe, inputs_std[0], inputs_std[1])
+    assert abs(float(loss_ref.item()) - float(loss_eng.item())) < 1e-6, (
+        f"`standard` mode mismatch vs FlowMatchSFTLoss: ref={loss_ref.item()} vs eng={loss_eng.item()}"
+    )
+    assert abs(float(metrics_std["motion_w_mean"].item()) - 1.0) < 1e-6
+
+    # ------------------------------------------------------------------
+    # (b) Forward + backward + optimizer update across all 3 motion sources x 2 cond modes
+    #     + verify frozen PWC-Net stays untouched & absent from trainable checkpoint export
+    # ------------------------------------------------------------------
+    for cond_mode in ("framewise", "framewise_token"):
+        for src in ("flow_pwc", "struct_residual", "ltd"):
+            cfg = VFILossConfig(
+                loss_mode="vfi_motion",
+                motion_weight_source=src,
+                motion_alpha=1.5,
+                motion_flow_proxy_size=(128, 128),
+                lambda_temp_lat=0.15 if src == "flow_pwc" else 0.0,
+                allow_random_flow_init_for_test=True,
+            )
+            mod = _make_stub_training_module(cond_mode, cfg)
+            dit_w_before = mod.pipe.dit.patch_embedding.weight.detach().clone()
+
+            pwc_before = None
+            if src == "flow_pwc":
+                pwc_model = mod.vfi_loss_engine.flow_estimator._scorer.model
+                pwc_before = {k: v.detach().clone() for k, v in pwc_model.state_dict().items()}
+                # Confirm PWC-Net is NOT registered in nn.Module parameter tree or state_dict
+                for pname, _ in mod.named_parameters():
+                    assert "pwc" not in pname.lower() and "flow" not in pname.lower() and "moduleextractor" not in pname.lower(), (
+                        f"Frozen flow parameter leaked into module.named_parameters(): {pname}"
+                    )
+                exported = mod.export_trainable_state_dict(mod.state_dict(), remove_prefix="pipe.dit.")
+                assert len(exported) > 0
+                for ek in exported:
+                    assert "pwc" not in ek.lower() and "moduleextractor" not in ek.lower(), (
+                        f"Frozen flow weight leaked into export_trainable_state_dict(): {ek}"
+                    )
+
+            opt = torch.optim.AdamW(mod.trainable_modules(), lr=1e-2)
+            opt.zero_grad()
+            loss_val = mod(sample)
+            assert torch.isfinite(loss_val) and float(loss_val.item()) > 0.0, (
+                f"Non-finite or zero loss for ({cond_mode}, {src}): {loss_val}"
+            )
+            assert mod.last_loss_components is not None
+            for mk in ("fm", "temp_lat", "sigma", "motion_w_mean", "motion_w_p95", "motion_w_max", "motion_top5_ratio"):
+                assert mk in mod.last_loss_components and torch.isfinite(mod.last_loss_components[mk]), (
+                    f"Missing or non-finite metric `{mk}` for ({cond_mode}, {src})"
+                )
+            loss_val.backward()
+            assert mod.pipe.dit.patch_embedding.weight.grad is not None
+            assert float(mod.pipe.dit.patch_embedding.weight.grad.abs().max()) > 0.0
+            opt.step()
+            assert float((mod.pipe.dit.patch_embedding.weight.detach() - dit_w_before).abs().max()) > 0.0, (
+                f"DiT patch_embedding did not update for ({cond_mode}, {src})"
+            )
+
+            if pwc_before is not None:
+                pwc_model = mod.vfi_loss_engine.flow_estimator._scorer.model
+                for p in pwc_model.parameters():
+                    assert not p.requires_grad and p.grad is None
+                for k, v_old in pwc_before.items():
+                    assert torch.equal(v_old, pwc_model.state_dict()[k]), (
+                        f"Frozen PWC-Net weight `{k}` mutated during training step!"
+                    )
+
+    # ------------------------------------------------------------------
+    # (c) Latent velocity temporal-difference semantics (`temp_lat` & `temp_lat_2nd`)
+    # ------------------------------------------------------------------
+    class _ControlledPipe:
+        def __init__(self, err_tensor):
+            self.device = "cpu"
+            self.torch_dtype = torch.float32
+            self.in_iteration_models = ()
+            self.scheduler = FlowMatchScheduler("Wan")
+            self.scheduler.set_timesteps(1000, training=True)
+            self._err = err_tensor
+
+        def model_fn(self, **kwargs):
+            # Recover exact training_target = (latents - (1 - sigma) * x0) / sigma - x0
+            ts = kwargs["timestep"]
+            tid = torch.argmin((self.scheduler.timesteps - ts.cpu()).abs())
+            sigma = self.scheduler.sigmas[tid]
+            x0 = kwargs["input_latents"]
+            xt = kwargs["latents"]
+            noise = (xt - (1.0 - sigma) * x0) / sigma.clamp(min=1e-6)
+            v_target = noise - x0
+            return v_target + self._err
+
+    x0_dummy = torch.randn(1, 16, 5, 4, 4)
+    eng_temp = VFILossEngine(
+        VFILossConfig(
+            loss_mode="vfi_motion",
+            motion_weight_source="none",
+            motion_alpha=0.0,
+            lambda_temp_lat=0.15,
+            lambda_temp_lat_2nd=0.05,
+        )
+    )
+    # Zero error -> zero temp_lat & zero temp_lat_2nd
+    torch.manual_seed(11)
+    l_zero, m_zero = eng_temp.compute_loss(
+        _ControlledPipe(torch.zeros_like(x0_dummy)),
+        {"input_latents": x0_dummy, "min_timestep_boundary": 0.1, "max_timestep_boundary": 0.9},
+        {},
+    )
+    assert float(l_zero.item()) < 1e-10 and float(m_zero["temp_lat"].item()) < 1e-10 and float(m_zero["temp_lat_2nd"].item()) < 1e-10
+
+    # Equal-magnitude correlated (+c, +c, +c, +c, +c) vs anti-correlated (+c, -c, +c, -c, +c) errors
+    base_e = torch.full((1, 16, 1, 4, 4), 0.5)
+    e_corr = base_e.expand(1, 16, 5, 4, 4).clone()
+    signs = torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0]).view(1, 1, 5, 1, 1)
+    e_anti = base_e * signs
+
+    torch.manual_seed(99)
+    l_corr, m_corr = eng_temp.compute_loss(
+        _ControlledPipe(e_corr),
+        {"input_latents": x0_dummy, "min_timestep_boundary": 0.1, "max_timestep_boundary": 0.9},
+        {},
+    )
+    torch.manual_seed(99)
+    l_anti, m_anti = eng_temp.compute_loss(
+        _ControlledPipe(e_anti),
+        {"input_latents": x0_dummy, "min_timestep_boundary": 0.1, "max_timestep_boundary": 0.9},
+        {},
+    )
+    assert abs(float(m_corr["fm"].item()) - float(m_anti["fm"].item())) < 1e-6, "Same MSE must give equal fm loss!"
+    assert float(m_corr["temp_lat"].item()) < 1e-10, f"Correlated error should yield 0 temp_lat, got {m_corr['temp_lat']}"
+    assert float(m_anti["temp_lat"].item()) > float(m_anti["fm"].item()), (
+        f"Anti-correlated error should incur strong temp_lat penalty: temp={m_anti['temp_lat']}, fm={m_anti['fm']}"
+    )
+    assert float(l_anti.item()) > float(l_corr.item())
+
+    # ------------------------------------------------------------------
+    # (d) `.pth` cache (`sft:train`) Fail-Fast for flow_pwc & struct_residual vs pass for ltd & none
+    # ------------------------------------------------------------------
+    cached_inputs_shared = {
+        "input_latents": torch.randn(1, 48, 3, 4, 4),
+        "vfi_cond_latents": torch.randn(1, 48, 3, 4, 4),
+        "vfi_cond_frame_indices": compute_vfi_cond_frame_indices(3, 3, 4),
+        "vfi_cond_mode": "framewise_token",
+        "vfi_stride": 4,
+        "vfi_use_mask": False,
+        "vfi_token_attn_mode": "bidirectional",
+        "y": None,
+        "cfg_scale": 1,
+        "use_gradient_checkpointing": False,
+        "use_gradient_checkpointing_offload": False,
+        "max_timestep_boundary": 1.0,
+        "min_timestep_boundary": 0.0,
+    }
+    cached_inputs_posi = {"context": torch.randn(1, 4, 64)}
+
+    for fail_src in ("flow_pwc", "struct_residual"):
+        mod_fail = _make_stub_training_module(
+            "framewise_token",
+            VFILossConfig(
+                loss_mode="vfi_motion",
+                motion_weight_source=fail_src,
+                motion_alpha=1.5,
+                allow_random_flow_init_for_test=True,
+            ),
+        )
+        mod_fail.task = "sft:train"
+        mod_fail.pipe.units = []
+        try:
+            mod_fail({}, inputs=(dict(cached_inputs_shared), dict(cached_inputs_posi), {}))
+            raise AssertionError(f"Expected ValueError for `{fail_src}` on `.pth` cache without `input_video`!")
+        except ValueError as err:
+            assert "input_video" in str(err) or "ltd" in str(err)
+
+    for ok_src, ok_alpha, ok_lt in (("ltd", 1.5, 0.0), ("none", 0.0, 0.15)):
+        mod_ok = _make_stub_training_module(
+            "framewise_token",
+            VFILossConfig(
+                loss_mode="vfi_motion",
+                motion_weight_source=ok_src,
+                motion_alpha=ok_alpha,
+                lambda_temp_lat=ok_lt,
+            ),
+        )
+        mod_ok.task = "sft:train"
+        mod_ok.pipe.units = []
+        loss_ok = mod_ok({}, inputs=(dict(cached_inputs_shared), dict(cached_inputs_posi), {}))
+        assert torch.isfinite(loss_ok) and float(loss_ok.item()) > 0.0
+
+    print("  -> Passed!")
+
+
+def test_vfi_reserved_timestep_and_shift_interface():
+    print("[Test 17] Verifying reserved timestep sampling & sigma-shift interface (default zero-regression, shift=3.0 low-noise share, logit_normal distribution, disable_bell_weight & CLI round-trip)...")
+    from diffsynth.diffusion import FlowMatchScheduler
+    from train_vfi import build_vfi_loss_config_from_args, wan_vfi_parser
+    from vfi_loss import VFILossConfig, VFILossEngine, sample_vfi_timestep_id
+
+    # 1) Default zero-regression: native Wan shift=5.0
+    sched_native = FlowMatchScheduler("Wan")
+    sched_native.set_timesteps(1000, training=True)
+    sched_copy = FlowMatchScheduler("Wan")
+    sched_copy.set_timesteps(1000, training=True)
+    default_cfg = VFILossConfig()
+    assert not default_cfg.is_non_default_timestep_config()
+    assert not default_cfg.uses_custom_engine()
+    if default_cfg.train_sigma_shift is not None:
+        sched_copy.set_timesteps(1000, training=True, shift=float(default_cfg.train_sigma_shift))
+    assert torch.equal(sched_native.sigmas, sched_copy.sigmas)
+    assert torch.equal(sched_native.linear_timesteps_weights, sched_copy.linear_timesteps_weights)
+
+    low_share_shift5 = float((sched_native.sigmas <= 0.5).float().mean().item())
+    assert abs(low_share_shift5 - (1.0 / 6.0)) < 0.005, (
+        f"Expected ~16.7% sigma<=0.5 under shift=5.0, got {low_share_shift5:.4f}"
+    )
+
+    # 2) `train_sigma_shift=3.0` raises sigma <= 0.5 share from 16.7% to 25.0%
+    sched_s3 = FlowMatchScheduler("Wan")
+    sched_s3.set_timesteps(1000, training=True, shift=3.0)
+    low_share_shift3 = float((sched_s3.sigmas <= 0.5).float().mean().item())
+    assert abs(low_share_shift3 - 0.25) < 0.005, (
+        f"Expected ~25.0% sigma<=0.5 under shift=3.0, got {low_share_shift3:.4f}"
+    )
+
+    # 3) `logit_normal` sampling distribution over 4,000 draws
+    gen0 = torch.Generator().manual_seed(42)
+    sigmas_ln0 = [
+        float(sched_native.sigmas[sample_vfi_timestep_id(
+            sched_native, sampling_mode="logit_normal", logit_normal_mean=0.0, logit_normal_std=1.0, generator=gen0
+        )].item())
+        for _ in range(4000)
+    ]
+    mean_ln0 = float(np.mean(sigmas_ln0))
+    std_ln0 = float(np.std(sigmas_ln0))
+    assert 0.47 <= mean_ln0 <= 0.53, f"Expected logit_normal(0, 1) mean near 0.50, got {mean_ln0:.4f}"
+    assert 0.18 <= std_ln0 <= 0.23, f"Expected logit_normal(0, 1) std near 0.208, got {std_ln0:.4f}"
+
+    gen_neg = torch.Generator().manual_seed(43)
+    sigmas_ln_neg = [
+        float(sched_native.sigmas[sample_vfi_timestep_id(
+            sched_native, sampling_mode="logit_normal", logit_normal_mean=-0.8, logit_normal_std=1.0, generator=gen_neg
+        )].item())
+        for _ in range(2000)
+    ]
+    mean_ln_neg = float(np.mean(sigmas_ln_neg))
+    assert mean_ln_neg < 0.38, f"Expected logit_normal(-0.8, 1) mean < 0.38, got {mean_ln_neg:.4f}"
+
+    # 4) `disable_bell_weight=True` forces scheduler weight to exact 1.0
+    class _FixedErrPipe:
+        def __init__(self):
+            self.device = "cpu"
+            self.torch_dtype = torch.float32
+            self.in_iteration_models = ()
+            self.scheduler = FlowMatchScheduler("Wan")
+            self.scheduler.set_timesteps(1000, training=True)
+
+        def model_fn(self, **kwargs):
+            ts = kwargs["timestep"]
+            tid = torch.argmin((self.scheduler.timesteps - ts.cpu()).abs())
+            sigma = self.scheduler.sigmas[tid]
+            x0 = kwargs["input_latents"]
+            xt = kwargs["latents"]
+            noise = (xt - (1.0 - sigma) * x0) / sigma.clamp(min=1e-6)
+            return (noise - x0) + 0.5  # exact constant error = 0.5 -> MSE = 0.25
+
+    x0 = torch.randn(1, 16, 3, 4, 4)
+    p_bell = _FixedErrPipe()
+    eng_nobell = VFILossEngine(VFILossConfig(loss_mode="standard", disable_bell_weight=True))
+    eng_bell = VFILossEngine(VFILossConfig(loss_mode="standard", disable_bell_weight=False))
+    torch.manual_seed(55)
+    loss_nobell, _ = eng_nobell.compute_loss(p_bell, {"input_latents": x0}, {})
+    torch.manual_seed(55)
+    loss_bell, _ = eng_bell.compute_loss(p_bell, {"input_latents": x0}, {})
+    assert abs(float(loss_nobell.item()) - 0.25) < 1e-6, (
+        f"Expected exact unweighted MSE=0.25 with disable_bell_weight=True, got {loss_nobell.item()}"
+    )
+    assert abs(float(loss_bell.item()) - float(loss_nobell.item())) > 1e-4
+
+    # 5) CLI parser round-trip
+    parser = wan_vfi_parser()
+    default_args = parser.parse_args(["--dataset_base_path", "/tmp/dummy"])
+    cfg_def = build_vfi_loss_config_from_args(default_args)
+    assert cfg_def.loss_mode == "standard" and not cfg_def.uses_custom_engine()
+
+    custom_args = parser.parse_args([
+        "--dataset_base_path", "/tmp/dummy",
+        "--vfi_loss_mode", "vfi_motion",
+        "--vfi_motion_weight_source", "struct_residual",
+        "--vfi_motion_alpha", "1.8",
+        "--vfi_lambda_temp_lat", "0.15",
+        "--vfi_train_sigma_shift", "3.0",
+        "--vfi_timestep_sampling", "logit_normal",
+        "--vfi_logit_normal_mean", "-0.4",
+        "--vfi_logit_normal_std", "0.9",
+        "--vfi_disable_bell_weight",
+    ])
+    cfg_cust = build_vfi_loss_config_from_args(custom_args)
+    assert cfg_cust.loss_mode == "vfi_motion"
+    assert cfg_cust.motion_weight_source == "struct_residual"
+    assert abs(cfg_cust.motion_alpha - 1.8) < 1e-6
+    assert abs(cfg_cust.lambda_temp_lat - 0.15) < 1e-6
+    assert abs(cfg_cust.train_sigma_shift - 3.0) < 1e-6
+    assert cfg_cust.timestep_sampling == "logit_normal"
+    assert abs(cfg_cust.logit_normal_mean - (-0.4)) < 1e-6
+    assert abs(cfg_cust.logit_normal_std - 0.9) < 1e-6
+    assert cfg_cust.disable_bell_weight is True
+    print("  -> Passed!")
+
+
+def test_vfi_launch_training_task_component_logging():
+    print("[Test 18] Verifying end-to-end `launch_vfi_training_task` 4-microstep loop & per-component CSV / train_stats_summary.json logging...")
+    import csv
+    import json
+    from types import SimpleNamespace
+    import accelerate
+    from diffsynth.diffusion import FlowMatchScheduler, ModelLogger
+    from vfi_loss import VFILossConfig, VFILossEngine
+
+    class _MiniLoopDataset(torch.utils.data.Dataset):
+        load_from_cache = False
+        sampling_weights = None
+
+        def __len__(self):
+            return 4
+
+        def __getitem__(self, idx):
+            # 9-frame 64x64 clip with moving block
+            vid = torch.full((1, 3, 9, 64, 64), -0.6, dtype=torch.float32)
+            for t in range(9):
+                x0 = 6 + (t * 4 + idx * 2) % 36
+                vid[:, :, t, 20:36, x0 : x0 + 16] = 0.8
+            return {"gt_tensor": vid, "x0": torch.randn(1, 16, 3, 4, 4)}
+
+    class _MiniLoopModel(torch.nn.Module):
+        def __init__(self, loss_cfg: VFILossConfig):
+            super().__init__()
+            self.proj = torch.nn.Conv3d(16, 16, kernel_size=1)
+            self.vfi_loss_config = loss_cfg
+            self.vfi_loss_engine = VFILossEngine(loss_cfg)
+            self.last_loss_components = None
+
+            self._pipe = SimpleNamespace(
+                device="cpu",
+                torch_dtype=torch.float32,
+                in_iteration_models=(),
+                scheduler=FlowMatchScheduler("Wan"),
+                model_fn=lambda **kw: self.proj(kw["latents"]),
+            )
+            self._pipe.scheduler.set_timesteps(1000, training=True)
+
+        def trainable_modules(self):
+            return self.parameters()
+
+        def export_trainable_state_dict(self, state_dict, remove_prefix=None):
+            return state_dict
+
+        def forward(self, data, inputs=None):
+            ish = {
+                "input_latents": data["x0"],
+                "vfi_gt_video_tensor": data["gt_tensor"],
+                "vfi_stride": 4,
+                "min_timestep_boundary": 0.0,
+                "max_timestep_boundary": 1.0,
+            }
+            loss_val, comps = self.vfi_loss_engine.compute_loss(self._pipe, ish, {})
+            self.last_loss_components = comps
+            return loss_val
+
+    with tempfile.TemporaryDirectory() as tmp:
+        loss_cfg = VFILossConfig(
+            loss_mode="vfi_motion",
+            motion_weight_source="struct_residual",
+            motion_alpha=1.5,
+            lambda_temp_lat=0.15,
+        )
+        acc = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        model = _MiniLoopModel(loss_cfg)
+        logger = ModelLogger(tmp, enable_csv_log=True, enable_tensorboard_log=False)
+        args = SimpleNamespace(
+            output_path=tmp,
+            gradient_accumulation_steps=2,
+            num_epochs=1,
+            max_train_steps=2,
+            save_steps=4,
+            learning_rate=1e-2,
+            weight_decay=0.0,
+            warm_up_steps=1,
+            customized_optimizer=None,
+            dataset_num_workers=0,
+            enable_model_cpu_offload=False,
+            enable_optimizer_cpu_offload=False,
+            cpu_offload_split_threshold=None,
+            use_manifest_weights=False,
+            log_train_stats=True,
+            seed=42,
+            vfi_cond_mode="framewise_token",
+            vfi_token_attn_mode="bidirectional",
+            vfi_loss_mode="vfi_motion",
+        )
+        launch_vfi_training_task(acc, _MiniLoopDataset(), model, logger, args)
+
+        # 1) Check loss.csv has finite entries for all required component keys
+        csv_path = os.path.join(tmp, "loss.csv")
+        assert os.path.isfile(csv_path), f"Expected `{csv_path}` to exist!"
+        csv_keys: dict[str, list[float]] = {}
+        with open(csv_path, "r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                val = float(row["value"])
+                assert np.isfinite(val), f"Non-finite CSV value for row={row}"
+                csv_keys.setdefault(row["key"], []).append(val)
+        for req_k in ("loss", "loss/fm", "loss/temp_lat", "stats/sigma", "stats/motion_w_p95", "stats/motion_w_max", "stats/motion_top5_ratio"):
+            assert req_k in csv_keys and len(csv_keys[req_k]) >= 2, (
+                f"Missing or incomplete CSV entries for `{req_k}`: keys={list(csv_keys.keys())}"
+            )
+        assert max(csv_keys["stats/motion_w_max"]) > 1.05, (
+            f"Expected moving block clip to produce elevated motion_w_max > 1.05, got {csv_keys['stats/motion_w_max']}"
+        )
+
+        # 2) Check train_stats_summary.json
+        stats_path = os.path.join(tmp, "train_stats_summary.json")
+        assert os.path.isfile(stats_path), f"Expected `{stats_path}` to exist!"
+        with open(stats_path, "r", encoding="utf-8") as f:
+            summary = json.load(f)
+        assert summary["completed_updates"] == 2
+        assert summary["logger_micro_steps"] == 4
+        assert summary["all_ranks_finite"] is True
+        assert summary["vfi_loss_config"]["loss_mode"] == "vfi_motion"
+        mlc = summary["mean_loss_components"]
+        assert isinstance(mlc, dict)
+        for req_k in ("loss/fm", "loss/temp_lat", "stats/sigma", "stats/motion_w_p95", "stats/motion_top5_ratio"):
+            assert req_k in mlc and np.isfinite(mlc[req_k]), (
+                f"Missing or non-finite `{req_k}` in train_stats_summary.json: {mlc}"
+            )
+
+        # 3) Check final_checkpoint.json resolved cleanly
+        assert resolve_final_checkpoint_path(tmp, expected_max_train_steps=2) == os.path.join(tmp, "step-4.safetensors")
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -3296,4 +4018,8 @@ if __name__ == "__main__":
     test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing()
     test_framewise_token_concat_mode()
     test_framewise_token_asymmetric_kv_cache()
-    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache & multi-GPU tests passed!")
+    test_vfi_motion_weight_physical_robustness()
+    test_vfi_stage1_loss_modes_backward_and_cache_failfast()
+    test_vfi_reserved_timestep_and_shift_interface()
+    test_vfi_launch_training_task_component_logging()
+    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache, Stage-1 motion-focused loss & multi-GPU tests passed!")

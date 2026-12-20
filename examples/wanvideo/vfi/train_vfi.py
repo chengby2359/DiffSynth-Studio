@@ -67,6 +67,27 @@ from diffsynth.pipelines.wan_video import (
 
 from dataset import OpenVidHDVFIDataset
 
+try:
+    from vfi_loss import (
+        VFI_LOSS_METRIC_KEYS,
+        VFI_LOSS_MODES,
+        VFI_MOTION_MEAN_NORM_MODES,
+        VFI_MOTION_WEIGHT_SOURCES,
+        VFI_TIMESTEP_SAMPLING_MODES,
+        VFILossConfig,
+        VFILossEngine,
+    )
+except ImportError:
+    from examples.wanvideo.vfi.vfi_loss import (
+        VFI_LOSS_METRIC_KEYS,
+        VFI_LOSS_MODES,
+        VFI_MOTION_MEAN_NORM_MODES,
+        VFI_MOTION_WEIGHT_SOURCES,
+        VFI_TIMESTEP_SAMPLING_MODES,
+        VFILossConfig,
+        VFILossEngine,
+    )
+
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
@@ -519,6 +540,8 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         use_fixed_prompt=True,
         fixed_prompt=DEFAULT_VFI_FIXED_PROMPT,
         cached_prompt_context: Optional[torch.Tensor] = None,
+        vfi_loss_config: Optional[VFILossConfig] = None,
+        vfi_loss_engine: Optional[VFILossEngine] = None,
     ):
         super().__init__()
         if not use_gradient_checkpointing:
@@ -680,16 +703,43 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         self.tile_stride = tile_stride
         self.max_timestep_boundary = max_timestep_boundary
         self.min_timestep_boundary = min_timestep_boundary
+        self.last_loss_components: Optional[dict[str, torch.Tensor]] = None
+
+        # 6. Stage-1 VFI motion-focused loss & reserved training timestep / shift interface
+        self.vfi_loss_config = vfi_loss_config if vfi_loss_config is not None else VFILossConfig()
+        if vfi_loss_engine is not None:
+            self.vfi_loss_engine: Optional[VFILossEngine] = vfi_loss_engine
+            self.vfi_loss_config = vfi_loss_engine.config
+        elif self.vfi_loss_config.uses_custom_engine() and not task.endswith(":data_process"):
+            self.vfi_loss_engine = VFILossEngine(self.vfi_loss_config)
+        else:
+            self.vfi_loss_engine = None
+
+        if self.vfi_loss_config.train_sigma_shift is not None and not task.endswith(":data_process"):
+            self.pipe.scheduler.set_timesteps(
+                1000,
+                training=True,
+                shift=float(self.vfi_loss_config.train_sigma_shift),
+            )
+            print(
+                f"[WanVFITrainingModule] Overrode training FlowMatchScheduler shift -> "
+                f"{float(self.vfi_loss_config.train_sigma_shift):.4g}."
+            )
+
+        def _sft_loss_fn(pipe, inputs_shared, inputs_posi, inputs_nega):
+            engine = getattr(self, "vfi_loss_engine", None)
+            if engine is None:
+                self.last_loss_components = None
+                return FlowMatchSFTLoss(pipe, **inputs_shared, **inputs_posi)
+            loss_val, loss_metrics = engine.compute_loss(pipe, inputs_shared, inputs_posi, inputs_nega)
+            self.last_loss_components = loss_metrics
+            return loss_val
 
         self.task_to_loss = {
             "sft:data_process": lambda pipe, *args: args,
             "direct_distill:data_process": lambda pipe, *args: args,
-            "sft": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(
-                pipe, **inputs_shared, **inputs_posi
-            ),
-            "sft:train": lambda pipe, inputs_shared, inputs_posi, inputs_nega: FlowMatchSFTLoss(
-                pipe, **inputs_shared, **inputs_posi
-            ),
+            "sft": _sft_loss_fn,
+            "sft:train": _sft_loss_fn,
             "direct_distill": lambda pipe, inputs_shared, inputs_posi, inputs_nega: DirectDistillLoss(
                 pipe, **inputs_shared, **inputs_posi
             ),
@@ -838,7 +888,52 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                     raise ValueError(
                         f"Channel-concat VFI (`{self.vfi_cond_mode}`) is missing required condition tensor `y`."
                     )
-        loss = self.task_to_loss[self.task](self.pipe, *inputs)
+
+        loss_engine = getattr(self, "vfi_loss_engine", None)
+        injected_gt_pixels = False
+        if (
+            (not self.task.endswith(":data_process"))
+            and loss_engine is not None
+            and loss_engine.config.requires_gt_pixels()
+            and isinstance(inputs, (tuple, list))
+            and len(inputs) > 0
+            and isinstance(inputs[0], dict)
+        ):
+            inputs_shared = inputs[0]
+            raw_input_video = inputs_shared.get("input_video")
+            if raw_input_video is None or (isinstance(raw_input_video, (list, tuple)) and len(raw_input_video) == 0):
+                raise ValueError(
+                    f"`vfi_motion_weight_source='{loss_engine.config.motion_weight_source}'` requires raw GT "
+                    "video pixels (`input_video`), which are unavailable in pre-encoded `.pth` (`sft:train`) caches. "
+                    "Train from raw video (`--task sft`) or switch `--vfi_motion_weight_source ltd`."
+                )
+            src = loss_engine.config.motion_weight_source
+            if isinstance(raw_input_video, torch.Tensor):
+                gt_tensor = raw_input_video.to(device=self.pipe.device, dtype=torch.float32)
+                inputs_shared["vfi_gt_video_tensor"] = gt_tensor
+                inputs_shared["vfi_gt_keyframes_only"] = False
+            elif src in ("flow_pwc", "flow_sea_raft"):
+                stride = max(1, int(inputs_shared.get("vfi_stride", self.vfi_stride)))
+                key_frames = raw_input_video[::stride]
+                gt_tensor = self.pipe.preprocess_video(
+                    key_frames, torch_dtype=torch.float32, device=self.pipe.device
+                )
+                inputs_shared["vfi_gt_video_tensor"] = gt_tensor
+                inputs_shared["vfi_gt_keyframes_only"] = True
+            else:
+                gt_tensor = self.pipe.preprocess_video(
+                    raw_input_video, torch_dtype=torch.float32, device=self.pipe.device
+                )
+                inputs_shared["vfi_gt_video_tensor"] = gt_tensor
+                inputs_shared["vfi_gt_keyframes_only"] = False
+            injected_gt_pixels = True
+
+        try:
+            loss = self.task_to_loss[self.task](self.pipe, *inputs)
+        finally:
+            if injected_gt_pixels and isinstance(inputs, (tuple, list)) and len(inputs) > 0 and isinstance(inputs[0], dict):
+                inputs[0].pop("vfi_gt_video_tensor", None)
+                inputs[0].pop("vfi_gt_keyframes_only", None)
         return loss
 
 
@@ -879,7 +974,20 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
     log_train_stats = bool(getattr(args, "log_train_stats", False))
     train_seed = getattr(args, "seed", None)
-    if args.max_train_steps is None and not use_weights and not log_train_stats and train_seed is None:
+    has_custom_loss_or_ts = (
+        (str(getattr(args, "vfi_loss_mode", "standard")) != "standard")
+        or (getattr(args, "vfi_train_sigma_shift", None) is not None)
+        or (str(getattr(args, "vfi_timestep_sampling", "uniform")) != "uniform")
+        or bool(getattr(args, "vfi_disable_bell_weight", False))
+        or (getattr(model, "vfi_loss_engine", None) is not None)
+    )
+    if (
+        args.max_train_steps is None
+        and not use_weights
+        and not log_train_stats
+        and train_seed is None
+        and not has_custom_loss_or_ts
+    ):
         res = launch_training_task(accelerator, dataset, model, model_logger, args=args)
         accelerator.wait_for_everyone()
         if accelerator.is_main_process and model_logger.num_steps > 0:
@@ -1035,6 +1143,32 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     window_nonfinite_gpu = torch.zeros((), device=accelerator.device, dtype=torch.int64) if log_train_stats else None
     total_nonfinite_gpu = torch.zeros((), device=accelerator.device, dtype=torch.int64) if log_train_stats else None
 
+    unwrapped_model = model if args.enable_model_cpu_offload else accelerator.unwrap_model(model)
+    loss_engine_ref = getattr(unwrapped_model, "vfi_loss_engine", None)
+    track_loss_components = loss_engine_ref is not None
+    comp_raw_keys = list(VFI_LOSS_METRIC_KEYS)
+    comp_log_name_map = {
+        "fm": "loss/fm",
+        "temp_lat": "loss/temp_lat",
+        "temp_lat_2nd": "loss/temp_lat_2nd",
+        "sigma": "stats/sigma",
+        "motion_w_mean": "stats/motion_w_mean",
+        "motion_w_p95": "stats/motion_w_p95",
+        "motion_w_max": "stats/motion_w_max",
+        "motion_top5_ratio": "stats/motion_top5_ratio",
+    }
+    include_temp_2nd_log = bool(
+        loss_engine_ref is not None and float(loss_engine_ref.config.lambda_temp_lat_2nd) > 0.0
+    )
+    window_comp_sum_gpu = (
+        torch.zeros((len(comp_raw_keys),), device=accelerator.device, dtype=torch.float32)
+        if track_loss_components
+        else None
+    )
+    zero_comp_gpu = torch.zeros((), device=accelerator.device, dtype=torch.float32) if track_loss_components else None
+    window_comp_count = 0
+    update_comp_history: list[dict[str, float]] = []
+
     for epoch_id in range(args.num_epochs):
         if dl_generator is not None and train_seed is not None:
             dl_generator.manual_seed(int(train_seed) + int(epoch_id))
@@ -1053,6 +1187,16 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                     window_loss_sum_gpu = window_loss_sum_gpu + torch.where(is_fin, loss_det, torch.zeros_like(loss_det))
                     total_micro_steps_local += 1
                     update_micro_count += 1
+                if track_loss_components:
+                    comps = getattr(unwrapped_model, "last_loss_components", None)
+                    if comps:
+                        comp_vec = torch.stack(
+                            [comps.get(k, zero_comp_gpu).detach().float().to(device=accelerator.device).reshape(()) for k in comp_raw_keys]
+                        )
+                        window_comp_sum_gpu = window_comp_sum_gpu + torch.where(
+                            torch.isfinite(comp_vec), comp_vec, torch.zeros_like(comp_vec)
+                        )
+                        window_comp_count += 1
 
                 accelerator.backward(loss)
                 if args.enable_model_cpu_offload:
@@ -1064,6 +1208,25 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                     completed_updates += 1
                     step_did_update = True
                 optimizer.zero_grad()
+
+                pending_comp_log: Optional[dict[str, float]] = None
+                if track_loss_components and accelerator.sync_gradients:
+                    comp_mean_local = window_comp_sum_gpu / float(max(1, window_comp_count))
+                    comp_gathered = accelerator.gather(comp_mean_local.unsqueeze(0)).detach().cpu()
+                    pending_comp_log = {}
+                    for idx_k, raw_k in enumerate(comp_raw_keys):
+                        if raw_k == "temp_lat_2nd" and not include_temp_2nd_log:
+                            continue
+                        val_k = (
+                            float(comp_gathered[:, idx_k].max().item())
+                            if raw_k == "motion_w_max"
+                            else float(comp_gathered[:, idx_k].mean().item())
+                        )
+                        pending_comp_log[comp_log_name_map[raw_k]] = val_k
+                    if step_did_update:
+                        update_comp_history.append(pending_comp_log)
+                    window_comp_sum_gpu.zero_()
+                    window_comp_count = 0
 
                 # Stop update timer BEFORE checkpoint saving so checkpoint I/O never contaminates update_s
                 if log_train_stats and accelerator.sync_gradients:
@@ -1106,9 +1269,19 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                         mean_u_s = float(gathered[:, 4].mean().item())
                         mean_l = float(gathered[:, 5].mean().item())
                         target_str = str(args.max_train_steps) if args.max_train_steps is not None else "?"
+                        comp_str = ""
+                        if pending_comp_log is not None:
+                            comp_str = (
+                                f" | fm={pending_comp_log.get('loss/fm', 0.0):.5f}"
+                                f" temp_lat={pending_comp_log.get('loss/temp_lat', 0.0):.5f}"
+                                f" sigma={pending_comp_log.get('stats/sigma', 0.0):.3f}"
+                                f" w_p95={pending_comp_log.get('stats/motion_w_p95', 1.0):.3f}"
+                                f" w_max={pending_comp_log.get('stats/motion_w_max', 1.0):.3f}"
+                                f" top5_ratio={pending_comp_log.get('stats/motion_top5_ratio', 1.0):.3f}"
+                            )
                         print(
                             f"[VFI Train Stats] update={completed_updates}/{target_str} | "
-                            f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f} | "
+                            f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f}{comp_str} | "
                             f"update_s={max_u_s:.3f}s (rank_mean={mean_u_s:.3f}s) | "
                             f"peak_vram={max_alloc:.2f}GiB (reserved={max_res:.2f}GiB) | "
                             f"all_ranks_finite={bad_ranks == 0} (bad_ranks={bad_ranks}/{n_ranks})",
@@ -1128,6 +1301,10 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                     _sync_device(accelerator.device)
                     t_save_start = time.perf_counter()
                 model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
+                if pending_comp_log is not None and accelerator.is_main_process:
+                    for logger in getattr(model_logger, "loggers", ()):
+                        for log_k, log_v in pending_comp_log.items():
+                            logger.log(log_k, log_v, model_logger.num_steps)
                 if will_save_step:
                     last_saved_name = f"step-{model_logger.num_steps}.safetensors"
                     if t_save_start is not None:
@@ -1167,11 +1344,25 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             per_rank_alloc = [round(float(x), 4) for x in final_gathered[:, 2].tolist()]
             per_rank_res = [round(float(x), 4) for x in final_gathered[:, 3].tolist()]
             steady_durs = update_durations_s[1:] if len(update_durations_s) > 1 else update_durations_s
+            mean_loss_components: Optional[dict[str, float]] = None
+            if update_comp_history:
+                all_keys = list(update_comp_history[0].keys())
+                mean_loss_components = {
+                    k: round(float(sum(d[k] for d in update_comp_history) / len(update_comp_history)), 6)
+                    for k in all_keys
+                }
+            loss_cfg_summary = (
+                loss_engine_ref.config.to_dict()
+                if loss_engine_ref is not None
+                else getattr(unwrapped_model, "vfi_loss_config", VFILossConfig()).to_dict()
+            )
             summary = {
                 "world_size": int(final_gathered.shape[0]),
                 "seed": int(train_seed) if train_seed is not None else None,
                 "vfi_cond_mode": getattr(args, "vfi_cond_mode", None),
                 "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
+                "vfi_loss_config": loss_cfg_summary,
+                "mean_loss_components": mean_loss_components,
                 "completed_updates": int(completed_updates),
                 "logger_micro_steps": int(model_logger.num_steps),
                 "gradient_accumulation_steps": int(effective_grad_accum),
@@ -1293,7 +1484,96 @@ def wan_vfi_parser():
     parser.add_argument("--tile_size_w", type=int, default=52, help="VAE tile width in latent space.")
     parser.add_argument("--tile_stride_h", type=int, default=15, help="VAE tile vertical stride in latent space.")
     parser.add_argument("--tile_stride_w", type=int, default=26, help="VAE tile horizontal stride in latent space.")
+
+    # Stage-1 VFI Motion-Focused Loss & Optional Latent Temporal-Difference (default: `standard`, 100% backward compatible)
+    parser.add_argument(
+        "--vfi_loss_mode",
+        choices=list(VFI_LOSS_MODES),
+        default="standard",
+        help="Training loss mode: `standard` (default, untouched FlowMatchSFTLoss) or `vfi_motion` (Stage-1 motion-focused FM + optional latent temporal diff).",
+    )
+    parser.add_argument(
+        "--vfi_motion_weight_source",
+        choices=list(VFI_MOTION_WEIGHT_SOURCES),
+        default="flow_pwc",
+        help="Motion weight source under `--vfi_loss_mode vfi_motion`: `flow_pwc` (default, offline PWC-Net + affine camera stripping), `flow_sea_raft`, `struct_residual` (illumination-invariant zero-weight proxy), `ltd` (pure latent, cache-compatible), or `none`.",
+    )
+    parser.add_argument("--vfi_motion_alpha", type=float, default=1.5, help="Motion weight focal gain `alpha` in `1 + alpha * M_tilde` (default: 1.5 -> range [1.0, 2.5]).")
+    parser.add_argument("--vfi_motion_flow_fg_ratio", type=float, default=0.7, help="Foreground residual flow blend ratio after affine camera stripping (`0.7 * ||F_res|| + 0.3 * ||F_raw||`).")
+    parser.add_argument("--vfi_motion_flow_occ_weight", type=float, default=0.3, help="Normalized occlusion/uncertainty additive weight in `[0, 1]` scale.")
+    parser.add_argument("--vfi_motion_flow_scale_diag", type=float, default=0.015, help="Physical flow characteristic scale as fraction of frame diagonal (~14 px at 480p).")
+    parser.add_argument("--vfi_motion_flow_cap_diag", type=float, default=0.08, help="Physical flow soft-cap scale as fraction of frame diagonal (~76 px at 480p).")
+    parser.add_argument("--vfi_motion_flow_proxy_h", type=int, default=240, help="Proxy height for online frozen keyframe optical flow.")
+    parser.add_argument("--vfi_motion_flow_proxy_w", type=int, default=416, help="Proxy width for online frozen keyframe optical flow.")
+    parser.add_argument("--vfi_motion_dilate_kernel", type=int, default=3, help="Mild spatial max-dilation kernel in latent space (`0/1` disables, default: 3).")
+    parser.add_argument(
+        "--vfi_motion_mean_norm_mode",
+        choices=list(VFI_MOTION_MEAN_NORM_MODES),
+        default="bounded_upper",
+        help="Weight mean normalization mode: `bounded_upper` (default, `W / max(mean(W), 1.0)`), `exact_mean`, or `none`.",
+    )
+    parser.add_argument("--vfi_struct_interp_ratio", type=float, default=0.7, help="Linear-interpolation residual blend weight for `struct_residual` mode (default: 0.7).")
+    parser.add_argument("--vfi_struct_scale", type=float, default=0.15, help="Physical scale for `struct_residual` log1p normalization (default: 0.15).")
+    parser.add_argument("--vfi_struct_cap", type=float, default=0.60, help="Physical cap for `struct_residual` log1p normalization (default: 0.60).")
+    parser.add_argument("--vfi_ltd_window_size", type=int, default=3, help="Temporal sliding window width for `ltd` latent motion weights (default: 3).")
+    parser.add_argument("--vfi_ltd_scale", type=float, default=0.35, help="Physical channel-RMS scale for `ltd` normalization (default: 0.35).")
+    parser.add_argument("--vfi_ltd_cap", type=float, default=1.60, help="Physical channel-RMS cap for `ltd` normalization (default: 1.60).")
+    parser.add_argument("--vfi_metric_weights_dir", type=str, default=None, help="Offline directory containing `flolpips/pwc_net.pth` (auto-discovers `METRIC_WEIGHTS_DIR` / `./vfi_metric_weights`).")
+    parser.add_argument("--vfi_sea_raft_repo_dir", type=str, default=None, help="Offline local path to `SEA-RAFT` repo when `--vfi_motion_weight_source flow_sea_raft`.")
+    parser.add_argument("--vfi_sea_raft_ckpt_path", type=str, default=None, help="Offline checkpoint path for `SEA-RAFT`.")
+    parser.add_argument("--vfi_sea_raft_cfg", type=str, default=None, help="Optional config JSON path for `SEA-RAFT`.")
+    parser.add_argument("--vfi_sea_raft_iters", type=int, default=4, help="SEA-RAFT GRU refinement iterations (default: 4).")
+    parser.add_argument("--vfi_lambda_temp_lat", type=float, default=0.0, help="Weight for 1st-order latent velocity temporal-difference loss (default: 0.0; recommended single-factor ablation value: 0.15).")
+    parser.add_argument("--vfi_lambda_temp_lat_2nd", type=float, default=0.0, help="Optional weight for 2nd-order latent velocity temporal-difference loss (default: 0.0).")
+
+    # Reserved Training Timestep / Shift Ablation Interface (default: zero change vs native Wan shift=5.0 uniform)
+    parser.add_argument("--vfi_train_sigma_shift", type=float, default=None, help="Reserved Phase-3 override for training FlowMatchScheduler shift (default: None -> native Wan 5.0).")
+    parser.add_argument(
+        "--vfi_timestep_sampling",
+        choices=list(VFI_TIMESTEP_SAMPLING_MODES),
+        default="uniform",
+        help="Reserved Phase-3 training timestep sampler: `uniform` (default, native) or `logit_normal`.",
+    )
+    parser.add_argument("--vfi_logit_normal_mean", type=float, default=0.0, help="Mean for `--vfi_timestep_sampling logit_normal` (default: 0.0).")
+    parser.add_argument("--vfi_logit_normal_std", type=float, default=1.0, help="Std for `--vfi_timestep_sampling logit_normal` (default: 1.0).")
+    parser.add_argument("--vfi_disable_bell_weight", default=False, action="store_true", help="Reserved Phase-3 toggle to set scheduler bell `training_weight` to 1.0.")
     return parser
+
+
+def build_vfi_loss_config_from_args(args) -> VFILossConfig:
+    return VFILossConfig(
+        loss_mode=getattr(args, "vfi_loss_mode", "standard"),
+        motion_weight_source=getattr(args, "vfi_motion_weight_source", "flow_pwc"),
+        motion_alpha=float(getattr(args, "vfi_motion_alpha", 1.5)),
+        motion_flow_fg_ratio=float(getattr(args, "vfi_motion_flow_fg_ratio", 0.7)),
+        motion_flow_occ_weight=float(getattr(args, "vfi_motion_flow_occ_weight", 0.3)),
+        motion_flow_scale_diag=float(getattr(args, "vfi_motion_flow_scale_diag", 0.015)),
+        motion_flow_cap_diag=float(getattr(args, "vfi_motion_flow_cap_diag", 0.08)),
+        motion_flow_proxy_size=(
+            int(getattr(args, "vfi_motion_flow_proxy_h", 240)),
+            int(getattr(args, "vfi_motion_flow_proxy_w", 416)),
+        ),
+        motion_dilate_kernel=int(getattr(args, "vfi_motion_dilate_kernel", 3)),
+        motion_mean_norm_mode=getattr(args, "vfi_motion_mean_norm_mode", "bounded_upper"),
+        struct_interp_ratio=float(getattr(args, "vfi_struct_interp_ratio", 0.7)),
+        struct_scale=float(getattr(args, "vfi_struct_scale", 0.15)),
+        struct_cap=float(getattr(args, "vfi_struct_cap", 0.60)),
+        ltd_window_size=int(getattr(args, "vfi_ltd_window_size", 3)),
+        ltd_scale=float(getattr(args, "vfi_ltd_scale", 0.35)),
+        ltd_cap=float(getattr(args, "vfi_ltd_cap", 1.60)),
+        metric_weights_dir=getattr(args, "vfi_metric_weights_dir", None),
+        sea_raft_repo_dir=getattr(args, "vfi_sea_raft_repo_dir", None),
+        sea_raft_ckpt_path=getattr(args, "vfi_sea_raft_ckpt_path", None),
+        sea_raft_cfg=getattr(args, "vfi_sea_raft_cfg", None),
+        sea_raft_iters=int(getattr(args, "vfi_sea_raft_iters", 4)),
+        lambda_temp_lat=float(getattr(args, "vfi_lambda_temp_lat", 0.0)),
+        lambda_temp_lat_2nd=float(getattr(args, "vfi_lambda_temp_lat_2nd", 0.0)),
+        train_sigma_shift=getattr(args, "vfi_train_sigma_shift", None),
+        timestep_sampling=getattr(args, "vfi_timestep_sampling", "uniform"),
+        logit_normal_mean=float(getattr(args, "vfi_logit_normal_mean", 0.0)),
+        logit_normal_std=float(getattr(args, "vfi_logit_normal_std", 1.0)),
+        disable_bell_weight=bool(getattr(args, "vfi_disable_bell_weight", False)),
+    )
 
 
 if __name__ == "__main__":
@@ -1324,6 +1604,8 @@ if __name__ == "__main__":
     cached_prompt_context, filtered_model_paths, filtered_origin_paths = prepare_fixed_prompt_cache_distributed(
         accelerator, args
     )
+
+    vfi_loss_config = build_vfi_loss_config_from_args(args)
 
     model = WanVFITrainingModule(
         model_paths=filtered_model_paths,
@@ -1363,6 +1645,7 @@ if __name__ == "__main__":
         use_fixed_prompt=args.use_fixed_prompt,
         fixed_prompt=args.fixed_prompt,
         cached_prompt_context=cached_prompt_context,
+        vfi_loss_config=vfi_loss_config,
     )
 
     # Persist vfi_model_config.json (and enrich training_args.json via `args`) strictly from the ACTUAL loaded model
@@ -1397,6 +1680,17 @@ if __name__ == "__main__":
             f"base_in_dim={actual_base_in_dim} -> in_dim={actual_in_dim} (use_mask={actual_use_mask}) | "
             f"channel_order={ch_order_info}"
         )
+        if vfi_loss_config.uses_custom_engine():
+            print(
+                f"[VFI Loss] mode={vfi_loss_config.loss_mode} | "
+                f"motion_src={vfi_loss_config.motion_weight_source} (alpha={vfi_loss_config.motion_alpha}, "
+                f"norm={vfi_loss_config.motion_mean_norm_mode}) | "
+                f"lambda_temp_lat={vfi_loss_config.lambda_temp_lat} "
+                f"(2nd={vfi_loss_config.lambda_temp_lat_2nd}) | "
+                f"shift={vfi_loss_config.train_sigma_shift} | "
+                f"ts_sampling={vfi_loss_config.timestep_sampling} | "
+                f"disable_bell={vfi_loss_config.disable_bell_weight}"
+            )
 
     dataset = OpenVidHDVFIDataset(
         base_path=args.dataset_base_path,
