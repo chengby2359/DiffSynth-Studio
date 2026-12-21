@@ -194,7 +194,7 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
 | **BiM-VFI**<br>*(CVPR'25 非均匀双向运动)* | https://github.com/KAIST-VICLab/BiM-VFI (`pretrained/bim_vfi.pth`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/bim_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/BiM-VFI --ckpt_path /path/to/BiM-VFI/pretrained/bim_vfi.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡将 `torchrun ...` 换为 `python`)* |
 | **EDEN**<br>*(CVPR'25 两步大运动扩散)* | https://github.com/bbldCVer/EDEN (`zhZ524/EDEN`: `eden.pt`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/eden_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/EDEN --ckpt_path /path/to/EDEN/checkpoints/eden.pt --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡将 `torchrun ...` 换为 `python`)* |
 | **LDF-VFI**<br>*(CVPR'26 自回归块扩散)* | https://github.com/xypeng9903/LDF-VFI (`onecat-ai/LDF-VFI`: `transformer/` + `Wan2.1_VAE_cond_v2.pth`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/ldf_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDF-VFI --ckpt_path /path/to/LDF-VFI/transformer --cond_vae_path /path/to/LDF-VFI/Wan2.1_VAE_cond_v2.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡直接将 `torchrun ...` 换为 `python`)* |
-| **LDMVFI**<br>*(AAAI'24 潜在扩散 + VQ-FIGAN)* | https://github.com/danier97/LDMVFI (`ldmvfi-vqflow-f32-c256-concat_max.ckpt`) | `python examples/wanvideo/vfi/benchmark/adapters/ldmvfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDMVFI --ckpt_path /path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
+| **LDMVFI**<br>*(AAAI'24 潜在扩散 + VQ-FIGAN)* | https://github.com/danier97/LDMVFI (`ldmvfi-vqflow-f32-c256-concat_max.ckpt`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/ldmvfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDMVFI --ckpt_path /path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt --output_dir <out_dir> --spatial_protocol resize_crop_480p --ddim_steps 200 --ddim_eta 1.0 --seed 0` *(单卡直接将 `torchrun ...` 换为 `python`)* |
 
 ### 3.1 预览对比视频生成（自动出图 & 离线补建 / 多方法同屏对比）
 
@@ -325,6 +325,47 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
     --offline \
     --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
     --pred_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/bim_vfi \
+    --spatial_protocol resize_crop_480p \
+    --height 480 --width 832 \
+    --metric_weights_dir ./vfi_metric_weights
+
+  python examples/wanvideo/vfi/benchmark/export_leaderboard.py \
+    --search_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x \
+    --output_dir ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/leaderboards \
+    --reference_method linear
+  ```
+
+### 3.5 `LDMVFI` 离线测评补充说明
+
+- **权重与源码结构**（源码 `https://github.com/danier97/LDMVFI`，预训练权重来自官方 README Google Drive 链接）：
+  ```text
+  /path/to/LDMVFI/
+  ├── configs/ldm/ldmvfi-vqflow-f32-c256-concat_max.yaml   # 默认自动读取模型结构配置
+  └── ldmvfi-vqflow-f32-c256-concat_max.ckpt               # 官方预训练权重（经 --ckpt_path 指定）
+  ```
+- **运行环境隔离（`cupy` `dsepconv` 依赖）**：`LDMVFI` 的 `VQFlowNet` 解码器强依赖 `cupy_module/dsepconv.py`（自定义 CuPy CUDA 核）。请在 **LDMVFI 隔离 Conda 环境**（安装有 `cupy`、`taming-transformers`、`omegaconf`、`pytorch-lightning` 等）中运行 `ldmvfi_adapter.py` 产出标准 lossless PNG；推理完成后切回 `diffsynth-studio` 环境，调用 `evaluate_benchmark.py --offline` 与 `export_leaderboard.py` 统一打分入榜。
+- **已知官方 `evaluate.py` / `evaluate_vqm.py` 缺陷（切勿混用官方分数）**：官方代码存在 `VQFlowNetInterface.encode()` 跨分辨率不重置 `h_padded/w_padded/pad_h/pad_w`、`calc_lpips`/`calc_flolpips` 每帧重复实例化模型、全量测试集预加载至 GPU 易 OOM、`Snufilm_*` 硬编码路径切片、`os.listdir()` 未排序、`torch.load` 缺 `map_location='cpu'` / `weights_only=False`、`DDIMSampler.register_buffer` 硬编码 `torch.device("cuda")`、默认未固定随机种子且仅支持 $2\times$ 三元组（无 $4\times/8\times/16\times$ 及 `FID/FVD/JumpRatio`）。请统一通过修复后的 `ldmvfi_adapter.py`（已补齐 `ema_scope()`、真实 `get_learned_conditioning` / `decode_first_stage` 接口、padding 状态重置、`--ddim_eta 1.0` 对齐官方默认、`--seed 0` 可复现及 `torch.cuda.set_device` 隔离）完成测评：
+  ```bash
+  # 1) 在 LDMVFI 环境中执行 8 卡并行推理（测精准单卡稳态速度时换为 CUDA_VISIBLE_DEVICES=0 python）
+  torchrun --standalone --nproc_per_node=8 \
+    examples/wanvideo/vfi/benchmark/adapters/ldmvfi_adapter.py \
+    --offline \
+    --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+    --repo_dir /path/to/LDMVFI \
+    --ckpt_path /path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt \
+    --output_dir ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/ldmvfi \
+    --method_tag ldmvfi \
+    --spatial_protocol resize_crop_480p \
+    --height 480 --width 832 \
+    --ddim_steps 200 --ddim_eta 1.0 --seed 0 \
+    --skip_existing
+
+  # 2) 切回 diffsynth-studio 环境执行统一离线多维打分与排行榜更新
+  torchrun --standalone --nproc_per_node=8 \
+    examples/wanvideo/vfi/benchmark/evaluate_benchmark.py \
+    --offline \
+    --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+    --pred_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/ldmvfi \
     --spatial_protocol resize_crop_480p \
     --height 480 --width 832 \
     --metric_weights_dir ./vfi_metric_weights

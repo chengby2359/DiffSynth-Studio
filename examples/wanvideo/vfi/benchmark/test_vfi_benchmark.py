@@ -3707,6 +3707,127 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
                 BiMVFIAdapter(parser.parse_args(base_resume_cli)).run()
             self.assertIn("resolved_ckpt_fp", str(cm_ckpt.exception))
 
+    def test_22_ldmvfi_adapter_mock_protocol(self):
+        import contextlib
+        import tempfile
+        from unittest import mock
+
+        from examples.wanvideo.vfi.benchmark.adapters.ldmvfi_adapter import LDMVFIAdapter
+        from examples.wanvideo.vfi.benchmark.manifest_schema import BenchmarkClipTask
+
+        events = []
+
+        class _FakeFirstStage:
+            def __init__(self):
+                self.h_padded = True
+                self.w_padded = True
+                self.pad_h = 32
+                self.pad_w = 192
+
+        class _FakeLDMVFIModel:
+            channels = 3
+
+            def __init__(self):
+                self.first_stage_model = _FakeFirstStage()
+                self.ema_active = False
+
+            @contextlib.contextmanager
+            def ema_scope(self):
+                self.ema_active = True
+                events.append("ema_enter")
+                try:
+                    yield None
+                finally:
+                    self.ema_active = False
+                    events.append("ema_exit")
+
+            def get_learned_conditioning(self, xc):
+                self.last_xc = xc
+                assert self.ema_active, "must call inside ema_scope"
+                assert self.first_stage_model.h_padded is False
+                assert self.first_stage_model.w_padded is False
+                assert self.first_stage_model.pad_h == 0
+                assert self.first_stage_model.pad_w == 0
+                assert isinstance(xc, dict) and set(xc.keys()) == {"prev_frame", "next_frame"}
+                h, w = xc["prev_frame"].shape[-2:]
+                events.append(("cond", h, w))
+                c = torch.zeros((1, 6, h // 32, w // 32), dtype=xc["prev_frame"].dtype)
+                return c, ["phi_p"], ["phi_n"]
+
+            def decode_first_stage(self, samples, xc, phi_prev_list, phi_next_list):
+                assert self.ema_active, "must call inside ema_scope"
+                assert isinstance(xc, dict) and set(xc.keys()) == {"prev_frame", "next_frame"}
+                assert phi_prev_list == ["phi_p"] and phi_next_list == ["phi_n"]
+                assert samples.shape[1] == self.channels
+                events.append(("decode", tuple(samples.shape)))
+                # Return mid-gray outside [-1, 1] to confirm clamp(-1, 1)
+                return torch.full_like(xc["prev_frame"], 2.0)
+
+        class _FakeSampler:
+            def sample(self, S, conditioning, batch_size, shape, verbose, eta):
+                events.append(("sample", S, tuple(conditioning.shape), batch_size, tuple(shape), verbose, eta))
+                return torch.zeros((batch_size,) + tuple(shape), dtype=conditioning.dtype), {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "configs", "ldm"), exist_ok=True)
+            cfg_path = os.path.join(tmp, "configs", "ldm", "ldmvfi-vqflow-f32-c256-concat_max.yaml")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write("model:\n  target: dummy\n")
+            ckpt_path = os.path.join(tmp, "dummy.ckpt")
+            with open(ckpt_path, "wb") as f:
+                f.write(b"dummy")
+
+            parser = LDMVFIAdapter.build_arg_parser()
+            args = parser.parse_args(
+                [
+                    "--offline",
+                    "--manifest",
+                    os.path.join(tmp, "m.json"),
+                    "--output_dir",
+                    os.path.join(tmp, "out"),
+                    "--repo_dir",
+                    tmp,
+                    "--ckpt_path",
+                    ckpt_path,
+                    "--ddim_steps",
+                    "12",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            self.assertEqual(args.ddim_eta, 1.0)
+            self.assertEqual(args.seed, 0)
+
+            with mock.patch.object(LDMVFIAdapter, "setup_model", lambda self: None):
+                adapter = LDMVFIAdapter(args)
+            adapter.model = _FakeLDMVFIModel()
+            adapter.sampler = _FakeSampler()
+
+            # 4x interpolation over 3 keyframes -> 2 intervals * 3 bisections * 12 steps = 72 NFE
+            # Use non-multiple-of-64 height/width (96x128 or 100x130) to confirm no external divisor=64 pad
+            kfs = [Image.new("RGB", (130, 100), color=(i * 40, 10, 20)) for i in range(3)]
+            task = BenchmarkClipTask(
+                clip_id="mock_ldmvfi_4x",
+                dataset="mock",
+                subset="val",
+                interp_factor=4,
+                num_frames=9,
+                keyframe_positions=[0, 4, 8],
+                interp_positions=[1, 2, 3, 5, 6, 7],
+                gt_frame_paths=[f"f_{i}.png" for i in range(9)],
+            )
+            preds, total_nfe = adapter.interpolate_clip(kfs, task)
+            self.assertEqual(len(preds), 9)
+            self.assertEqual(preds[1].size, (130, 100))
+            self.assertEqual(total_nfe, 2 * 3 * 12)
+            # First generated frame should be clamped to 255 (from 2.0 -> 1.0)
+            self.assertEqual(np.asarray(preds[1]).min(), 255)
+            self.assertIn("ema_enter", events)
+            self.assertIn("ema_exit", events)
+            self.assertIn(("cond", 100, 130), events)
+            self.assertIn(("sample", 12, (1, 6, 3, 4), 1, (3, 3, 4), False, 1.0), events)
+            self.assertIn(("decode", (1, 3, 3, 4)), events)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
