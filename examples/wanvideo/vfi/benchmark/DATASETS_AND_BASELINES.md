@@ -192,7 +192,7 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
 | **RIFE v4.x**<br>*(ECCV'22 实时光流标杆)* | https://github.com/hzwer/Practical-RIFE (`train_log/` 权重包) | `python examples/wanvideo/vfi/benchmark/adapters/rife_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/Practical-RIFE --ckpt_path /path/to/Practical-RIFE/train_log --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 | **GIMM-VFI**<br>*(NeurIPS'24 隐式连续运动)* | https://github.com/GSeanCDAT/GIMM-VFI (`gimmvfi_r_arb.pt`) | `python examples/wanvideo/vfi/benchmark/adapters/gimm_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/GIMM-VFI --ckpt_path /path/to/gimmvfi_r_arb.pt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 | **BiM-VFI**<br>*(CVPR'25 非均匀双向运动)* | https://github.com/KAIST-VICLab/BiM-VFI | `python examples/wanvideo/vfi/benchmark/adapters/bim_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/BiM-VFI --ckpt_path /path/to/bim_vfi.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
-| **EDEN**<br>*(CVPR'25 两步大运动扩散)* | https://github.com/bbldCVer/EDEN (`checkpoints/`) | `python examples/wanvideo/vfi/benchmark/adapters/eden_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/EDEN --ckpt_path /path/to/EDEN/checkpoints --output_dir <out_dir> --spatial_protocol resize_crop_480p --use_official_cli` |
+| **EDEN**<br>*(CVPR'25 两步大运动扩散)* | https://github.com/bbldCVer/EDEN (`zhZ524/EDEN`: `eden.pt`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/eden_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/EDEN --ckpt_path /path/to/EDEN/checkpoints/eden.pt --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡将 `torchrun ...` 换为 `python`)* |
 | **LDF-VFI**<br>*(CVPR'26 自回归块扩散)* | https://github.com/xypeng9903/LDF-VFI (`onecat-ai/LDF-VFI`: `transformer/` + `Wan2.1_VAE_cond_v2.pth`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/ldf_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDF-VFI --ckpt_path /path/to/LDF-VFI/transformer --cond_vae_path /path/to/LDF-VFI/Wan2.1_VAE_cond_v2.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡直接将 `torchrun ...` 换为 `python`)* |
 | **LDMVFI**<br>*(AAAI'24 潜在扩散 + VQ-FIGAN)* | https://github.com/danier97/LDMVFI (`ldmvfi-vqflow-f32-c256-concat_max.ckpt`) | `python examples/wanvideo/vfi/benchmark/adapters/ldmvfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDMVFI --ckpt_path /path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 
@@ -229,3 +229,45 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
   ```
   `ldf_vfi_adapter.py` 自动兼容 `--ckpt_path` 指向 `.../transformer` 或其父目录，且当 `--cond_vae_path` 省略时会自动在同级/父级目录查找 `Wan2.1_VAE_cond_v2.pth`；默认已启用官方评估配置（`--attention_type slide_chunk_all_block_2x1x1`、`--vae_type wan2_1_cond_v2`、`--sample_steps 16`、`--sigma_shift 8.0`、`--t_cond 0.1`、`--num_frames 60`、`--chunk_len 20`、`--tile_min_h 256`、`--tile_min_w 256`、`--tile_stride_h 192`、`--tile_stride_w 192`、`--vae_batch_size 16`、`--seed 42`），并默认复用 `vae` 作为 `lq_encoder` 以减半 VAE 显存占用。
 - **运行环境隔离**：`ldf_vfi_adapter.py` 不依赖 `diffsynth`、`torchcodec` 或 `cupy`，直接在 LDF-VFI 对应 Conda 环境（`python=3.11, torch>=2.5.1, diffusers>=0.33.1, einops, safetensors, pillow, numpy, tqdm`）运行推理即可；推理结束后切回 `diffsynth-studio` 环境，执行 `evaluate_benchmark.py --offline` 与 `export_leaderboard.py` 完成统一口径打分与排行榜合并（**切勿混用** LDF-VFI 仓库自带 `calculate_metrics.py`/`calculate_fvd.py` 的分数）。
+
+### 3.3 `EDEN` 离线测评补充说明
+
+- **权重与源码结构**（源码 `https://github.com/bbldCVer/EDEN`，合并推理权重来自 HuggingFace `zhZ524/EDEN`）：
+  ```text
+  /path/to/EDEN/
+  ├── configs/eval_eden.yaml       # 默认自动读取标定常数 (cos_sim_mean/std, vae_scaler/shift) 与 model_args
+  ├── checkpoints/eden.pt          # HuggingFace zhZ524/EDEN 下载的合并权重（含 ckpt["eden"]，非训练阶段 eden_dit/eden_vae）
+  └── src/models/EDEN.py           # 适配器直接进程内加载，无需修改 EDEN 仓库任何文件
+  ```
+  `eden_adapter.py` 同时兼容 `--ckpt_path` 指向 `.../eden.pt` 文件、指向含 `eden.pt` 的目录或省略（按 `eval_eden.yaml` 自动查找）；完整复现官方推理协议：先在 **unpadded** 帧上计算 `difference` 余弦相似度条件，再经官方 `InputPadder`（`mode="replicate"`, `divisor=32`）填充，采用官方非均匀 2 步 Euler 网格 `[0.0, 0.75, 1.0]`（`NFE=2/pair`，`4x/8x/16x` 经递归二分累加精确 NFE），默认 FP32（`--mixed_precision no`）与逐 clip `--seed 0`。
+- **免老环境直接运行（零 `cupy`/`lpips`/`cv2`/`torchdiffeq`/强制 `xformers` 依赖）**：`eden_adapter.py` 绕过了官方 `src/utils/__init__.py` 中仅评测才用到的 `cal_metrics`/`flolpips`/`cupy` 级联导入，并内置纯 PyTorch Euler 积分与 `--attn_backend auto`（CUDA 下有 `xformers` 优先使用 `xformers`，缺失则自动回退 PyTorch 2.x 原生 `SDPA`，在 1080p/4K `native_pad` 下同样 $O(N)$ 显存不 OOM）。因此**可直接复用 `diffsynth-studio` Conda 环境运行**，无需额外配置旧版 `torch==2.0.1 + cupy-cuda11x + xformers==0.0.22`。
+- **标准评测与排行榜合入（切勿使用官方 `EDEN/eval.py` 分数）**：官方 `EDEN/eval.py` 存在 SNU-FILM 截掉最后 1 组样本（`testlist[:-1]`）、单卡 `model.module` 报错、多卡尾部重复计权、`cal_lpips` 漏 `no_grad`、3D 体积 SSIM 与本框架口径不一致及仅支持 2× 三元组等问题。请统一通过 `eden_adapter.py` 将预测输出至 `${EVAL_ROOT}/${MANIFEST_STEM}/${PROTO}/eden`，再用 `evaluate_benchmark.py --offline` 与 `export_leaderboard.py` 统一打分并合入排行榜：
+  ```bash
+  # 1) 8 卡并行推理（测精准单卡稳态速度时换为 python）
+  torchrun --standalone --nproc_per_node=8 \
+    examples/wanvideo/vfi/benchmark/adapters/eden_adapter.py \
+    --offline \
+    --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+    --repo_dir /path/to/EDEN \
+    --ckpt_path /path/to/EDEN/checkpoints/eden.pt \
+    --output_dir ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/eden \
+    --method_tag eden \
+    --spatial_protocol resize_crop_480p \
+    --height 480 --width 832 \
+    --skip_existing
+
+  # 2) 统一离线多维打分与排行榜更新
+  torchrun --standalone --nproc_per_node=8 \
+    examples/wanvideo/vfi/benchmark/evaluate_benchmark.py \
+    --offline \
+    --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+    --pred_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/eden \
+    --spatial_protocol resize_crop_480p \
+    --height 480 --width 832 \
+    --metric_weights_dir ./vfi_metric_weights
+
+  python examples/wanvideo/vfi/benchmark/export_leaderboard.py \
+    --search_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x \
+    --output_dir ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/leaderboards \
+    --reference_method linear
+  ```
