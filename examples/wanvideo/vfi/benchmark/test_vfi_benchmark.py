@@ -2186,6 +2186,427 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertAlmostEqual(summ["primary_steady_state"]["max_vram_alloc_post_cache_free_gib"], 12.22, places=6)
             self.assertAlmostEqual(summ["primary_steady_state"]["max_vram_peak_post_denoise_gib"], 16.9, places=6)
 
+    def test_18_ldf_vfi_adapter_in_process_skip_concat_nfe_and_resume_guard(self):
+        from examples.wanvideo.vfi.benchmark.adapters.ldf_vfi_adapter import (
+            LDFVFIAdapter,
+            build_ldf_vfi_timesteps,
+            run_ldf_vfi_skip_concat,
+            upsample_temporal,
+        )
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            BenchmarkClipTask,
+            BenchmarkManifest,
+            build_uniform_positions,
+            load_prediction_frames_png,
+        )
+
+        # 1) Pure-PyTorch `upsample_temporal` & timestep schedule sanity checks
+        x_kf = torch.arange(2 * 3 * 4 * 4, dtype=torch.uint8).reshape(2, 3, 4, 4)
+        msk_5 = torch.tensor([True, False, False, False, True], dtype=torch.bool)
+        up_near = upsample_temporal(x_kf, msk_5, mode="nearest")
+        self.assertEqual(tuple(up_near.shape), (5, 3, 4, 4))
+        self.assertTrue(torch.equal(up_near[0], x_kf[0]))
+        self.assertTrue(torch.equal(up_near[1], x_kf[0]))
+        self.assertTrue(torch.equal(up_near[3], x_kf[1]))
+        self.assertTrue(torch.equal(up_near[4], x_kf[1]))
+        up_pad = upsample_temporal(x_kf, msk_5, mode="pad")
+        self.assertTrue(torch.equal(up_pad[0], x_kf[0]))
+        self.assertTrue(torch.equal(up_pad[4], x_kf[1]))
+        self.assertEqual(int(up_pad[1:4].sum().item()), 0)
+
+        ts_sched = build_ldf_vfi_timesteps(num_steps=4, t_shift=8.0)
+        self.assertEqual(len(ts_sched), 5)
+        self.assertAlmostEqual(ts_sched[0], 1.0, places=6)
+        self.assertAlmostEqual(ts_sched[-1], 0.0, places=6)
+        self.assertTrue(all(ts_sched[i] > ts_sched[i + 1] for i in range(4)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2) Build a faithful mock LDF-VFI repository matching `training/models/{__init__,precond}.py`
+            repo_dir = os.path.join(tmp, "LDF-VFI")
+            os.makedirs(os.path.join(repo_dir, "training", "models"), exist_ok=True)
+            with open(os.path.join(repo_dir, "training", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(repo_dir, "training", "models", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("from .precond import WanTransformer3DModel\n")
+            with open(os.path.join(repo_dir, "training", "models", "precond.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import json\n"
+                    "import math\n"
+                    "import os\n"
+                    "from types import SimpleNamespace\n"
+                    "import torch\n"
+                    "import torch.nn as nn\n"
+                    "import torch.nn.functional as F\n"
+                    "\n"
+                    "class WanTransformer3DModel(nn.Module):\n"
+                    "    def __init__(self, in_channels=36, out_channels=16):\n"
+                    "        super().__init__()\n"
+                    "        self.in_channels = in_channels\n"
+                    "        self.out_channels = out_channels\n"
+                    "        self.attention_type = 'slide_chunk_all_block'\n"
+                    "        self.scale = nn.Parameter(torch.tensor(0.05))\n"
+                    "        self.loaded_from = None\n"
+                    "        self.loaded_subfolder = None\n"
+                    "        self.loaded_local_only = None\n"
+                    "    @classmethod\n"
+                    "    def from_pretrained(cls, path, subfolder=None, local_files_only=False):\n"
+                    "        target = os.path.join(path, subfolder) if subfolder else path\n"
+                    "        cfg_path = os.path.join(target, 'config.json')\n"
+                    "        if not os.path.isfile(cfg_path):\n"
+                    "            raise OSError(f'Missing config.json in {target}')\n"
+                    "        with open(cfg_path, 'r', encoding='utf-8') as fh:\n"
+                    "            cfg = json.load(fh)\n"
+                    "        inst = cls(in_channels=cfg.get('in_channels', 36), out_channels=cfg.get('out_channels', 16))\n"
+                    "        inst.loaded_from = path\n"
+                    "        inst.loaded_subfolder = subfolder\n"
+                    "        inst.loaded_local_only = local_files_only\n"
+                    "        return inst\n"
+                    "    def set_attention_type(self, attn_type):\n"
+                    "        self.attention_type = attn_type\n"
+                    "    def forward(self, hidden_states, timestep):\n"
+                    "        assert hidden_states.ndim == 8, f'Expected 8D (b,nt,nh,nw,c,t,h,w), got {hidden_states.shape}'\n"
+                    "        assert hidden_states.shape[-4] == 36, f'Expected 36ch [xt,y,msk], got {hidden_states.shape[-4]}'\n"
+                    "        assert timestep.shape == hidden_states.shape[:4]\n"
+                    "        assert timestep.dtype == torch.long\n"
+                    "        xt = hidden_states[..., :16, :, :, :]\n"
+                    "        y = hidden_states[..., 16:32, :, :, :]\n"
+                    "        # Simple deterministic flow velocity pulling xt toward y\n"
+                    "        v = (xt - y) * (1.0 + self.scale.to(dtype=xt.dtype))\n"
+                    "        return SimpleNamespace(sample=v)\n"
+                    "\n"
+                    "class Precond(nn.Module):\n"
+                    "    def __init__(self, transformer, vae, lq_encoder, msk_encoder):\n"
+                    "        super().__init__()\n"
+                    "        self.transformer = transformer\n"
+                    "        self.vae = vae\n"
+                    "        self.lq_encoder = lq_encoder\n"
+                    "        self.msk_encoder = msk_encoder\n"
+                    "    def predict_v(self, xt, t, y, msk):\n"
+                    "        t_long = t.mul(1000).to(dtype=torch.long)\n"
+                    "        model_input = torch.cat([xt, y, msk], dim=-4)\n"
+                    "        return self.transformer(model_input, t_long).sample\n"
+                    "\n"
+                    "class SpatialTiledEncoder3D:\n"
+                    "    def __init__(self, tile_sample_min_height=128, tile_sample_min_width=128, tile_sample_min_time=20,\n"
+                    "                 tile_sample_stride_height=96, tile_sample_stride_width=96,\n"
+                    "                 spatial_compression_ratio=8, temporal_compression_ratio=4):\n"
+                    "        self.tile_sample_min_height = tile_sample_min_height\n"
+                    "        self.tile_sample_min_width = tile_sample_min_width\n"
+                    "        self.tile_sample_min_time = tile_sample_min_time\n"
+                    "        self.tile_sample_stride_height = tile_sample_stride_height\n"
+                    "        self.tile_sample_stride_width = tile_sample_stride_width\n"
+                    "        self.spatial_compression_ratio = spatial_compression_ratio\n"
+                    "        self.temporal_compression_ratio = temporal_compression_ratio\n"
+                    "    def _lat_grid(self, x):\n"
+                    "        b, _, t_tot, h, w = x.shape\n"
+                    "        assert t_tot % self.tile_sample_min_time == 0\n"
+                    "        nt = t_tot // self.tile_sample_min_time\n"
+                    "        nh = max(1, math.ceil(h / self.tile_sample_stride_height))\n"
+                    "        nw = max(1, math.ceil(w / self.tile_sample_stride_width))\n"
+                    "        t_lat = (self.tile_sample_min_time // 5) * 2\n"
+                    "        h_lat = self.tile_sample_stride_height // self.spatial_compression_ratio\n"
+                    "        w_lat = self.tile_sample_stride_width // self.spatial_compression_ratio\n"
+                    "        return b, nt, nh, nw, t_lat, h_lat, w_lat\n"
+                    "\n"
+                    "class MaskSpatialTiledEncoder3D(SpatialTiledEncoder3D):\n"
+                    "    def encode(self, x, for_train=False):\n"
+                    "        b, nt, nh, nw, t_lat, h_lat, w_lat = self._lat_grid(x)\n"
+                    "        return torch.zeros((b, nt, nh, nw, 4, t_lat, h_lat, w_lat), device=x.device, dtype=x.dtype)\n"
+                    "\n"
+                    "class SpatialTiledConditionEncoder3D(SpatialTiledEncoder3D):\n"
+                    "    pass\n"
+                    "\n"
+                    "class Wan2_1SpatialTiledEncoder3D(SpatialTiledEncoder3D):\n"
+                    "    def __init__(self, vae_path, batch_size, **kwargs):\n"
+                    "        super().__init__(**kwargs)\n"
+                    "        self.vae_path = vae_path\n"
+                    "        self.batch_size = batch_size\n"
+                    "        self.dtype = torch.bfloat16\n"
+                    "    def init(self, device):\n"
+                    "        self._ckpt = torch.load(self.vae_path, map_location=device)\n"
+                    "    def encode(self, x, for_train=False):\n"
+                    "        b, nt, nh, nw, t_lat, h_lat, w_lat = self._lat_grid(x)\n"
+                    "        return torch.zeros((b, nt, nh, nw, 16, t_lat, h_lat, w_lat), device=x.device, dtype=self.dtype)\n"
+                    "    def decode(self, z):\n"
+                    "        b, nt, _, t_lat, h_lat, w_lat = z.shape\n"
+                    "        t_out = nt * self.tile_sample_min_time\n"
+                    "        h_out = h_lat * self.spatial_compression_ratio\n"
+                    "        w_out = w_lat * self.spatial_compression_ratio\n"
+                    "        return torch.zeros((b, 3, t_out, h_out, w_out), device=z.device, dtype=z.dtype)\n"
+                    "\n"
+                    "class Wan2_1SpatialTiledConditionEncoder3D(SpatialTiledConditionEncoder3D):\n"
+                    "    def __init__(self, vae_path, batch_size, **kwargs):\n"
+                    "        super().__init__(**kwargs)\n"
+                    "        self.vae_path = vae_path\n"
+                    "        self.batch_size = batch_size\n"
+                    "        self.dtype = torch.bfloat16\n"
+                    "        self.bias = 0.0\n"
+                    "    def init(self, device):\n"
+                    "        payload = torch.load(self.vae_path, map_location=device)\n"
+                    "        self.bias = float(payload.get('bias', 0.0))\n"
+                    "    def encode(self, x, for_train=False):\n"
+                    "        b, nt, nh, nw, t_lat, h_lat, w_lat = self._lat_grid(x)\n"
+                    "        # Match real Wan2_1SpatialTiledConditionEncoder3Dv2 stochastic reparameterize\n"
+                    "        mean_val = x.mean().to(dtype=self.dtype)\n"
+                    "        z = torch.full((b, nt, nh, nw, 16, t_lat, h_lat, w_lat), mean_val, device=x.device, dtype=self.dtype)\n"
+                    "        return z + 0.01 * torch.randn_like(z)\n"
+                    "    def decode(self, z, cond, msk):\n"
+                    "        b, nt, _, t_lat, h_lat, w_lat = z.shape\n"
+                    "        assert cond.shape == (b, nt, 3, self.tile_sample_min_time, h_lat * self.spatial_compression_ratio, w_lat * self.spatial_compression_ratio)\n"
+                    "        assert msk.shape == (b, nt, 1, self.tile_sample_min_time, h_lat * self.spatial_compression_ratio, w_lat * self.spatial_compression_ratio)\n"
+                    "        # Combine cond with latent delta so outputs reflect both LQ cond and sampled latents\n"
+                    "        z_shift = z.mean(dim=(2, 3, 4, 5)).view(b, nt, 1, 1, 1, 1)\n"
+                    "        out = (cond + 0.05 * z_shift + self.bias).clamp(-1.0, 1.0)\n"
+                    "        return out.permute(0, 2, 1, 3, 4, 5).reshape(b, 3, nt * self.tile_sample_min_time, cond.shape[-2], cond.shape[-1])\n"
+                    "\n"
+                    "class Wan2_1SpatialTiledConditionEncoder3Dv2(Wan2_1SpatialTiledConditionEncoder3D):\n"
+                    "    pass\n"
+                )
+
+            # 3) Create mock weights directory matching HuggingFace `onecat-ai/LDF-VFI` layout
+            model_root = os.path.join(tmp, "weights_ldf_vfi")
+            tf_dir = os.path.join(model_root, "transformer")
+            os.makedirs(tf_dir, exist_ok=True)
+            with open(os.path.join(tf_dir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"in_channels": 36, "out_channels": 16}, f)
+            with open(os.path.join(tf_dir, "diffusion_pytorch_model.safetensors"), "wb") as f:
+                f.write(b"mock-weights-v1")
+            vae_pth = os.path.join(model_root, "Wan2.1_VAE_cond_v2.pth")
+            # Save dict containing a non-tensor float so PyTorch 2.6+ `weights_only=False` path is exercised
+            torch.save({"bias": 0.0, "meta": {"version": "cond_v2"}}, vae_pth)
+
+            # 4) Build manifests covering 33f 16x (odd native 77x53), 65f 4x, 41f 4x, and 3f 2x
+            def _make_manifest(name: str, num_frames: int, factor: int, width: int, height: int) -> str:
+                fdir = os.path.join(tmp, f"frames_{name}")
+                os.makedirs(fdir, exist_ok=True)
+                paths = []
+                for idx, im in enumerate(_make_moving_square_frames(num_frames, width=width, height=height)):
+                    p = os.path.join(fdir, f"{idx:04d}.png")
+                    im.save(p)
+                    paths.append(p)
+                kpos, ipos = build_uniform_positions(num_frames, factor)
+                task = BenchmarkClipTask(
+                    clip_id=f"clip_{name}",
+                    dataset="mock",
+                    subset=name,
+                    interp_factor=factor,
+                    num_frames=num_frames,
+                    keyframe_positions=kpos,
+                    interp_positions=ipos,
+                    gt_frame_paths=paths,
+                )
+                m = BenchmarkManifest(name=name, dataset="mock", subset=name, interp_factor=factor, clips=[task])
+                return m.save(os.path.join(tmp, f"{name}.json"))
+
+            m_33_16x = _make_manifest("xtest_33f_16x", 33, 16, width=77, height=53)
+            m_65_4x = _make_manifest("davis_65f_4x", 65, 4, width=96, height=64)
+            m_41_4x = _make_manifest("seq_41f_4x", 41, 4, width=96, height=64)
+            m_3_2x = _make_manifest("snu_3f_2x", 3, 2, width=96, height=64)
+
+            parser = LDFVFIAdapter.build_arg_parser()
+
+            # 5) Layout A: `--ckpt_path .../transformer` + explicit `--cond_vae_path` on 33f 16x odd native 77x53
+            out_33_exact = os.path.join(tmp, "out_33_exact")
+            adapter_a = LDFVFIAdapter(
+                parser.parse_args(
+                    [
+                        "--offline",
+                        "--manifest", m_33_16x,
+                        "--output_dir", out_33_exact,
+                        "--repo_dir", repo_dir,
+                        "--ckpt_path", tf_dir,
+                        "--cond_vae_path", vae_pth,
+                        "--spatial_protocol", "native_pad",
+                        "--sample_steps", "4",
+                        "--tile_min_h", "64", "--tile_min_w", "64",
+                        "--tile_stride_h", "48", "--tile_stride_w", "48",
+                        "--weight_dtype", "float32",
+                        "--warmup_runs", "0",
+                        "--save_preview_videos", "0",
+                        "--device", "cpu",
+                    ]
+                )
+            )
+            self.assertEqual(adapter_a.model.transformer.attention_type, "slide_chunk_all_block_2x1x1")
+            self.assertIsNone(adapter_a.model.transformer.loaded_subfolder)
+            self.assertTrue(adapter_a.model.transformer.loaded_local_only)
+            self.assertIs(adapter_a.model.lq_encoder, adapter_a.model.vae)
+            adapter_a.run()
+
+            with open(os.path.join(out_33_exact, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                eff_33_exact = json.load(f)
+            # 33f 16x default avoids wasted trailing chunk -> 1 chunk * 4 steps = 4 NFE!
+            self.assertEqual(eff_33_exact["per_clip"][0]["total_nfe"], 4)
+            preds_33_exact = load_prediction_frames_png(out_33_exact, "clip_xtest_33f_16x", 33)
+            self.assertEqual(preds_33_exact[0].size, (77, 53))
+
+            # 6) Layout B: `--ckpt_path <model_root>` (auto `subfolder="transformer"` + auto VAE discovery)
+            #    + `--use_official_padded_length`: 2 chunks (8 NFE), bit-exact identical on all 33 frames!
+            out_33_padded = os.path.join(tmp, "out_33_padded")
+            adapter_b = LDFVFIAdapter(
+                parser.parse_args(
+                    [
+                        "--offline",
+                        "--manifest", m_33_16x,
+                        "--output_dir", out_33_padded,
+                        "--repo_dir", repo_dir,
+                        "--ckpt_path", model_root,
+                        "--spatial_protocol", "native_pad",
+                        "--sample_steps", "4",
+                        "--tile_min_h", "64", "--tile_min_w", "64",
+                        "--tile_stride_h", "48", "--tile_stride_w", "48",
+                        "--weight_dtype", "float32",
+                        "--use_official_padded_length",
+                        "--duplicate_lq_encoder",
+                        "--warmup_runs", "0",
+                        "--save_preview_videos", "0",
+                        "--device", "cpu",
+                    ]
+                )
+            )
+            self.assertEqual(adapter_b.model.transformer.loaded_subfolder, "transformer")
+            self.assertIsNot(adapter_b.model.lq_encoder, adapter_b.model.vae)
+            adapter_b.run()
+
+            with open(os.path.join(out_33_padded, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                eff_33_padded = json.load(f)
+            self.assertEqual(eff_33_padded["per_clip"][0]["total_nfe"], 8)
+            preds_33_padded = load_prediction_frames_png(out_33_padded, "clip_xtest_33f_16x", 33)
+            for p_a, p_b in zip(preds_33_exact, preds_33_padded):
+                self.assertTrue(np.array_equal(np.asarray(p_a), np.asarray(p_b)))
+
+            # 7) Exact NFE across 65f 4x (3 chunks = 12), 41f 4x (2 chunks = 8), and 3f 2x (1 chunk = 4)
+            for m_path, expected_nfe, expected_len in (
+                (m_65_4x, 12, 65),
+                (m_41_4x, 8, 41),
+                (m_3_2x, 4, 3),
+            ):
+                out_case = os.path.join(tmp, f"out_{expected_len}")
+                LDFVFIAdapter(
+                    parser.parse_args(
+                        [
+                            "--offline",
+                            "--manifest", m_path,
+                            "--output_dir", out_case,
+                            "--repo_dir", repo_dir,
+                            "--ckpt_path", tf_dir,
+                            "--spatial_protocol", "native_pad",
+                            "--sample_steps", "4",
+                            "--tile_min_h", "64", "--tile_min_w", "64",
+                            "--tile_stride_h", "48", "--tile_stride_w", "48",
+                            "--weight_dtype", "float32",
+                            "--warmup_runs", "0",
+                            "--save_preview_videos", "0",
+                            "--device", "cpu",
+                        ]
+                    )
+                ).run()
+                with open(os.path.join(out_case, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                    eff_case = json.load(f)
+                self.assertEqual(eff_case["per_clip"][0]["total_nfe"], expected_nfe)
+                self.assertEqual(eff_case["per_clip"][0]["num_output_frames"], expected_len)
+
+            # 7b) Verify `LDFVFIAdapter` output integrates end-to-end with `evaluate_benchmark.py` & `export_leaderboard.py`
+            eval_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "evaluate_benchmark.py")
+            lb_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "export_leaderboard.py")
+            subprocess.run(
+                [
+                    sys.executable, eval_py, "--offline",
+                    "--manifest", m_33_16x,
+                    "--pred_dirs", out_33_exact,
+                    "--spatial_protocol", "native_pad",
+                    "--metrics", "psnr,ssim,boundary_jump",
+                    "--device", "cpu",
+                ],
+                check=True,
+            )
+            with open(os.path.join(out_33_exact, "eval_summary.json"), "r", encoding="utf-8") as f:
+                ev_ldf = json.load(f)
+            self.assertEqual(ev_ldf["num_valid_clips"], 1)
+            self.assertTrue(np.isfinite(ev_ldf["headline_metrics"]["psnr_interpolated"]))
+            lb_dir = os.path.join(tmp, "lb_ldf")
+            subprocess.run(
+                [sys.executable, lb_py, "--search_dirs", out_33_exact, "--output_dir", lb_dir],
+                check=True,
+            )
+            with open(os.path.join(lb_dir, "leaderboard.md"), "r", encoding="utf-8") as f:
+                lb_md = f.read()
+            self.assertIn("`ldf_vfi`", lb_md)
+
+            # 8) `--skip_existing` succeeds with matching config, fails fast on attention_type or VAE file overwrite
+            LDFVFIAdapter(
+                parser.parse_args(
+                    [
+                        "--offline",
+                        "--manifest", m_33_16x,
+                        "--output_dir", out_33_exact,
+                        "--repo_dir", repo_dir,
+                        "--ckpt_path", tf_dir,
+                        "--cond_vae_path", vae_pth,
+                        "--spatial_protocol", "native_pad",
+                        "--sample_steps", "4",
+                        "--tile_min_h", "64", "--tile_min_w", "64",
+                        "--tile_stride_h", "48", "--tile_stride_w", "48",
+                        "--weight_dtype", "float32",
+                        "--warmup_runs", "0",
+                        "--save_preview_videos", "0",
+                        "--skip_existing",
+                        "--device", "cpu",
+                    ]
+                )
+            ).run()
+
+            with self.assertRaises(RuntimeError) as cm_attn:
+                LDFVFIAdapter(
+                    parser.parse_args(
+                        [
+                            "--offline",
+                            "--manifest", m_33_16x,
+                            "--output_dir", out_33_exact,
+                            "--repo_dir", repo_dir,
+                            "--ckpt_path", tf_dir,
+                            "--cond_vae_path", vae_pth,
+                            "--attention_type", "full",
+                            "--spatial_protocol", "native_pad",
+                            "--sample_steps", "4",
+                            "--tile_min_h", "64", "--tile_min_w", "64",
+                            "--tile_stride_h", "48", "--tile_stride_w", "48",
+                            "--weight_dtype", "float32",
+                            "--warmup_runs", "0",
+                            "--save_preview_videos", "0",
+                            "--skip_existing",
+                            "--device", "cpu",
+                        ]
+                    )
+                ).run()
+            self.assertIn("attention_type", str(cm_attn.exception))
+
+            # Overwrite VAE weight file with different size -> `cond_vae_path_fp` catches it!
+            torch.save({"bias": 0.1, "extra_payload": list(range(64))}, vae_pth)
+            with self.assertRaises(RuntimeError) as cm_vae:
+                LDFVFIAdapter(
+                    parser.parse_args(
+                        [
+                            "--offline",
+                            "--manifest", m_33_16x,
+                            "--output_dir", out_33_exact,
+                            "--repo_dir", repo_dir,
+                            "--ckpt_path", tf_dir,
+                            "--cond_vae_path", vae_pth,
+                            "--spatial_protocol", "native_pad",
+                            "--sample_steps", "4",
+                            "--tile_min_h", "64", "--tile_min_w", "64",
+                            "--tile_stride_h", "48", "--tile_stride_w", "48",
+                            "--weight_dtype", "float32",
+                            "--warmup_runs", "0",
+                            "--save_preview_videos", "0",
+                            "--skip_existing",
+                            "--device", "cpu",
+                        ]
+                    )
+                ).run()
+            self.assertIn("cond_vae_path_fp", str(cm_vae.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -193,11 +193,12 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
 | **GIMM-VFI**<br>*(NeurIPS'24 隐式连续运动)* | https://github.com/GSeanCDAT/GIMM-VFI (`gimmvfi_r_arb.pt`) | `python examples/wanvideo/vfi/benchmark/adapters/gimm_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/GIMM-VFI --ckpt_path /path/to/gimmvfi_r_arb.pt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 | **BiM-VFI**<br>*(CVPR'25 非均匀双向运动)* | https://github.com/KAIST-VICLab/BiM-VFI | `python examples/wanvideo/vfi/benchmark/adapters/bim_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/BiM-VFI --ckpt_path /path/to/bim_vfi.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 | **EDEN**<br>*(CVPR'25 两步大运动扩散)* | https://github.com/bbldCVer/EDEN (`checkpoints/`) | `python examples/wanvideo/vfi/benchmark/adapters/eden_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/EDEN --ckpt_path /path/to/EDEN/checkpoints --output_dir <out_dir> --spatial_protocol resize_crop_480p --use_official_cli` |
-| **LDF-VFI**<br>*(CVPR'26 自回归块扩散)* | https://github.com/xypeng9903/LDF-VFI (`Wan2.1_VAE_cond_v2.pth` + DiT) | `python examples/wanvideo/vfi/benchmark/adapters/ldf_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDF-VFI --ckpt_path /path/to/ldf_dit.pth --cond_vae_path /path/to/Wan2.1_VAE_cond_v2.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
+| **LDF-VFI**<br>*(CVPR'26 自回归块扩散)* | https://github.com/xypeng9903/LDF-VFI (`onecat-ai/LDF-VFI`: `transformer/` + `Wan2.1_VAE_cond_v2.pth`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/ldf_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDF-VFI --ckpt_path /path/to/LDF-VFI/transformer --cond_vae_path /path/to/LDF-VFI/Wan2.1_VAE_cond_v2.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡直接将 `torchrun ...` 换为 `python`)* |
 | **LDMVFI**<br>*(AAAI'24 潜在扩散 + VQ-FIGAN)* | https://github.com/danier97/LDMVFI (`ldmvfi-vqflow-f32-c256-concat_max.ckpt`) | `python examples/wanvideo/vfi/benchmark/adapters/ldmvfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDMVFI --ckpt_path /path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 
 ### 3.1 预览对比视频生成（自动出图 & 离线补建 / 多方法同屏对比）
 
+- **多卡并行推理**：所有继承自 `ExternalVFIAdapter` 的适配器现均支持 `torchrun --standalone --nproc_per_node=8`（纯 CPU `gloo` 后端，12h 超时，自动按待处理 clip 均衡分片并汇总 `efficiency_summary.json` / `run_meta.json`）；单卡稳态测速时直接用 `python` 启动即可。
 - **推理期自动保存预览**：所有外部适配器（继承自 `ExternalVFIAdapter`）与 `run_benchmark_infer.py` 均支持 `--save_preview_videos N`（默认 `4`，`0` 关闭、`<0` 全部）与 `--preview_fps <fps>`，在测速统计之后于 `<output_dir>/previews/` 下写出 `[Low-FPS | Pred | GT]` 对比 MP4。
 - **从已有 `predictions/` 离线补建（单方法 / 多方法同屏）**：使用 `examples/wanvideo/vfi/benchmark/render_previews.py`：
   ```bash
@@ -217,3 +218,14 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
     --layout grid --grid_cols 3 --fps 15 \
     --output_dir <dir>/compare_previews
   ```
+
+### 3.2 `LDF-VFI` 离线测评补充说明
+
+- **权重目录结构**（来自 HuggingFace `onecat-ai/LDF-VFI`）：
+  ```text
+  /path/to/LDF-VFI-weights/
+  ├── transformer/                 # Diffusers 格式 DiT 目录（含 config.json 与 *.safetensors）
+  └── Wan2.1_VAE_cond_v2.pth       # Conditional Wan2.1 VAE 解码器权重
+  ```
+  `ldf_vfi_adapter.py` 自动兼容 `--ckpt_path` 指向 `.../transformer` 或其父目录，且当 `--cond_vae_path` 省略时会自动在同级/父级目录查找 `Wan2.1_VAE_cond_v2.pth`；默认已启用官方评估配置（`--attention_type slide_chunk_all_block_2x1x1`、`--vae_type wan2_1_cond_v2`、`--sample_steps 16`、`--sigma_shift 8.0`、`--t_cond 0.1`、`--num_frames 60`、`--chunk_len 20`、`--tile_min_h 256`、`--tile_min_w 256`、`--tile_stride_h 192`、`--tile_stride_w 192`、`--vae_batch_size 16`、`--seed 42`），并默认复用 `vae` 作为 `lq_encoder` 以减半 VAE 显存占用。
+- **运行环境隔离**：`ldf_vfi_adapter.py` 不依赖 `diffsynth`、`torchcodec` 或 `cupy`，直接在 LDF-VFI 对应 Conda 环境（`python=3.11, torch>=2.5.1, diffusers>=0.33.1, einops, safetensors, pillow, numpy, tqdm`）运行推理即可；推理结束后切回 `diffsynth-studio` 环境，执行 `evaluate_benchmark.py --offline` 与 `export_leaderboard.py` 完成统一口径打分与排行榜合并（**切勿混用** LDF-VFI 仓库自带 `calculate_metrics.py`/`calculate_fvd.py` 的分数）。

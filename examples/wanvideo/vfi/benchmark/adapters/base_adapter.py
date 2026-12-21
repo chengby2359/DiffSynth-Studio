@@ -12,7 +12,10 @@ import traceback
 from abc import ABC, abstractmethod
 from typing import Callable, Optional
 
+os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
+
 import torch
+import torch.distributed as dist
 from PIL import Image
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", ".."))
@@ -227,7 +230,40 @@ class ExternalVFIAdapter(ABC):
             raise FileNotFoundError(f"`--repo_dir` does not exist: `{self.repo_dir}`")
         if self.repo_dir not in sys.path:
             sys.path.insert(0, self.repo_dir)
-        self.setup_model()
+        self.is_dist = False
+        self.rank = 0
+        self.world_size = 1
+        self.local_rank = 0
+        self._owns_dist_group = False
+        self._init_distributed()
+        try:
+            self.setup_model()
+        except Exception:
+            if self.is_dist and self._owns_dist_group and dist.is_initialized():
+                dist.destroy_process_group()
+            raise
+
+    def _init_distributed(self) -> None:
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if world_size <= 1:
+            return
+        rank = int(os.environ.get("RANK", "0"))
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        if torch.cuda.is_available() and str(self.args.device).startswith("cuda"):
+            torch.cuda.set_device(local_rank)
+            self.args.device = f"cuda:{local_rank}"
+        # Pure CPU-side `barrier` / `all_gather_object` only: use `gloo` to avoid NCCL's 480s watchdog abort.
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="env://",
+                timeout=datetime.timedelta(hours=12),
+            )
+            self._owns_dist_group = True
+        self.is_dist = True
+        self.rank = rank
+        self.world_size = world_size
+        self.local_rank = local_rank
 
     @abstractmethod
     def setup_model(self) -> None:
@@ -282,6 +318,15 @@ class ExternalVFIAdapter(ABC):
         }
 
     def run(self) -> None:
+        try:
+            self._run_impl()
+            if self.is_dist and dist.is_initialized():
+                dist.barrier()
+        finally:
+            if self.is_dist and self._owns_dist_group and dist.is_initialized():
+                dist.destroy_process_group()
+
+    def _run_impl(self) -> None:
         manifest = BenchmarkManifest.load(self.args.manifest)
         clips = manifest.clips[: self.args.max_clips] if self.args.max_clips is not None else manifest.clips
         abs_out = os.path.abspath(self.args.output_dir)
@@ -292,46 +337,55 @@ class ExternalVFIAdapter(ABC):
         existing_meta = validate_skip_existing_run_meta(abs_out, infer_config) if self.args.skip_existing else None
         allow_legacy_unmarked = should_allow_legacy_unmarked_clips(existing_meta) if self.args.skip_existing else False
 
-        os.makedirs(abs_out, exist_ok=True)
-        run_meta_path = os.path.join(abs_out, "run_meta.json")
-        if not self.args.skip_existing:
-            prepare_fresh_overwrite_dir(abs_out)
-        if (not self.args.skip_existing) or (not os.path.isfile(run_meta_path)):
-            write_json_atomic(
-                run_meta_path,
-                {
-                    "status": "running",
-                    "method": self.method_name,
-                    "method_tag": method_tag,
-                    "repo_dir": self.repo_dir,
-                    "ckpt_path": self.args.ckpt_path,
-                    "manifest_name": manifest.name,
-                    "manifest_hash": manifest.manifest_hash,
-                    "dataset": manifest.dataset,
-                    "subset": manifest.subset,
-                    "interp_factor": manifest.interp_factor,
-                    "spatial_protocol": self.args.spatial_protocol,
-                    "target_480p_size": infer_config["target_480p_size"],
-                    "offline": is_offline_mode(self.args.offline),
-                    "infer_config": infer_config,
-                    "infer_config_hash": infer_config_hash,
-                    "clip_meta_version": CLIP_META_VERSION,
-                    "num_total_clips": len(clips),
-                    "num_failed_clips": 0,
-                    "failed_clips": [],
-                    "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                },
-            )
-
         save_preview_limit = int(getattr(self.args, "save_preview_videos", 0))
         preview_fps_override = getattr(self.args, "preview_fps", None)
-        if save_preview_limit != 0:
-            os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
 
-        profiler = TaskEfficiencyProfiler(device=self.args.device)
-        failures: list[dict] = []
-        exec_idx = 0
+        if self.rank == 0:
+            os.makedirs(abs_out, exist_ok=True)
+            if save_preview_limit != 0:
+                os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
+            run_meta_path = os.path.join(abs_out, "run_meta.json")
+            if not self.args.skip_existing:
+                prepare_fresh_overwrite_dir(abs_out)
+            if (not self.args.skip_existing) or (not os.path.isfile(run_meta_path)):
+                write_json_atomic(
+                    run_meta_path,
+                    {
+                        "status": "running",
+                        "method": self.method_name,
+                        "method_tag": method_tag,
+                        "repo_dir": self.repo_dir,
+                        "ckpt_path": self.args.ckpt_path,
+                        "manifest_name": manifest.name,
+                        "manifest_hash": manifest.manifest_hash,
+                        "dataset": manifest.dataset,
+                        "subset": manifest.subset,
+                        "interp_factor": manifest.interp_factor,
+                        "spatial_protocol": self.args.spatial_protocol,
+                        "target_480p_size": infer_config["target_480p_size"],
+                        "offline": is_offline_mode(self.args.offline),
+                        "infer_config": infer_config,
+                        "infer_config_hash": infer_config_hash,
+                        "clip_meta_version": CLIP_META_VERSION,
+                        "num_total_clips": len(clips),
+                        "num_failed_clips": 0,
+                        "failed_clips": [],
+                        "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    },
+                )
+            if self.is_dist:
+                print(
+                    f"[{method_tag}] Manifest: `{manifest.name}` ({len(clips)} clips, {manifest.interp_factor}x) | "
+                    f"Protocol: `{self.args.spatial_protocol}` | GPUs: {self.world_size} | "
+                    f"Offline: {is_offline_mode(self.args.offline)}",
+                    flush=True,
+                )
 
+        if self.is_dist:
+            dist.barrier()
+
+        pending_items: list[tuple[int, BenchmarkClipTask]] = []
+        skipped_count = 0
         for idx, task in enumerate(clips):
             if self.args.skip_existing and has_complete_prediction_pngs(
                 abs_out,
@@ -340,8 +394,31 @@ class ExternalVFIAdapter(ABC):
                 expected_config_hash=infer_config_hash,
                 allow_legacy_unmarked=allow_legacy_unmarked,
             ):
-                print(f"[{method_tag} | {idx + 1}/{len(clips)}] Skipping existing `{task.clip_id}`.")
+                skipped_count += 1
+                if not self.is_dist:
+                    print(f"[{method_tag} | {idx + 1}/{len(clips)}] Skipping existing `{task.clip_id}`.", flush=True)
                 continue
+            pending_items.append((idx, task))
+
+        if self.is_dist and self.rank == 0 and skipped_count > 0:
+            print(
+                f"[{method_tag}] Skipped {skipped_count}/{len(clips)} existing clips; "
+                f"sharding {len(pending_items)} remaining clips across {self.world_size} ranks.",
+                flush=True,
+            )
+
+        my_items = pending_items[self.rank :: self.world_size] if self.is_dist else pending_items
+
+        profiler = TaskEfficiencyProfiler(device=self.args.device)
+        local_failures: list[dict] = []
+        exec_idx = 0
+
+        for local_i, (global_idx, task) in enumerate(my_items):
+            prefix = (
+                f"[{method_tag} | GPU {self.rank}/{self.world_size} | {local_i + 1}/{len(my_items)}]"
+                if self.is_dist
+                else f"[{method_tag} | {global_idx + 1}/{len(clips)}]"
+            )
             try:
                 raw_gt, fps = load_task_raw_gt_frames(task)
                 eval_gt = apply_eval_spatial_protocol(
@@ -391,7 +468,7 @@ class ExternalVFIAdapter(ABC):
                     efficiency_record=rec,
                 )
 
-                save_preview = save_preview_limit < 0 or idx < save_preview_limit
+                save_preview = save_preview_limit < 0 or global_idx < save_preview_limit
                 if save_preview:
                     try:
                         cmp_frames = build_side_by_side_frames(
@@ -402,67 +479,84 @@ class ExternalVFIAdapter(ABC):
                         out_fps = float(preview_fps_override) if preview_fps_override is not None else float(fps)
                         save_preview_video(cmp_frames, preview_path, fps=out_fps)
                     except Exception as prev_err:
-                        print(f"[{method_tag}] Warning: failed to write preview MP4 for `{task.clip_id}`: {prev_err}")
+                        print(f"[{method_tag}] Warning: failed to write preview MP4 for `{task.clip_id}`: {prev_err}", flush=True)
                 exec_idx += 1
                 print(
-                    f"[{method_tag} | {idx + 1}/{len(clips)}] Done `{task.clip_id}` ({rec['resolution']}) | "
-                    f"E2E={rec['e2e_s']:.3f}s (NFE={total_nfe})"
+                    f"{prefix} Done `{task.clip_id}` ({rec['resolution']}) | "
+                    f"E2E={rec['e2e_s']:.3f}s (NFE={total_nfe})",
+                    flush=True,
                 )
             except Exception as e:
-                failures.append({"clip_id": task.clip_id, "error": str(e)})
-                print(f"[{method_tag} | {idx + 1}/{len(clips)}] FAILED `{task.clip_id}`: {e}\n{traceback.format_exc()}")
+                fail_entry = {"clip_id": task.clip_id, "error": str(e)}
+                if self.is_dist:
+                    fail_entry["rank"] = self.rank
+                local_failures.append(fail_entry)
+                print(f"{prefix} FAILED `{task.clip_id}`: {e}\n{traceback.format_exc()}", flush=True)
 
-        eff_path = os.path.join(abs_out, "efficiency_summary.json")
-        had_existing_eff = os.path.isfile(eff_path)
-        persisted_eff = (
-            load_persisted_clip_efficiency_records(
-                abs_out,
-                [t.clip_id for t in clips],
-                expected_config_hash=infer_config_hash,
-            )
-            if self.args.skip_existing
-            else None
-        )
-        save_efficiency_summary(
-            path=eff_path,
-            method_tag=method_tag,
-            new_records=profiler.records,
-            measured_task_tflops=profiler.measured_task_tflops,
-            merge_existing=self.args.skip_existing,
-            persisted_records=persisted_eff,
-            num_total_clips=len(clips),
-        )
-        all_have_clip_meta = all(
-            os.path.isfile(os.path.join(clip_prediction_dir(abs_out, t.clip_id), CLIP_META_FILENAME))
-            for t in clips
-        )
-        run_meta = {
-            "status": "completed" if len(failures) == 0 else "completed_with_failures",
-            "method": self.method_name,
-            "method_tag": method_tag,
-            "repo_dir": self.repo_dir,
-            "ckpt_path": self.args.ckpt_path,
-            "manifest_name": manifest.name,
-            "manifest_hash": manifest.manifest_hash,
-            "dataset": manifest.dataset,
-            "subset": manifest.subset,
-            "interp_factor": manifest.interp_factor,
-            "spatial_protocol": self.args.spatial_protocol,
-            "target_480p_size": infer_config["target_480p_size"],
-            "offline": is_offline_mode(self.args.offline),
-            "infer_config": infer_config,
-            "infer_config_hash": infer_config_hash,
-            "num_total_clips": len(clips),
-            "num_failed_clips": len(failures),
-            "failed_clips": failures,
-            "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-        if not (allow_legacy_unmarked and not all_have_clip_meta):
-            run_meta["clip_meta_version"] = CLIP_META_VERSION
-        write_json_atomic(os.path.join(abs_out, "run_meta.json"), run_meta)
-        if self.args.skip_existing and not profiler.records and had_existing_eff:
-            print(
-                f"[{method_tag}] Preserved existing `efficiency_summary.json` (no new clips run) and updated `run_meta.json` under `{abs_out}`."
-            )
+        if self.is_dist:
+            gathered_recs = [None for _ in range(self.world_size)]
+            gathered_fails = [None for _ in range(self.world_size)]
+            dist.all_gather_object(gathered_recs, profiler.records)
+            dist.all_gather_object(gathered_fails, local_failures)
+            all_recs = [item for sub in gathered_recs for item in sub]
+            failures = [item for sub in gathered_fails for item in sub]
         else:
-            print(f"[{method_tag}] Saved predictions & `efficiency_summary.json` to `{abs_out}`.")
+            all_recs = profiler.records
+            failures = local_failures
+
+        if self.rank == 0:
+            eff_path = os.path.join(abs_out, "efficiency_summary.json")
+            had_existing_eff = os.path.isfile(eff_path)
+            persisted_eff = (
+                load_persisted_clip_efficiency_records(
+                    abs_out,
+                    [t.clip_id for t in clips],
+                    expected_config_hash=infer_config_hash,
+                )
+                if self.args.skip_existing
+                else None
+            )
+            save_efficiency_summary(
+                path=eff_path,
+                method_tag=method_tag,
+                new_records=all_recs,
+                measured_task_tflops=profiler.measured_task_tflops,
+                merge_existing=self.args.skip_existing,
+                persisted_records=persisted_eff,
+                num_total_clips=len(clips),
+            )
+            all_have_clip_meta = all(
+                os.path.isfile(os.path.join(clip_prediction_dir(abs_out, t.clip_id), CLIP_META_FILENAME))
+                for t in clips
+            )
+            run_meta = {
+                "status": "completed" if len(failures) == 0 else "completed_with_failures",
+                "method": self.method_name,
+                "method_tag": method_tag,
+                "repo_dir": self.repo_dir,
+                "ckpt_path": self.args.ckpt_path,
+                "manifest_name": manifest.name,
+                "manifest_hash": manifest.manifest_hash,
+                "dataset": manifest.dataset,
+                "subset": manifest.subset,
+                "interp_factor": manifest.interp_factor,
+                "spatial_protocol": self.args.spatial_protocol,
+                "target_480p_size": infer_config["target_480p_size"],
+                "offline": is_offline_mode(self.args.offline),
+                "infer_config": infer_config,
+                "infer_config_hash": infer_config_hash,
+                "num_total_clips": len(clips),
+                "num_failed_clips": len(failures),
+                "failed_clips": failures,
+                "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            if not (allow_legacy_unmarked and not all_have_clip_meta):
+                run_meta["clip_meta_version"] = CLIP_META_VERSION
+            write_json_atomic(os.path.join(abs_out, "run_meta.json"), run_meta)
+            if self.args.skip_existing and not all_recs and had_existing_eff:
+                print(
+                    f"[{method_tag}] Preserved existing `efficiency_summary.json` (no new clips run) and updated `run_meta.json` under `{abs_out}`.",
+                    flush=True,
+                )
+            else:
+                print(f"[{method_tag}] Saved predictions & `efficiency_summary.json` to `{abs_out}`.", flush=True)
