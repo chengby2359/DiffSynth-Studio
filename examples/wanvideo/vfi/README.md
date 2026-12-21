@@ -276,6 +276,18 @@ METHOD_TAG=wan2.2_5b_main100k_lr1e5_framewise_token_step12500_bidir_nfe25 \
 VFI_COND_MODE=framewise_token VFI_TOKEN_ATTN_MODE=bidirectional \
 NUM_STEPS=25 CFG_SCALE=1.0 SIGMA_SHIFT=5.0 SEED=0 PROTOCOLS=resize_crop_480p HEIGHT=480 WIDTH=832 \
 bash examples/wanvideo/vfi/benchmark/scripts/eval_ckpt_8xa100.sh
+
+# 7) 自动检测可供对比的评测目录并定向导出子集排行榜 / 多方法对比预览视频（交互向导 + CLI 双模式）
+#    默认写入独立隔离目录 `<manifest_root>/comparisons/<run_name>/`（不覆盖主 `leaderboards/`）
+#    交互模式在执行前会完整展示默认参数，直接回车按默认运行或输入编号按需修改：
+python examples/wanvideo/vfi/benchmark/compare_benchmarks.py
+# 仅列出全部可对比分组与方法：
+python examples/wanvideo/vfi/benchmark/compare_benchmarks.py --list
+# 非交互定向复现（免手填 --manifest，自动校验分辨率与共有预测 clips）：
+python examples/wanvideo/vfi/benchmark/compare_benchmarks.py \
+  --group davis_val_480p_65f_4x:resize_crop_480p \
+  --methods rife eden '*framewise_token*step12500' \
+  --action both --compare_name token_vs_sota --clip_ids breakdance parkour --fps 15
 ```
 
 ---

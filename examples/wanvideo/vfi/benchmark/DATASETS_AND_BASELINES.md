@@ -218,6 +218,23 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
     --layout grid --grid_cols 3 --fps 15 \
     --output_dir <dir>/compare_previews
   ```
+- **一键检测可对比目录 + 交互/CLI 定向输出子集排行榜与对比视频（推荐）**：使用 `examples/wanvideo/vfi/benchmark/compare_benchmarks.py` 自动扫描 `./outputs/vfi_benchmarks`（按 `(manifest, spatial_protocol)` 分组并自动关联 `./outputs/vfi_manifests`、校验分辨率与共有预测 clips），输出至独立隔离目录 `<manifest_root>/comparisons/<run_name>/`（不覆盖主 `leaderboards/`）：
+  ```bash
+  # 1) 启动终端交互向导（按编号选分组与方法；执行前集中展示全部默认参数，回车即运行或输编号修改）
+  python examples/wanvideo/vfi/benchmark/compare_benchmarks.py
+
+  # 2) 仅列出当前所有可供对比的分组与方法就绪状态/核心指标
+  python examples/wanvideo/vfi/benchmark/compare_benchmarks.py --list
+
+  # 3) 非交互定向对比若干方法并同时导出 leaderboard + render_preview（自动匹配 manifest 与分辨率）
+  python examples/wanvideo/vfi/benchmark/compare_benchmarks.py \
+    --group davis_val_480p_65f_4x:resize_crop_480p \
+    --methods rife eden '*framewise_token*step12500' wan2.2_vae_oracle \
+    --action both \
+    --compare_name token_vs_sota \
+    --clip_ids breakdance parkour \
+    --layout grid --grid_cols 3 --fps 15
+  ```
 
 ### 3.2 `LDF-VFI` 离线测评补充说明
 

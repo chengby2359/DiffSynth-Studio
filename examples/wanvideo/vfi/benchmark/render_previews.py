@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from typing import Optional
 
@@ -110,6 +111,76 @@ def _load_label_font(font_size: int) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _measure_text_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+) -> int:
+    try:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        return int(bbox[2] - bbox[0])
+    except Exception:
+        return len(text) * 8
+
+
+def _truncate_label_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+) -> str:
+    """
+    Middle-truncate overly long panel titles so they never overlap the right-aligned frame badge,
+    preserving both the model family prefix and experiment/step suffix.
+    """
+    if max_width <= 0 or not text:
+        return ""
+    if _measure_text_width(draw, text, font) <= max_width:
+        return text
+
+    ellipsis = "..."
+    if _measure_text_width(draw, ellipsis, font) > max_width:
+        return text[:1]
+
+    for keep in range(len(text) - 1, 1, -1):
+        left_n = max(1, (keep * 2) // 5)
+        right_n = max(1, keep - left_n)
+        cand = f"{text[:left_n]}{ellipsis}{text[-right_n:]}"
+        if _measure_text_width(draw, cand, font) <= max_width:
+            return cand
+    return ellipsis
+
+
+def _sanitize_filename_token(token: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(token).strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
+    return cleaned or "method"
+
+
+def parse_target_480p_size(meta: dict) -> Optional[tuple[int, int]]:
+    """
+    Parse `(width, height)` from a `run_meta.json` payload's `target_480p_size` field
+    (e.g. `"832x480"` -> `(832, 480)`, `"native"` -> `None`).
+    """
+    if not isinstance(meta, dict):
+        return None
+    raw = meta.get("target_480p_size")
+    if not raw and isinstance(meta.get("infer_config"), dict):
+        raw = meta["infer_config"].get("target_480p_size")
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if not val or val == "native":
+        return None
+    m = re.fullmatch(r"(\d+)\s*x\s*(\d+)", val)
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    if w <= 0 or h <= 0:
+        return None
+    return (w, h)
+
+
 def _annotate_panel(
     panel: Image.Image,
     title: str,
@@ -126,17 +197,16 @@ def _annotate_panel(
 
     # Subtle divider line between header and frame
     draw.line([(0, header_height - 1), (w, header_height - 1)], fill=(65, 72, 88), width=1)
-    draw.text((10, max(4, (header_height - 18) // 2)), title, fill=(242, 245, 250), font=use_font)
+
+    badge_w = _measure_text_width(draw, badge, use_font) if badge else 0
+    avail_title_w = (w - badge_w - 28) if badge else (w - 20)
+    display_title = _truncate_label_to_width(draw, title, use_font, avail_title_w)
+    draw.text((10, max(4, (header_height - 18) // 2)), display_title, fill=(242, 245, 250), font=use_font)
 
     if badge:
         is_key = "KEY" in badge
         badge_color = (90, 210, 140) if is_key else (255, 196, 86)
-        try:
-            bbox = draw.textbbox((0, 0), badge, font=use_font)
-            tw = bbox[2] - bbox[0]
-        except Exception:
-            tw = len(badge) * 8
-        draw.text((max(10, w - tw - 10), max(4, (header_height - 18) // 2)), badge, fill=badge_color, font=use_font)
+        draw.text((max(10, w - badge_w - 10), max(4, (header_height - 18) // 2)), badge, fill=badge_color, font=use_font)
     return canvas
 
 
@@ -436,7 +506,8 @@ def render_previews_from_args(args: argparse.Namespace) -> list[str]:
     written: list[str] = []
     for idx, task in enumerate(tasks):
         safe_name = task.clip_id.replace("/", "__")
-        fname = f"{safe_name}_{method_tags[0]}.mp4" if not is_multi else f"{safe_name}_compare.mp4"
+        safe_tag0 = _sanitize_filename_token(method_tags[0])
+        fname = f"{safe_name}_{safe_tag0}.mp4" if not is_multi else f"{safe_name}_compare.mp4"
         out_mp4 = os.path.join(out_dir, fname)
         if args.skip_existing and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 0:
             print(f"[RenderPreviews | {idx + 1}/{len(tasks)}] Skipping existing `{out_mp4}`.")

@@ -22,18 +22,71 @@ QUALITY_COLUMNS = [
 ]
 
 
+_SKIP_WALK_DIRS = frozenset(
+    {
+        "predictions",
+        "previews",
+        "comparisons",
+        "compare_previews",
+        "leaderboards",
+        "__pycache__",
+        ".git",
+    }
+)
+
+LEADERBOARD_SORT_SPECS: dict[str, tuple[str, str, bool]] = {
+    "psnr": ("headline", "psnr_interpolated", True),
+    "ssim": ("headline", "ssim_interpolated", True),
+    "lpips": ("headline", "lpips_alex_interpolated", False),
+    "flolpips": ("headline", "flolpips_interpolated", False),
+    "fid": ("headline", "fid", False),
+    "fvd_full": ("headline", "fvd_full", False),
+    "fvd_16f": ("headline", "fvd_16f", False),
+    "e2e_s": ("top", "e2e_s", False),
+}
+LEADERBOARD_SORT_CHOICES = ("name", "selection", *LEADERBOARD_SORT_SPECS.keys())
+
+
+def _sort_rows(rows: list[dict], sort_by: str = "name") -> list[dict]:
+    if sort_by == "selection":
+        return list(rows)
+    if sort_by == "name":
+        return sorted(rows, key=lambda r: r["method_tag"])
+    if sort_by not in LEADERBOARD_SORT_SPECS:
+        raise ValueError(f"Unsupported sort_by `{sort_by}`. Expected one of {LEADERBOARD_SORT_CHOICES}.")
+    src, key, higher_is_better = LEADERBOARD_SORT_SPECS[sort_by]
+
+    def _sort_key(r: dict):
+        raw = r["headline"].get(key) if src == "headline" else r.get(key)
+        if raw is None or not np.isfinite(raw):
+            return (1, 0.0, r["method_tag"])
+        val = float(raw)
+        return (0, -val if higher_is_better else val, r["method_tag"])
+
+    return sorted(rows, key=_sort_key)
+
+
 def discover_method_entries(search_paths: list[str]) -> list[dict]:
     found_dirs: list[str] = []
+    seen_dirs: set[str] = set()
     for sp in search_paths:
         abs_sp = os.path.abspath(sp)
         if os.path.isfile(os.path.join(abs_sp, "eval_summary.json")):
-            found_dirs.append(abs_sp)
+            if abs_sp not in seen_dirs:
+                seen_dirs.add(abs_sp)
+                found_dirs.append(abs_sp)
             continue
+        walk_found: list[str] = []
         for root, dirs, files in os.walk(abs_sp):
-            dirs.sort()
             if "eval_summary.json" in files:
-                found_dirs.append(root)
-    found_dirs = sorted(set(found_dirs))
+                walk_found.append(root)
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_WALK_DIRS]
+        for d in sorted(walk_found):
+            if d not in seen_dirs:
+                seen_dirs.add(d)
+                found_dirs.append(d)
 
     entries: list[dict] = []
     for d in found_dirs:
@@ -140,10 +193,14 @@ def compute_paired_win_rate(
     return f"{win_pct:.1f}% ({wins}W/{ties}T/{losses}L, N={total})"
 
 
-def render_markdown_tables(grouped: dict[tuple[str, str], list[dict]], reference_method: Optional[str] = None) -> str:
+def render_markdown_tables(
+    grouped: dict[tuple[str, str], list[dict]],
+    reference_method: Optional[str] = None,
+    sort_by: str = "name",
+) -> str:
     lines: list[str] = ["# VFI Public Benchmark Leaderboard\n"]
     for (manifest_name, spatial_protocol), rows in sorted(grouped.items()):
-        rows = sorted(rows, key=lambda r: r["method_tag"])
+        rows = _sort_rows(rows, sort_by=sort_by)
         lines.append(f"## Benchmark: `{manifest_name}` | Spatial Protocol: `{spatial_protocol}`\n")
 
         # Determine active rankings per column
@@ -191,7 +248,7 @@ def render_markdown_tables(grouped: dict[tuple[str, str], list[dict]], reference
     return "\n".join(lines)
 
 
-def render_latex_tables(grouped: dict[tuple[str, str], list[dict]]) -> str:
+def render_latex_tables(grouped: dict[tuple[str, str], list[dict]], sort_by: str = "name") -> str:
     blocks: list[str] = ["% Auto-generated LaTeX booktabs tables for VFI Benchmarks"]
     tex_cols = [
         ("psnr_interpolated", "PSNR$\\uparrow$", True, 2),
@@ -202,7 +259,7 @@ def render_latex_tables(grouped: dict[tuple[str, str], list[dict]]) -> str:
         ("fvd_full", "FVD$\\downarrow$", False, 2),
     ]
     for (manifest_name, spatial_protocol), rows in sorted(grouped.items()):
-        rows = sorted(rows, key=lambda r: r["method_tag"])
+        rows = _sort_rows(rows, sort_by=sort_by)
         col_ranks = {
             m_key: _rank_best_and_second([r["headline"].get(m_key) for r in rows], hib)
             for m_key, _, hib, _ in tex_cols
@@ -234,17 +291,25 @@ def render_latex_tables(grouped: dict[tuple[str, str], list[dict]]) -> str:
     return "\n".join(blocks)
 
 
-def write_csv_table(entries: list[dict], csv_path: str) -> None:
+def write_csv_table(entries: list[dict], csv_path: str, sort_by: str = "name") -> None:
     os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
     fieldnames = (
         ["manifest_name", "spatial_protocol", "method_tag", "valid_clips"]
         + [k for k, _, _, _ in QUALITY_COLUMNS]
         + ["e2e_s", "ms_per_frame", "nfe", "tflops", "peak_vram_gib"]
     )
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for e in entries:
+        grouped[(e["manifest_name"], e["spatial_protocol"])].append(e)
+
+    ordered_entries: list[dict] = []
+    for _, rows in sorted(grouped.items()):
+        ordered_entries.extend(_sort_rows(rows, sort_by=sort_by))
+
     with open(csv_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for r in sorted(entries, key=lambda x: (x["manifest_name"], x["spatial_protocol"], x["method_tag"])):
+        for r in ordered_entries:
             row = {
                 "manifest_name": r["manifest_name"],
                 "spatial_protocol": r["spatial_protocol"],
@@ -259,6 +324,46 @@ def write_csv_table(entries: list[dict], csv_path: str) -> None:
             for k, _, _, _ in QUALITY_COLUMNS:
                 row[k] = r["headline"].get(k)
             writer.writerow(row)
+
+
+def export_leaderboard_from_entries(
+    entries: list[dict],
+    output_dir: str,
+    reference_method: Optional[str] = None,
+    sort_by: str = "name",
+    print_stdout: bool = True,
+) -> dict[str, str]:
+    if not entries:
+        raise ValueError("Cannot export leaderboard from an empty entry list.")
+
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for e in entries:
+        grouped[(e["manifest_name"], e["spatial_protocol"])].append(e)
+
+    out_dir = os.path.abspath(output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    md_text = render_markdown_tables(grouped, reference_method=reference_method, sort_by=sort_by)
+    tex_text = render_latex_tables(grouped, sort_by=sort_by)
+    md_path = os.path.join(out_dir, "leaderboard.md")
+    tex_path = os.path.join(out_dir, "leaderboard.tex")
+    csv_path = os.path.join(out_dir, "leaderboard.csv")
+
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(md_text)
+    with open(tex_path, "w", encoding="utf-8") as f:
+        f.write(tex_text)
+    write_csv_table(entries, csv_path, sort_by=sort_by)
+
+    if print_stdout:
+        print(md_text)
+        print(f"[Leaderboard] Exported:\n  - `{md_path}`\n  - `{csv_path}`\n  - `{tex_path}`")
+    return {
+        "md": md_path,
+        "csv": csv_path,
+        "tex": tex_path,
+        "markdown": md_text,
+    }
 
 
 def parse_args():
@@ -279,6 +384,12 @@ def parse_args():
         default=None,
         help="Optional `method_tag` to compute paired clip-level win/tie/loss rates against.",
     )
+    parser.add_argument(
+        "--sort_by",
+        choices=LEADERBOARD_SORT_CHOICES,
+        default="name",
+        help="Row ordering within each benchmark table (`name`, `selection`, or a metric key).",
+    )
     return parser.parse_args()
 
 
@@ -287,28 +398,13 @@ def main():
     entries = discover_method_entries(args.search_dirs)
     if not entries:
         raise ValueError(f"No `eval_summary.json` files found under `{args.search_dirs}`.")
-
-    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    for e in entries:
-        grouped[(e["manifest_name"], e["spatial_protocol"])].append(e)
-
-    out_dir = os.path.abspath(args.output_dir)
-    os.makedirs(out_dir, exist_ok=True)
-
-    md_text = render_markdown_tables(grouped, reference_method=args.reference_method)
-    tex_text = render_latex_tables(grouped)
-    md_path = os.path.join(out_dir, "leaderboard.md")
-    tex_path = os.path.join(out_dir, "leaderboard.tex")
-    csv_path = os.path.join(out_dir, "leaderboard.csv")
-
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(md_text)
-    with open(tex_path, "w", encoding="utf-8") as f:
-        f.write(tex_text)
-    write_csv_table(entries, csv_path)
-
-    print(md_text)
-    print(f"[Leaderboard] Exported:\n  - `{md_path}`\n  - `{csv_path}`\n  - `{tex_path}`")
+    export_leaderboard_from_entries(
+        entries=entries,
+        output_dir=args.output_dir,
+        reference_method=args.reference_method,
+        sort_by=args.sort_by,
+        print_stdout=True,
+    )
 
 
 if __name__ == "__main__":

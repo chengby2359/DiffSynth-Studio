@@ -3020,6 +3020,333 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
                 EDENAdapter(parser.parse_args(base_resume_cli)).run()
             self.assertIn("resolved_ckpt_fp", str(cm_ckpt.exception))
 
+    def test_20_compare_benchmarks_discovery_interactive_and_cli(self):
+        import shutil
+        from PIL import ImageDraw
+        from examples.wanvideo.vfi.benchmark.compare_benchmarks import (
+            audit_selected_methods,
+            discover_comparable_methods,
+            parse_args as parse_compare_args,
+            parse_selection_expr,
+            resolve_manifest_for_group,
+            run_from_args as run_compare_from_args,
+            sort_candidates,
+        )
+        from examples.wanvideo.vfi.benchmark.render_previews import (
+            _annotate_panel,
+            _load_label_font,
+            _measure_text_width,
+            _truncate_label_to_width,
+        )
+
+        # 0) Unit checks for selection parser and long-label middle truncation
+        self.assertEqual(parse_selection_expr("3,1,4-5,1", 6), [2, 0, 3, 4])
+        self.assertEqual(parse_selection_expr("all", 3), [0, 1, 2])
+        with self.assertRaises(ValueError):
+            parse_selection_expr("0", 3)
+        with self.assertRaises(ValueError):
+            parse_selection_expr("2-9", 5)
+
+        long_tag = "wan2.2_5b_main100k_lr1e5_framewise_token_step12500_zs_asym_nocache_extra"
+        tiny_panel = Image.new("RGB", (160, 96), color=(40, 50, 60))
+        annotated = _annotate_panel(tiny_panel, title=long_tag, badge="F0000 [INTERP]", header_height=32)
+        self.assertEqual(annotated.size, (160, 128))
+        probe_draw = ImageDraw.Draw(tiny_panel)
+        probe_font = _load_label_font(18)
+        trunc = _truncate_label_to_width(probe_draw, long_tag, probe_font, max_width=80)
+        self.assertIn("...", trunc)
+        self.assertLessEqual(_measure_text_width(probe_draw, trunc, probe_font), 80)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Create synthetic 2-clip dataset & renamed manifest JSON (forces hash-based auto-matching)
+            seq_root = os.path.join(tmp, "xtest_mock", "test")
+            for name in ("TEST01", "TEST02"):
+                sdir = os.path.join(seq_root, name)
+                os.makedirs(sdir, exist_ok=True)
+                for idx, im in enumerate(_make_moving_square_frames(17, width=150, height=90)):
+                    im.save(os.path.join(sdir, f"{idx:04d}.png"))
+
+            manifest_dir = os.path.join(tmp, "vfi_manifests")
+            raw_m_path = build_xtest_manifests(
+                os.path.join(tmp, "xtest_mock"), manifest_dir, interp_factors=[4], clip_length=17
+            )[0]
+            renamed_m_path = os.path.join(manifest_dir, "custom_renamed_manifest.json")
+            os.replace(raw_m_path, renamed_m_path)
+
+            bench_root = os.path.join(tmp, "vfi_benchmarks")
+            m_bench_root = os.path.join(bench_root, "xtest_17f_4x")
+            proto_480_dir = os.path.join(m_bench_root, "resize_crop_480p")
+            proto_nat_dir = os.path.join(m_bench_root, "native_pad")
+
+            infer_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "run_benchmark_infer.py")
+            eval_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "evaluate_benchmark.py")
+            compare_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "compare_benchmarks.py")
+
+            # Generate realistic runs: linear & nearest (160x96), conflict_size (96x64), and native_pad linear
+            run_specs = [
+                (os.path.join(proto_480_dir, "linear"), "linear", "linear", "resize_crop_480p", 96, 160, True),
+                (os.path.join(proto_480_dir, "nearest"), "nearest", "nearest", "resize_crop_480p", 96, 160, True),
+                (os.path.join(proto_480_dir, "conflict_size"), "linear", "conflict_size", "resize_crop_480p", 64, 96, False),
+                (os.path.join(proto_nat_dir, "linear"), "linear", "linear", "native_pad", 96, 160, True),
+            ]
+            for out_dir, method, tag, proto, h, w, do_eval in run_specs:
+                subprocess.run(
+                    [
+                        sys.executable, infer_py, "--offline",
+                        "--manifest", renamed_m_path,
+                        "--output_dir", out_dir,
+                        "--method", method,
+                        "--method_tag", tag,
+                        "--spatial_protocol", proto,
+                        "--height", str(h), "--width", str(w),
+                        "--save_preview_videos", "0",
+                        "--device", "cpu",
+                    ],
+                    check=True,
+                )
+                if do_eval:
+                    subprocess.run(
+                        [
+                            sys.executable, eval_py, "--offline",
+                            "--manifest", renamed_m_path,
+                            "--pred_dirs", out_dir,
+                            "--spatial_protocol", proto,
+                            "--height", str(h), "--width", str(w),
+                            "--metrics", "psnr,ssim,boundary_jump",
+                            "--device", "cpu",
+                        ],
+                        check=True,
+                    )
+
+            # Create an eval-only method (no predictions/) with elevated PSNR for metric sort check
+            eval_only_dir = os.path.join(proto_480_dir, "eval_only_top_psnr")
+            os.makedirs(eval_only_dir, exist_ok=True)
+            with open(os.path.join(proto_480_dir, "linear", "eval_summary.json"), "r", encoding="utf-8") as f:
+                ev_copy = json.load(f)
+            ev_copy["method_tag"] = "eval_only_top_psnr"
+            ev_copy["headline_metrics"]["psnr_interpolated"] = 42.50
+            with open(os.path.join(eval_only_dir, "eval_summary.json"), "w", encoding="utf-8") as f:
+                json.dump(ev_copy, f, indent=2)
+
+            # Create a pred-only method (no eval_summary.json) missing TEST02 predictions
+            pred_only_dir = os.path.join(proto_480_dir, "pred_only_partial")
+            shutil.copytree(os.path.join(proto_480_dir, "linear", "predictions"), os.path.join(pred_only_dir, "predictions"))
+            shutil.copy2(os.path.join(proto_480_dir, "linear", "run_meta.json"), os.path.join(pred_only_dir, "run_meta.json"))
+            with open(os.path.join(pred_only_dir, "run_meta.json"), "r", encoding="utf-8") as f:
+                rm_p = json.load(f)
+            rm_p["method_tag"] = "pred_only_partial"
+            with open(os.path.join(pred_only_dir, "run_meta.json"), "w", encoding="utf-8") as f:
+                json.dump(rm_p, f, indent=2)
+            shutil.rmtree(os.path.join(pred_only_dir, "predictions", "TEST02_17f_4x"))
+
+            # Sentinel main leaderboard + pre-existing comparisons dir (must remain untouched & ignored)
+            main_lb_dir = os.path.join(m_bench_root, "leaderboards")
+            os.makedirs(main_lb_dir, exist_ok=True)
+            main_lb_sentinel = os.path.join(main_lb_dir, "leaderboard.md")
+            with open(main_lb_sentinel, "w", encoding="utf-8") as f:
+                f.write("SENTINEL_MAIN_LEADERBOARD\n")
+            old_cmp_dir = os.path.join(m_bench_root, "comparisons", "old_cmp")
+            os.makedirs(old_cmp_dir, exist_ok=True)
+            with open(os.path.join(old_cmp_dir, "compare_meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"action": "leaderboard"}, f)
+
+            # 2) Verify discovery & hash-based manifest resolution
+            groups = discover_comparable_methods([bench_root])
+            self.assertEqual(len(groups), 2)
+            by_proto = {g.spatial_protocol: g for g in groups}
+            self.assertIn("native_pad", by_proto)
+            self.assertIn("resize_crop_480p", by_proto)
+            g_nat = by_proto["native_pad"]
+            g_480 = by_proto["resize_crop_480p"]
+            self.assertEqual(len(g_nat.candidates), 1)
+            self.assertEqual(len(g_480.candidates), 5)
+            self.assertEqual(g_480.eval_count, 3)  # linear, nearest, eval_only_top_psnr
+            self.assertEqual(g_480.pred_count, 4)  # linear, nearest, conflict_size, pred_only_partial
+
+            m_path, m_obj, m_note, m_warns = resolve_manifest_for_group(
+                g_480, manifest_dirs=[manifest_dir], search_dirs=[bench_root]
+            )
+            self.assertEqual(os.path.abspath(m_path), os.path.abspath(renamed_m_path))
+            self.assertEqual(m_note, "exact (name+hash)")
+            self.assertEqual(m_warns, [])
+            self.assertEqual(len(m_obj.clips), 2)
+
+            # 3) Verify audit: partial common clips, size conflict, and clean auto-resolved 160x96 size
+            c_by_tag = {c.method_tag: c for c in g_480.candidates}
+            audit_partial = audit_selected_methods([c_by_tag["linear"], c_by_tag["pred_only_partial"]], manifest=m_obj)
+            self.assertEqual([t.clip_id for t in audit_partial.common_clips], ["TEST01_17f_4x"])
+            self.assertIn("pred_only_partial", audit_partial.missing_by_method)
+            self.assertEqual(audit_partial.missing_by_method["pred_only_partial"], ["TEST02_17f_4x"])
+
+            audit_conflict = audit_selected_methods([c_by_tag["linear"], c_by_tag["conflict_size"]], manifest=m_obj)
+            self.assertTrue(audit_conflict.size_conflict)
+
+            audit_clean = audit_selected_methods([c_by_tag["linear"], c_by_tag["nearest"]], manifest=m_obj)
+            self.assertFalse(audit_clean.size_conflict)
+            self.assertEqual(audit_clean.resolved_size, (160, 96))
+            self.assertEqual(len(audit_clean.common_clips), 2)
+
+            # Non-interactive CLI must reject size conflict unless `--allow_mismatch` is passed
+            with self.assertRaises(ValueError) as cm_conf:
+                run_compare_from_args(
+                    parse_compare_args(
+                        [
+                            "--search_dirs", bench_root,
+                            "--manifest_dirs", manifest_dir,
+                            "--group", "xtest_17f_4x:resize_crop_480p",
+                            "--methods", "linear", "conflict_size",
+                            "--action", "preview",
+                        ]
+                    )
+                )
+            self.assertIn("Consistency check failed", str(cm_conf.exception))
+
+            # 4) Subprocess CLI `--list` check
+            list_proc = subprocess.run(
+                [sys.executable, compare_py, "--search_dirs", bench_root, "--manifest_dirs", manifest_dir, "--list"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertIn("xtest_17f_4x", list_proc.stdout)
+            self.assertIn("eval_only_top_psnr", list_proc.stdout)
+            self.assertIn("exact (name+hash)", list_proc.stdout)
+
+            # 5) Non-interactive CLI: `--action leaderboard` preserves selection order & isolates output
+            res_lb = run_compare_from_args(
+                parse_compare_args(
+                    [
+                        "--search_dirs", bench_root,
+                        "--manifest_dirs", manifest_dir,
+                        "--group", "xtest_17f_4x:resize_crop_480p",
+                        "--methods", "nearest", "linear",
+                        "--action", "leaderboard",
+                        "--compare_name", "sel_order_test",
+                        "--sort_by", "selection",
+                    ]
+                )
+            )
+            expected_lb_dir = os.path.join(m_bench_root, "comparisons", "sel_order_test")
+            self.assertEqual(os.path.abspath(res_lb["output_dir"]), os.path.abspath(expected_lb_dir))
+            with open(os.path.join(expected_lb_dir, "leaderboard.md"), "r", encoding="utf-8") as f:
+                md_sel = f.read()
+            self.assertIn("WinRate vs `linear`", md_sel)
+            self.assertLess(md_sel.index("| `nearest`"), md_sel.index("| `linear`"))
+            with open(main_lb_sentinel, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "SENTINEL_MAIN_LEADERBOARD\n")
+
+            # Verify `--sort_by psnr --reference_method none` places `eval_only_top_psnr` first without WinRate col
+            res_psnr = run_compare_from_args(
+                parse_compare_args(
+                    [
+                        "--search_dirs", bench_root,
+                        "--manifest_dirs", manifest_dir,
+                        "--group", "xtest_17f_4x:resize_crop_480p",
+                        "--methods", "nearest", "linear", "eval_only_top_psnr",
+                        "--action", "leaderboard",
+                        "--compare_name", "psnr_sort_test",
+                        "--sort_by", "psnr",
+                        "--reference_method", "none",
+                    ]
+                )
+            )
+            with open(os.path.join(res_psnr["output_dir"], "leaderboard.md"), "r", encoding="utf-8") as f:
+                md_psnr = f.read()
+            self.assertNotIn("WinRate vs", md_psnr)
+            self.assertLess(md_psnr.index("| `eval_only_top_psnr`"), md_psnr.index("| `linear`"))
+
+            # 6) Non-interactive CLI: `--action both` renders grid MP4 with auto-resolved 160x96 resolution
+            res_both = run_compare_from_args(
+                parse_compare_args(
+                    [
+                        "--search_dirs", bench_root,
+                        "--manifest_dirs", manifest_dir,
+                        "--group", "xtest_17f_4x:resize_crop_480p",
+                        "--methods", "linear", "nearest",
+                        "--action", "both",
+                        "--compare_name", "cli_both_test",
+                        "--clip_ids", "1",
+                        "--layout", "grid",
+                        "--grid_cols", "2",
+                        "--fps", "12",
+                    ]
+                )
+            )
+            self.assertEqual(len(res_both["preview_files"]), 1)
+            mp4_cli = res_both["preview_files"][0]
+            self.assertTrue(os.path.isfile(mp4_cli) and os.path.basename(mp4_cli) == "TEST01_17f_4x_compare.mp4")
+            rdr_cli = imageio.get_reader(mp4_cli)
+            try:
+                f_cli = [fr for fr in rdr_cli]
+                self.assertEqual(len(f_cli), 17)
+                # 2x2 grid of 160x96 panels with 32px headers -> width=320, height=2*(96+32)=256
+                self.assertEqual(f_cli[0].shape[:2], (256, 320))
+            finally:
+                rdr_cli.close()
+            self.assertTrue(os.path.isfile(res_both["compare_meta_path"]))
+
+            # 7) Interactive wizard end-to-end simulation (group select -> filter/sort -> method select ->
+            #    action `both` -> view clips `l` -> edit default params -> Enter confirm)
+            # After sorting `g_480.candidates` by `psnr`, find 1-based positions of `linear` and `nearest`:
+            psnr_sorted = sort_candidates(g_480.candidates, sort_by="psnr")
+            idx_linear = next(i + 1 for i, c in enumerate(psnr_sorted) if c.method_tag == "linear")
+            idx_nearest = next(i + 1 for i, c in enumerate(psnr_sorted) if c.method_tag == "nearest")
+            interactive_out = os.path.join(tmp, "interactive_out")
+
+            # Editable item numbers for `both` (resize_crop_480p):
+            #  1: output_dir, 2: method_tags, 3: reference_method, 4: sort_by,
+            #  5: preview_output_dir, 6: clip_ids, 7: max_clips, 8: layout, 9: grid_cols,
+            #  10: fps, 11: quality, 12: size, 13: include_low_fps, 14: include_gt, 15: add_labels, 16: skip_existing
+            scripted_answers = iter(
+                [
+                    "2",                               # Select group 2 (`xtest_17f_4x:resize_crop_480p`)
+                    "/near",                           # Filter view
+                    "/all",                            # Reset filter
+                    "s:psnr",                          # Sort by PSNR
+                    f"{idx_linear},{idx_nearest}",     # Select linear then nearest
+                    "3",                               # Action: both
+                    "l",                               # List common clips in parameter confirmation screen
+                    "1,2,3,6,8,10",                    # Modify output_dir, method_tags, reference_method, clip_ids, layout, fps
+                    interactive_out,                   # new output_dir
+                    "LinShort,NearShort",              # new method_tags
+                    "2",                               # reference_method -> [2] NearShort
+                    "2",                               # clip_ids -> clip #2 (`TEST02_17f_4x`)
+                    "row",                             # layout -> row
+                    "15",                              # fps -> 15
+                    "",                                # Press Enter to confirm and execute!
+                ]
+            )
+            res_int = run_compare_from_args(
+                parse_compare_args(["--search_dirs", bench_root, "--manifest_dirs", manifest_dir]),
+                input_fn=lambda _prompt: next(scripted_answers),
+            )
+            self.assertEqual(os.path.abspath(res_int["output_dir"]), os.path.abspath(interactive_out))
+            with open(os.path.join(interactive_out, "leaderboard.md"), "r", encoding="utf-8") as f:
+                md_int = f.read()
+            self.assertIn("`LinShort`", md_int)
+            self.assertIn("`NearShort`", md_int)
+            self.assertIn("WinRate vs `NearShort`", md_int)
+
+            self.assertEqual(len(res_int["preview_files"]), 1)
+            mp4_int = res_int["preview_files"][0]
+            self.assertEqual(os.path.basename(mp4_int), "TEST02_17f_4x_compare.mp4")
+            rdr_int = imageio.get_reader(mp4_int)
+            try:
+                f_int = [fr for fr in rdr_int]
+                self.assertEqual(len(f_int), 17)
+                # Row layout with 4 panels (Low-FPS | LinShort | NearShort | GT) of 160x96 + 32px header -> (128, 640)
+                self.assertEqual(f_int[0].shape[:2], (128, 640))
+            finally:
+                rdr_int.close()
+
+            # 8) Re-running discovery after writing comparisons MUST still return exact 2 groups (5+1 methods)
+            groups_after = discover_comparable_methods([bench_root])
+            self.assertEqual(len(groups_after), 2)
+            by_proto_after = {g.spatial_protocol: g for g in groups_after}
+            self.assertEqual(len(by_proto_after["resize_crop_480p"].candidates), 5)
+            self.assertEqual(len(by_proto_after["native_pad"].candidates), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
