@@ -3347,6 +3347,366 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertEqual(len(by_proto_after["resize_crop_480p"].candidates), 5)
             self.assertEqual(len(by_proto_after["native_pad"].candidates), 1)
 
+    def test_21_bim_vfi_adapter_in_process_costvol_pyr_level_and_resume_guard(self):
+        import argparse
+        import yaml
+        from examples.wanvideo.vfi.benchmark.adapters.bim_vfi_adapter import (
+            BiMVFIAdapter,
+            _import_bim_repo_modules,
+            costvol_pure_torch,
+            max_safe_bim_pyr_level,
+            parse_bim_pyr_level_arg,
+            resolve_bim_pyr_level,
+        )
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            BenchmarkClipTask,
+            BenchmarkManifest,
+            build_uniform_positions,
+            load_prediction_frames_png,
+        )
+
+        # 1) Exactness of pure-PyTorch `costvol_pure_torch` vs explicit 4-loop reference matching `costvol.py:258-271`
+        torch.manual_seed(7)
+        t1 = torch.randn((2, 7, 5, 6), dtype=torch.float32)
+        t2 = torch.randn((2, 7, 5, 6), dtype=torch.float32)
+        # Also exercise non-contiguous strided inputs
+        t1_nc = t1.transpose(-1, -2)
+        t2_nc = t2.transpose(-1, -2)
+        for a, b, k in ((t1, t2, 9), (t1_nc, t2_nc, 5)):
+            got = costvol_pure_torch(a, b, kernel_size=k)
+            bsz, ch, hh, ww = a.shape
+            rad = (k - 1) // 2
+            ref = torch.zeros((bsz, k * k, hh, ww), dtype=torch.float32)
+            for n in range(bsz):
+                for y in range(hh):
+                    for x in range(ww):
+                        ch_idx = 0
+                        for oy in range(y - rad, y + rad + 1):
+                            for ox in range(x - rad, x + rad + 1):
+                                if 0 <= oy < hh and 0 <= ox < ww:
+                                    ref[n, ch_idx, y, x] = (a[n, :, y, x] * b[n, :, oy, ox]).sum()
+                                ch_idx += 1
+            self.assertEqual(tuple(got.shape), (bsz, k * k, hh, ww))
+            self.assertLess(float((got - ref).abs().max().item()), 1e-5)
+        # Confirm channel-SUM (not channel-MEAN) on all-ones tensors at center offset (dy=0, dx=0 -> index 40 for k=9)
+        ones_a = torch.ones((1, 7, 5, 5), dtype=torch.float32)
+        ones_cv = costvol_pure_torch(ones_a, ones_a, kernel_size=9)
+        self.assertAlmostEqual(float(ones_cv[0, 40, 2, 2].item()), 7.0, places=5)
+        with self.assertRaises(ValueError):
+            costvol_pure_torch(t1, t2, kernel_size=4)
+        with self.assertRaises(ValueError):
+            costvol_pure_torch(t1, t1_nc, kernel_size=9)
+
+        # 2) `resolve_bim_pyr_level` & `max_safe_bim_pyr_level` official mapping + backwarp div-by-zero guard
+        self.assertEqual(resolve_bim_pyr_level("auto", 256, 448), 3)
+        self.assertEqual(resolve_bim_pyr_level("auto", 480, 832), 5)
+        self.assertEqual(resolve_bim_pyr_level("auto", 448, 832), 5)
+        self.assertEqual(resolve_bim_pyr_level("auto", 720, 1280), 5)
+        self.assertEqual(resolve_bim_pyr_level("auto", 1080, 1920), 6)
+        self.assertEqual(resolve_bim_pyr_level("auto", 1920, 1080), 6)
+        self.assertEqual(resolve_bim_pyr_level("auto", 2160, 4096), 7)
+        self.assertEqual(max_safe_bim_pyr_level(16, 24), 2)
+        self.assertEqual(resolve_bim_pyr_level("auto", 16, 24), 2)
+        self.assertEqual(max_safe_bim_pyr_level(53, 77), 4)
+        self.assertEqual(resolve_bim_pyr_level("auto", 53, 77), 3)
+        with self.assertRaises(ValueError) as cm_deep:
+            resolve_bim_pyr_level(5, 53, 77)
+        self.assertIn("backwarp", str(cm_deep.exception))
+        for bad_pyr in ("0", "-1", "abc"):
+            with self.assertRaises(ValueError):
+                parse_bim_pyr_level_arg(bad_pyr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 3) Build faithful mock BiM-VFI repo where `modules/__init__.py`, `base_model.py`, and `costvol.py`
+            #    deliberately fail if imported (simulating missing `wandb`/`pyiqa`/`basicsr`/`cupy`).
+            repo_dir = os.path.join(tmp, "BiM-VFI")
+            os.makedirs(os.path.join(repo_dir, "modules", "components", "bim_vfi"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "modules", "models"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "utils"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "cfgs"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "pretrained"), exist_ok=True)
+
+            with open(os.path.join(repo_dir, "modules", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("import nonexistent_wandb_pyiqa_must_not_be_imported\n")
+            with open(os.path.join(repo_dir, "modules", "models", "base_model.py"), "w", encoding="utf-8") as f:
+                f.write("import nonexistent_basicsr_must_not_be_imported\n")
+            with open(os.path.join(repo_dir, "modules", "components", "components.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "components = {}\n"
+                    "def register(name):\n"
+                    "    def decorator(cls):\n"
+                    "        components[name] = cls\n"
+                    "        return cls\n"
+                    "    return decorator\n"
+                    "def make_components(spec, args=None):\n"
+                    "    return components[spec['name']](**spec.get('args', {}))\n"
+                )
+            with open(os.path.join(repo_dir, "utils", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("import nonexistent_utils_init_must_not_be_imported\n")
+            with open(os.path.join(repo_dir, "utils", "padder.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import torch.nn.functional as F\n"
+                    "class InputPadder:\n"
+                    "    def __init__(self, dims, divisor=16):\n"
+                    "        self.ht, self.wd = dims[-2:]\n"
+                    "        pad_ht = (((self.ht // divisor) + 1) * divisor - self.ht) % divisor\n"
+                    "        pad_wd = (((self.wd // divisor) + 1) * divisor - self.wd) % divisor\n"
+                    "        self._pad = [0, pad_wd, 0, pad_ht]\n"
+                    "    def pad(self, *inputs):\n"
+                    "        if len(inputs) == 1:\n"
+                    "            return F.pad(inputs[0], self._pad, mode='constant')\n"
+                    "        return [F.pad(x, self._pad, mode='constant') for x in inputs]\n"
+                    "    def unpad(self, *inputs):\n"
+                    "        if len(inputs) == 1:\n"
+                    "            return self._unpad(inputs[0])\n"
+                    "        return [self._unpad(x) for x in inputs]\n"
+                    "    def _unpad(self, x):\n"
+                    "        ht, wd = x.shape[-2:]\n"
+                    "        c = [self._pad[2], ht - self._pad[3], self._pad[0], wd - self._pad[1]]\n"
+                    "        return x[..., c[0]:c[1], c[2]:c[3]]\n"
+                )
+            with open(os.path.join(repo_dir, "modules", "components", "bim_vfi", "costvol.py"), "w", encoding="utf-8") as f:
+                f.write("import nonexistent_cupy_must_not_be_imported\n")
+            with open(os.path.join(repo_dir, "modules", "components", "bim_vfi", "backwarp.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import torch\n"
+                    "objBackwarpcache = {}\n"
+                    "def backwarp(tenIn, tenFlow, mode='bilinear'):\n"
+                    "    key = f'grid_{tenFlow.shape[2]}_{tenFlow.shape[3]}'\n"
+                    "    objBackwarpcache[key] = tenFlow.new_zeros((1, 2, tenFlow.shape[2], tenFlow.shape[3]))\n"
+                    "    return tenIn\n"
+                )
+            with open(os.path.join(repo_dir, "modules", "components", "bim_vfi", "bim_vfi.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import torch\n"
+                    "import torch.nn as nn\n"
+                    "import torch.nn.functional as F\n"
+                    "from .backwarp import backwarp\n"
+                    "from .costvol import costvol_func\n"
+                    "from ..components import register\n"
+                    "from utils.padder import InputPadder\n"
+                    "\n"
+                    "@register('bim_vfi')\n"
+                    "class BiMVFI(nn.Module):\n"
+                    "    def __init__(self, pyr_level=3, feat_channels=32, **kwargs):\n"
+                    "        super().__init__()\n"
+                    "        self.pyr_level = pyr_level\n"
+                    "        self.feat_channels = feat_channels\n"
+                    "        self.enc = nn.Conv2d(3, feat_channels, 3, padding=1)\n"
+                    "        self.head = nn.Conv2d(81, 3, 1)\n"
+                    "        self.seen_input_shapes = []\n"
+                    "        self.seen_pyr_levels = []\n"
+                    "        self.seen_time_steps = []\n"
+                    "        self.seen_run_with_gt = []\n"
+                    "        self.last_padded_shape = None\n"
+                    "        self.last_costvol_shape = None\n"
+                    "    def forward(self, img0, img1, time_step, pyr_level=None, imgt=None, run_with_gt=False, **kwargs):\n"
+                    "        if pyr_level is None:\n"
+                    "            pyr_level = self.pyr_level\n"
+                    "        self.seen_input_shapes.append(tuple(img0.shape))\n"
+                    "        self.seen_pyr_levels.append(int(pyr_level))\n"
+                    "        self.seen_time_steps.append(round(float(time_step.reshape(-1)[0].item()), 6))\n"
+                    "        self.seen_run_with_gt.append(bool(run_with_gt))\n"
+                    "        assert not run_with_gt and imgt is None\n"
+                    "        padder = InputPadder(img0.shape, divisor=int(2 ** (pyr_level + 1)))\n"
+                    "        i0_p, i1_p = padder.pad(img0, img1)\n"
+                    "        self.last_padded_shape = tuple(i0_p.shape)\n"
+                    "        # Coarsest C2 grid check: H_c2 = H_pad / 2^(pyr_level+1) >= 2\n"
+                    "        h_c2 = i0_p.shape[-2] // (2 ** (pyr_level + 1))\n"
+                    "        w_c2 = i0_p.shape[-1] // (2 ** (pyr_level + 1))\n"
+                    "        assert h_c2 >= 2 and w_c2 >= 2\n"
+                    "        f0 = F.adaptive_avg_pool2d(self.enc(i0_p), (h_c2, w_c2))\n"
+                    "        f1 = F.adaptive_avg_pool2d(self.enc(i1_p), (h_c2, w_c2))\n"
+                    "        _ = backwarp(f0, f0.new_zeros((f0.shape[0], 2, h_c2, w_c2)))\n"
+                    "        vol = costvol_func.apply(f0, f1, 9)\n"
+                    "        self.last_costvol_shape = tuple(vol.shape)\n"
+                    "        res = F.interpolate(self.head(vol), size=i0_p.shape[-2:], mode='bilinear', align_corners=False)\n"
+                    "        t = time_step.to(device=i0_p.device, dtype=i0_p.dtype)\n"
+                    "        pred_pad = (1.0 - t) * i0_p + t * i1_p + 0.001 * torch.tanh(res)\n"
+                    "        return {'imgt_pred': padder.unpad(pred_pad.contiguous())}\n"
+                )
+
+            yaml_cfg_path = os.path.join(repo_dir, "cfgs", "bim_vfi_benchmark.yaml")
+            yaml_cfg = {
+                "exp_name": "original",
+                "mode": "benchmark",
+                "resume": "pretrained/bim_vfi.pth",
+                "model": {
+                    "name": "bim_vfi",
+                    "args": {"pyr_level": 3, "feat_channels": 16},
+                },
+                "seed": 1234,
+            }
+            with open(yaml_cfg_path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(yaml_cfg, f)
+
+            MockBiMCls, _ = _import_bim_repo_modules(repo_dir, costvol_backend="torch")
+            torch.manual_seed(99)
+            init_model = MockBiMCls(pyr_level=3, feat_channels=16)
+            ckpt_file = os.path.join(repo_dir, "pretrained", "bim_vfi.pth")
+            # Wrap with DDP `module.` prefix + non-tensor Namespace to test prefix stripping & PyTorch 2.6+ compat
+            ddp_sd = {f"module.{k}": v for k, v in init_model.state_dict().items()}
+            torch.save(
+                {"epoch": 400, "iteration": 12345, "model": ddp_sd, "meta": argparse.Namespace(tag="v1")},
+                ckpt_file,
+            )
+
+            # 4) Build manifests covering 3f 2x (odd native 77x53), 33f 4x, 33f 16x, and 65f 4x
+            def _make_manifest(name: str, num_frames: int, factor: int, width: int, height: int) -> str:
+                fdir = os.path.join(tmp, f"frames_{name}")
+                os.makedirs(fdir, exist_ok=True)
+                paths = []
+                for idx, im in enumerate(_make_moving_square_frames(num_frames, width=width, height=height)):
+                    p = os.path.join(fdir, f"{idx:04d}.png")
+                    im.save(p)
+                    paths.append(p)
+                kpos, ipos = build_uniform_positions(num_frames, factor)
+                task = BenchmarkClipTask(
+                    clip_id=f"clip_{name}",
+                    dataset="mock",
+                    subset=name,
+                    interp_factor=factor,
+                    num_frames=num_frames,
+                    keyframe_positions=kpos,
+                    interp_positions=ipos,
+                    gt_frame_paths=paths,
+                )
+                m = BenchmarkManifest(name=name, dataset="mock", subset=name, interp_factor=factor, clips=[task])
+                return m.save(os.path.join(tmp, f"{name}.json"))
+
+            m_3_2x = _make_manifest("snu_3f_2x", 3, 2, width=77, height=53)
+            m_33_4x = _make_manifest("xtest_33f_4x", 33, 4, width=96, height=64)
+            m_33_16x = _make_manifest("xtest_33f_16x", 33, 16, width=96, height=64)
+            m_65_4x = _make_manifest("davis_65f_4x", 65, 4, width=96, height=64)
+
+            parser = BiMVFIAdapter.build_arg_parser()
+
+            # 5) Run `3f 2x` on odd `77x53` (native_pad) -> verify unpadded input (no double padding!), pyr_level=3, NFE=1
+            out_2x = os.path.join(tmp, "out_bim_2x")
+            adapter_2x = BiMVFIAdapter(
+                parser.parse_args(
+                    [
+                        "--offline",
+                        "--manifest", m_3_2x,
+                        "--output_dir", out_2x,
+                        "--repo_dir", repo_dir,
+                        "--ckpt_path", ckpt_file,
+                        "--spatial_protocol", "native_pad",
+                        "--warmup_runs", "0",
+                        "--save_preview_videos", "0",
+                        "--device", "cpu",
+                    ]
+                )
+            )
+            self.assertEqual(adapter_2x.resolved_costvol_backend, "torch")
+            self.assertEqual(adapter_2x.feat_channels, 16)
+            self.assertEqual(adapter_2x.pyr_level_spec, "auto")
+            adapter_2x.run()
+
+            self.assertEqual(adapter_2x.model.seen_input_shapes, [(1, 3, 53, 77)])
+            self.assertEqual(adapter_2x.model.seen_pyr_levels, [3])
+            self.assertEqual(adapter_2x.model.seen_time_steps, [0.5])
+            self.assertEqual(adapter_2x.model.seen_run_with_gt, [False])
+            self.assertEqual(adapter_2x.model.last_padded_shape, (1, 3, 64, 80))
+            self.assertEqual(adapter_2x.model.last_costvol_shape, (1, 81, 4, 5))
+
+            preds_2x = load_prediction_frames_png(out_2x, "clip_snu_3f_2x", 3)
+            self.assertEqual(preds_2x[1].size, (77, 53))
+            with open(os.path.join(out_2x, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                eff_2x = json.load(f)
+            self.assertEqual(eff_2x["per_clip"][0]["total_nfe"], 1)
+
+            # 6) Verify directory `--ckpt_path`, auto-discovered `--ckpt_path`, explicit `--pyr_level 4`, and exact NFE
+            for m_path, ckpt_arg, extra_flags, expected_nfe, expected_len, expected_pyr in (
+                (m_33_4x, os.path.join(repo_dir, "pretrained"), [], 24, 33, 3),
+                (m_33_16x, None, [], 30, 33, 3),
+                (m_65_4x, ckpt_file, ["--pyr_level", "4"], 48, 65, 4),
+            ):
+                out_case = os.path.join(tmp, f"out_bim_case_{expected_nfe}")
+                cli = [
+                    "--offline",
+                    "--manifest", m_path,
+                    "--output_dir", out_case,
+                    "--repo_dir", repo_dir,
+                    "--spatial_protocol", "native_pad",
+                    "--warmup_runs", "0",
+                    "--save_preview_videos", "0",
+                    "--device", "cpu",
+                ]
+                if ckpt_arg is not None:
+                    cli.extend(["--ckpt_path", ckpt_arg])
+                cli.extend(extra_flags)
+                adp = BiMVFIAdapter(parser.parse_args(cli))
+                adp.run()
+                self.assertTrue(all(p == expected_pyr for p in adp.model.seen_pyr_levels))
+                with open(os.path.join(out_case, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                    eff_case = json.load(f)
+                self.assertEqual(eff_case["per_clip"][0]["total_nfe"], expected_nfe)
+                self.assertEqual(eff_case["per_clip"][0]["num_output_frames"], expected_len)
+
+            # 7) End-to-end integration with `evaluate_benchmark.py` and `export_leaderboard.py`
+            eval_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "evaluate_benchmark.py")
+            lb_py = os.path.join(REPO_ROOT, "examples", "wanvideo", "vfi", "benchmark", "export_leaderboard.py")
+            subprocess.run(
+                [
+                    sys.executable, eval_py, "--offline",
+                    "--manifest", m_3_2x,
+                    "--pred_dirs", out_2x,
+                    "--spatial_protocol", "native_pad",
+                    "--metrics", "psnr,ssim,boundary_jump",
+                    "--device", "cpu",
+                ],
+                check=True,
+            )
+            with open(os.path.join(out_2x, "eval_summary.json"), "r", encoding="utf-8") as f:
+                ev_bim = json.load(f)
+            self.assertEqual(ev_bim["num_valid_clips"], 1)
+            self.assertTrue(np.isfinite(ev_bim["headline_metrics"]["psnr_interpolated"]))
+            lb_dir = os.path.join(tmp, "lb_bim")
+            subprocess.run(
+                [sys.executable, lb_py, "--search_dirs", out_2x, "--output_dir", lb_dir],
+                check=True,
+            )
+            with open(os.path.join(lb_dir, "leaderboard.md"), "r", encoding="utf-8") as f:
+                lb_md = f.read()
+            self.assertIn("`bim_vfi`", lb_md)
+
+            # 8) `--skip_existing` passes with matching config, fails fast on pyr_level / YAML / ckpt swap
+            base_resume_cli = [
+                "--offline",
+                "--manifest", m_3_2x,
+                "--output_dir", out_2x,
+                "--repo_dir", repo_dir,
+                "--ckpt_path", ckpt_file,
+                "--spatial_protocol", "native_pad",
+                "--warmup_runs", "0",
+                "--save_preview_videos", "0",
+                "--skip_existing",
+                "--device", "cpu",
+            ]
+            BiMVFIAdapter(parser.parse_args(base_resume_cli)).run()
+
+            with self.assertRaises(RuntimeError) as cm_pyr:
+                BiMVFIAdapter(parser.parse_args(base_resume_cli + ["--pyr_level", "4"])).run()
+            self.assertIn("pyr_level", str(cm_pyr.exception))
+
+            # Modify YAML -> caught by `resolved_config_fp`
+            yaml_cfg["seed"] = 9999
+            with open(yaml_cfg_path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(yaml_cfg, f)
+            with self.assertRaises(RuntimeError) as cm_yaml:
+                BiMVFIAdapter(parser.parse_args(base_resume_cli)).run()
+            self.assertIn("resolved_config_fp", str(cm_yaml.exception))
+
+            # Restore YAML, overwrite `bim_vfi.pth` with different size -> caught by `resolved_ckpt_fp`
+            yaml_cfg["seed"] = 1234
+            with open(yaml_cfg_path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(yaml_cfg, f)
+            torch.save({"model": ddp_sd, "extra_pad": list(range(128))}, ckpt_file)
+            with self.assertRaises(RuntimeError) as cm_ckpt:
+                BiMVFIAdapter(parser.parse_args(base_resume_cli)).run()
+            self.assertIn("resolved_ckpt_fp", str(cm_ckpt.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

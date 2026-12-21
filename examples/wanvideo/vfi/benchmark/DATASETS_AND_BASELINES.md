@@ -191,7 +191,7 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
 | **Wan2.1-Fun-1.3B-InP**<br>*(同底座预训练基线)* | `PAI/Wan2.1-Fun-1.3B-InP` (DiffSynth 原生支持) | `python examples/wanvideo/vfi/benchmark/run_benchmark_infer.py --offline --method wan_fun_inp --method_tag wan2.1_fun_1.3b_inp --manifest <manifest.json> --output_dir <out_dir> --base_dit_path <dit> --t5_path <t5> --vae_path <vae> --clip_path <clip> --tokenizer_path <tok> --spatial_protocol resize_crop_480p` |
 | **RIFE v4.x**<br>*(ECCV'22 实时光流标杆)* | https://github.com/hzwer/Practical-RIFE (`train_log/` 权重包) | `python examples/wanvideo/vfi/benchmark/adapters/rife_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/Practical-RIFE --ckpt_path /path/to/Practical-RIFE/train_log --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
 | **GIMM-VFI**<br>*(NeurIPS'24 隐式连续运动)* | https://github.com/GSeanCDAT/GIMM-VFI (`gimmvfi_r_arb.pt`) | `python examples/wanvideo/vfi/benchmark/adapters/gimm_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/GIMM-VFI --ckpt_path /path/to/gimmvfi_r_arb.pt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
-| **BiM-VFI**<br>*(CVPR'25 非均匀双向运动)* | https://github.com/KAIST-VICLab/BiM-VFI | `python examples/wanvideo/vfi/benchmark/adapters/bim_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/BiM-VFI --ckpt_path /path/to/bim_vfi.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
+| **BiM-VFI**<br>*(CVPR'25 非均匀双向运动)* | https://github.com/KAIST-VICLab/BiM-VFI (`pretrained/bim_vfi.pth`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/bim_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/BiM-VFI --ckpt_path /path/to/BiM-VFI/pretrained/bim_vfi.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡将 `torchrun ...` 换为 `python`)* |
 | **EDEN**<br>*(CVPR'25 两步大运动扩散)* | https://github.com/bbldCVer/EDEN (`zhZ524/EDEN`: `eden.pt`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/eden_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/EDEN --ckpt_path /path/to/EDEN/checkpoints/eden.pt --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡将 `torchrun ...` 换为 `python`)* |
 | **LDF-VFI**<br>*(CVPR'26 自回归块扩散)* | https://github.com/xypeng9903/LDF-VFI (`onecat-ai/LDF-VFI`: `transformer/` + `Wan2.1_VAE_cond_v2.pth`) | `torchrun --standalone --nproc_per_node=8 examples/wanvideo/vfi/benchmark/adapters/ldf_vfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDF-VFI --ckpt_path /path/to/LDF-VFI/transformer --cond_vae_path /path/to/LDF-VFI/Wan2.1_VAE_cond_v2.pth --output_dir <out_dir> --spatial_protocol resize_crop_480p` *(单卡直接将 `torchrun ...` 换为 `python`)* |
 | **LDMVFI**<br>*(AAAI'24 潜在扩散 + VQ-FIGAN)* | https://github.com/danier97/LDMVFI (`ldmvfi-vqflow-f32-c256-concat_max.ckpt`) | `python examples/wanvideo/vfi/benchmark/adapters/ldmvfi_adapter.py --offline --manifest <manifest.json> --repo_dir /path/to/LDMVFI --ckpt_path /path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt --output_dir <out_dir> --spatial_protocol resize_crop_480p` |
@@ -279,6 +279,52 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
     --offline \
     --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
     --pred_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/eden \
+    --spatial_protocol resize_crop_480p \
+    --height 480 --width 832 \
+    --metric_weights_dir ./vfi_metric_weights
+
+  python examples/wanvideo/vfi/benchmark/export_leaderboard.py \
+    --search_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x \
+    --output_dir ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/leaderboards \
+    --reference_method linear
+  ```
+
+### 3.4 `BiM-VFI` 离线测评补充说明
+
+- **权重与源码结构**（源码 `https://github.com/KAIST-VICLab/BiM-VFI`，预训练权重 `bim_vfi.pth` 来自官方 README Google Drive 链接）：
+  ```text
+  /path/to/BiM-VFI/
+  ├── cfgs/bim_vfi_benchmark.yaml      # 默认自动读取 feat_channels=32 与 resume 权重线索
+  ├── pretrained/bim_vfi.pth           # 官方预训练权重（放入此处时可省略 --ckpt_path 自动发现）
+  └── modules/components/bim_vfi/      # 适配器直接进程内加载，无需修改 BiM-VFI 仓库任何文件
+  ```
+  `bim_vfi_adapter.py` 同时兼容 `--ckpt_path` 指向 `.../bim_vfi.pth` 文件、指向含权重的目录或省略（按 `cfgs/bim_vfi_benchmark.yaml` 的 `resume` 与 `pretrained/bim_vfi.pth` 自动查找），并兼容 PyTorch 2.6+ `weights_only=False` 及多卡 `torchrun` / 单卡任意 `--device cuda:k`。
+- **完整对齐官方推理协议（无双重 padding + 自适应 `pyr_level`）**：
+  - 不做外部 reflect padding，直接将原始未填充 `[0, 1]` FP32 帧送入 `BiMVFI.forward(..., run_with_gt=False)`，完整保留官方“先在原图计算 `tenMean_`/`tenStd_` 标准化，再经 `InputPadder(divisor=2^(pyr_level+1))` 在归一化空间右下补零并逆裁剪”的前向流程；
+  - 默认 `--pyr_level auto` 按输入短边对齐官方配置（`>=2160 -> 7` [X-Test 4K]、`>=1080 -> 6` [1080p]、`>=448 -> 5` [480p / SNU-FILM 720p]、`<448 -> 3` [Vimeo 256p]），并自动拦截最粗层特征图退化为 `1px` 触发 `backwarp.py` 除零的风险（也可显式传整数如 `--pyr_level 5` / `7` 覆盖）；多倍率（`4x`/`8x`/`16x`）原生按任意时刻 $t=m/R$ 直接前向（`NFE = R - 1` / 区间）。
+- **免老环境直接运行（零 `cupy`/`basicsr`/`pyiqa`/`stlpips`/`wandb`/`moviepy`/`cv2` 依赖）**：`bim_vfi_adapter.py` 绕过了官方 `modules/__init__.py` → `base_model.py` 的全套训练/评测重型依赖，并通过 `--costvol_backend auto`（可选 `cupy` / `torch`）自动检测 CuPy 内核可用性——若缺失 `cupy` 或 NVCC，自动回退至与官方 `costvol.py` 数学等价（9×9 通道 **SUM**、FP32）的纯 PyTorch 算子，**可直接复用 `diffsynth-studio` 环境完成全套质量评测**。
+  > **推理效率口径提示**：纯 PyTorch 回退与 CuPy 在全部质量指标上数值等价（`<1e-5`），但若需在排行榜中汇报 BiM-VFI 官方融合 CUDA 内核的稳态时延 `e2e_s`，请在安装对应版本 `cupy` 后用单卡 `python` 启动（`auto` 会自动启用 `cupy` 并在 `run_meta.json` 记录 `costvol_backend`）。
+- **标准评测与排行榜合入（切勿使用官方 `BiM-VFI/main.py --cfg cfgs/bim_vfi_benchmark.yaml` 分数）**：官方评测代码存在 3D 体积 `ssim_matlab` 与标准 2D SSIM 口径不兼容、`validate()` 中 NIQE 未除以 `bs` 且未 `clip(0,1)` 导致 uint8 溢出、`benchmark()` 单卡无分布式汇总、`save_imgs: True` 写错目录且 `.replace('.', '_pred.')` 破坏路径、离线初始化拉取 `pyiqa/lpips` 权重崩溃及仅支持固定三元组/X-Test `0->32` 协议等问题。请统一通过 `bim_vfi_adapter.py` 生成标准 PNG 预测，再调用 `evaluate_benchmark.py --offline` 与 `export_leaderboard.py` 统一度量并入榜：
+  ```bash
+  # 1) 8 卡并行推理（测精准单卡稳态速度时换为 CUDA_VISIBLE_DEVICES=0 python）
+  torchrun --standalone --nproc_per_node=8 \
+    examples/wanvideo/vfi/benchmark/adapters/bim_vfi_adapter.py \
+    --offline \
+    --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+    --repo_dir /path/to/BiM-VFI \
+    --ckpt_path /path/to/BiM-VFI/pretrained/bim_vfi.pth \
+    --output_dir ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/bim_vfi \
+    --method_tag bim_vfi \
+    --spatial_protocol resize_crop_480p \
+    --height 480 --width 832 \
+    --skip_existing
+
+  # 2) 统一离线多维打分与排行榜更新
+  torchrun --standalone --nproc_per_node=8 \
+    examples/wanvideo/vfi/benchmark/evaluate_benchmark.py \
+    --offline \
+    --manifest ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+    --pred_dirs ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/resize_crop_480p/bim_vfi \
     --spatial_protocol resize_crop_480p \
     --height 480 --width 832 \
     --metric_weights_dir ./vfi_metric_weights
