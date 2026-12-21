@@ -135,6 +135,13 @@ def evaluate_single_method_dir(
     rank: int,
     world_size: int,
 ) -> dict:
+    if not manifest.has_gt:
+        raise ValueError(
+            f"Cannot run GT quality evaluation (`evaluate_benchmark.py`) on manifest `{manifest.name}` "
+            f"because `task_mode='{manifest.task_mode}'` has no ground-truth frames. "
+            "Use `export_latency_report.py` for cross-method latency summaries and `render_previews.py` "
+            "for multi-method visual comparison videos."
+        )
     abs_pred_dir = os.path.abspath(pred_dir)
     if not os.path.isdir(abs_pred_dir):
         raise FileNotFoundError(f"Prediction directory not found: `{abs_pred_dir}`")
@@ -513,6 +520,15 @@ def main():
 
     is_dist, rank, world_size, _ = init_distributed(args)
     manifest = BenchmarkManifest.load(args.manifest)
+    if not manifest.has_gt:
+        if is_dist and dist.is_initialized():
+            dist.destroy_process_group()
+        raise ValueError(
+            f"Cannot run GT quality evaluation (`evaluate_benchmark.py`) on manifest `{manifest.name}` "
+            f"because `task_mode='{manifest.task_mode}'` has no ground-truth frames. "
+            "Use `export_latency_report.py` for cross-method latency summaries and `render_previews.py` "
+            "for multi-method visual comparison videos."
+        )
     requested_metrics = {m.strip().lower() for m in args.metrics.split(",") if m.strip()}
 
     for pdir in args.pred_dirs:

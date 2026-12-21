@@ -3828,6 +3828,569 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             self.assertIn(("sample", 12, (1, 6, 3, 4), 1, (3, 3, 4), False, 1.0), events)
             self.assertIn(("decode", (1, 3, 3, 4)), events)
 
+    def test_23_custom_low_fps_videos_480p_1080p_audio_drop_and_latency_report(self):
+        import argparse
+        import csv
+        import imageio_ffmpeg
+        from unittest import mock
+
+        from examples.wanvideo.vfi.benchmark.adapters.base_adapter import (
+            ExternalVFIAdapter,
+            interpolate_sequence_via_arbitrary_pair,
+        )
+        from examples.wanvideo.vfi.benchmark.efficiency_profiler import (
+            TaskEfficiencyProfiler,
+            save_efficiency_summary,
+        )
+        from examples.wanvideo.vfi.benchmark.evaluate_benchmark import evaluate_single_method_dir
+        from examples.wanvideo.vfi.benchmark.export_latency_report import (
+            discover_latency_entries,
+            export_latency_report_from_entries,
+        )
+        from examples.wanvideo.vfi.benchmark.manifest_schema import (
+            BenchmarkClipTask,
+            BenchmarkManifest,
+            clip_input_low_video_path,
+            clip_prediction_dir,
+            clip_video_path,
+            write_json_atomic,
+        )
+        from examples.wanvideo.vfi.benchmark.prepare_manifests import (
+            build_low_fps_video_folder_manifests,
+        )
+        from examples.wanvideo.vfi.benchmark.render_previews import (
+            parse_args as parse_render_args,
+            render_previews_from_args,
+        )
+        from examples.wanvideo.vfi.benchmark.run_benchmark_infer import (
+            main as run_bench_main,
+            parse_args as parse_bench_args,
+        )
+        from examples.wanvideo.vfi.video_io import read_video_frames_passthrough
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+        def _has_audio_stream(video_path: str) -> bool:
+            proc = subprocess.run(
+                [ffmpeg_exe, "-hide_banner", "-i", video_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            return "Audio:" in (proc.stdout or "")
+
+        def _make_mp4_with_audio(out_mp4: str, num_frames: int, w: int, h: int, fps: int = 15) -> None:
+            raw_mp4 = out_mp4 + ".raw.mp4"
+            frames = _make_moving_square_frames(num_frames, width=w, height=h)
+            writer = imageio.get_writer(raw_mp4, fps=fps, macro_block_size=1)
+            for im in frames:
+                writer.append_data(np.asarray(im))
+            writer.close()
+            dur_s = float(num_frames) / float(fps) + 1.0
+            proc = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-i",
+                    raw_mp4,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"sine=frequency=440:duration={dur_s:.2f}",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    out_mp4,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to mux synthetic audio MP4: {proc.stdout}")
+            os.remove(raw_mp4)
+
+        # 1) Verify `scale_480p` & `scale_1080p` aspect-preserving even-aligned scaling + zero-resize fast path
+        im_1080_land = Image.fromarray(np.full((1080, 1920, 3), 120, dtype=np.uint8))
+        im_1080_port = Image.fromarray(np.full((1920, 1080, 3), 80, dtype=np.uint8))
+        im_4k_land = Image.fromarray(np.full((2160, 3840, 3), 60, dtype=np.uint8))
+
+        s480_land = apply_eval_spatial_protocol([im_1080_land], "scale_480p")
+        self.assertEqual(s480_land[0].size, (854, 480))
+        s1080_land = apply_eval_spatial_protocol([im_1080_land], "scale_1080p")
+        self.assertEqual(s1080_land[0].size, (1920, 1080))
+        self.assertTrue(np.array_equal(np.asarray(im_1080_land), np.asarray(s1080_land[0])))
+
+        s480_port = apply_eval_spatial_protocol([im_1080_port], "scale_480p")
+        self.assertEqual(s480_port[0].size, (480, 854))
+        s1080_port = apply_eval_spatial_protocol([im_1080_port], "scale_1080p")
+        self.assertEqual(s1080_port[0].size, (1080, 1920))
+
+        self.assertEqual(apply_eval_spatial_protocol([im_4k_land], "scale_480p")[0].size, (854, 480))
+        self.assertEqual(apply_eval_spatial_protocol([im_4k_land], "scale_1080p")[0].size, (1920, 1080))
+
+        # Divisor-32 reversible pad on 1920x1080 -> 1920x1088 -> 1920x1080
+        pad_1080, pads_1080 = pad_frames_for_divisor(s1080_land, divisor=32)
+        self.assertEqual(pad_1080[0].size, (1920, 1088))
+        self.assertEqual(unpad_frames(pad_1080, pads_1080)[0].size, (1920, 1080))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2) Build custom low-FPS folder with audio tracks (20f landscape + 10f short portrait in nested folder)
+            vdir = os.path.join(tmp, "my_videos")
+            os.makedirs(os.path.join(vdir, "nested"), exist_ok=True)
+            long_mp4 = os.path.join(vdir, "clip_long.mp4")
+            short_mp4 = os.path.join(vdir, "nested", "clip_short.mp4")
+            _make_mp4_with_audio(long_mp4, num_frames=20, w=320, h=180, fps=15)
+            _make_mp4_with_audio(short_mp4, num_frames=10, w=180, h=320, fps=15)
+            self.assertTrue(_has_audio_stream(long_mp4), "Synthetic input MP4 should have an audio stream.")
+
+            mdir = os.path.join(tmp, "manifests")
+            # 2a) Strict first-window (17f): skips 10f short clip, keeps 20f clip as 17 -> 65 frames
+            m_first_paths = build_low_fps_video_folder_manifests(
+                videos_dir=vdir,
+                output_dir=mdir,
+                dataset_name="my_custom",
+                interp_factor=4,
+                first_window_only=True,
+                window_low_frames=17,
+                allow_short_clips=False,
+            )
+            self.assertEqual(len(m_first_paths), 1)
+            m_first = BenchmarkManifest.load(m_first_paths[0])
+            self.assertFalse(m_first.has_gt)
+            self.assertEqual(m_first.task_mode, "low_fps_input")
+            self.assertEqual(len(m_first.clips), 1)
+            self.assertEqual(m_first.clips[0].clip_id, "clip_long")
+            self.assertEqual(m_first.clips[0].input_frame_indices, list(range(17)))
+            self.assertEqual(m_first.clips[0].num_frames, 65)
+            self.assertAlmostEqual(m_first.clips[0].fps, 60.0, places=1)
+
+            # 2b) First-window with `--allow_short_clips`: keeps both (17->65 & 10->37)
+            m_short_paths = build_low_fps_video_folder_manifests(
+                videos_dir=vdir,
+                output_dir=os.path.join(tmp, "manifests_short"),
+                dataset_name="my_custom_short",
+                interp_factor=4,
+                first_window_only=True,
+                window_low_frames=17,
+                allow_short_clips=True,
+            )
+            m_short = BenchmarkManifest.load(m_short_paths[0])
+            self.assertEqual(len(m_short.clips), 2)
+            by_id_short = {c.clip_id: c for c in m_short.clips}
+            self.assertEqual(by_id_short["clip_long"].num_frames, 65)
+            self.assertEqual(by_id_short["nested/clip_short"].num_frames, 37)
+
+            # 2c) Full-video mode: keeps both at full length (20->77 & 10->37)
+            m_full_paths = build_low_fps_video_folder_manifests(
+                videos_dir=vdir,
+                output_dir=mdir,
+                dataset_name="my_custom",
+                interp_factor=4,
+                first_window_only=False,
+            )
+            m_full = BenchmarkManifest.load(m_full_paths[0])
+            self.assertEqual(len(m_full.clips), 2)
+            by_id_full = {c.clip_id: c for c in m_full.clips}
+            self.assertEqual(by_id_full["clip_long"].num_frames, 77)
+            self.assertEqual(by_id_full["nested/clip_short"].num_frames, 37)
+
+            # 3) Fail-fast guards: GT evaluator & VAE oracle must reject `low_fps_input` manifests
+            with self.assertRaises(ValueError) as cm_eval:
+                evaluate_single_method_dir(
+                    manifest=m_first,
+                    pred_dir=tmp,
+                    requested_metrics={"psnr"},
+                    args=argparse.Namespace(
+                        spatial_protocol="scale_480p",
+                        height=480,
+                        width=832,
+                        offline=True,
+                        allow_meta_mismatch=False,
+                        max_clips=None,
+                        metric_weights_dir=None,
+                        device="cpu",
+                        batch_size=4,
+                    ),
+                    is_dist=False,
+                    rank=0,
+                    world_size=1,
+                )
+            self.assertIn("low_fps_input", str(cm_eval.exception))
+
+            with mock.patch(
+                "sys.argv",
+                [
+                    "run_benchmark_infer.py",
+                    "--offline",
+                    "--manifest",
+                    m_first_paths[0],
+                    "--output_dir",
+                    os.path.join(tmp, "oracle_err"),
+                    "--method",
+                    "wan2.2_vae_oracle",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                with self.assertRaises(ValueError) as cm_ora:
+                    run_bench_main()
+            self.assertIn("low_fps_input", str(cm_ora.exception))
+
+            # 4) Native runner (`linear`) on `first17_4x` @ `scale_480p` -> audio-free MP4 (854x480) + PNGs + input_low
+            eval_root = os.path.join(tmp, "custom_eval", m_first.name)
+            proto_480_dir = os.path.join(eval_root, "scale_480p")
+            shared_in_low = os.path.join(proto_480_dir, "input_low")
+            lin_480_dir = os.path.join(proto_480_dir, "linear")
+            with mock.patch(
+                "sys.argv",
+                [
+                    "run_benchmark_infer.py",
+                    "--offline",
+                    "--manifest",
+                    m_first_paths[0],
+                    "--output_dir",
+                    lin_480_dir,
+                    "--method",
+                    "linear",
+                    "--method_tag",
+                    "linear",
+                    "--spatial_protocol",
+                    "scale_480p",
+                    "--save_input_low_dir",
+                    shared_in_low,
+                    "--save_preview_videos",
+                    "1",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                run_bench_main()
+
+            out_lin_mp4 = clip_video_path(lin_480_dir, "clip_long")
+            self.assertTrue(os.path.isfile(out_lin_mp4))
+            self.assertFalse(_has_audio_stream(out_lin_mp4), "Interpolated MP4 must have NO audio stream.")
+            dec_lin, _ = read_video_frames_passthrough(out_lin_mp4)
+            self.assertEqual(len(dec_lin), 65)
+            self.assertEqual(dec_lin[0].size, (854, 480))  # Exact even size (not macro_block resized to 864x480!)
+
+            in_low_mp4 = clip_input_low_video_path(shared_in_low, "clip_long")
+            self.assertTrue(os.path.isfile(in_low_mp4))
+            self.assertFalse(_has_audio_stream(in_low_mp4), "Input-low reference MP4 must have NO audio stream.")
+            dec_in_low, _ = read_video_frames_passthrough(in_low_mp4)
+            self.assertEqual(len(dec_in_low), 17)
+            self.assertEqual(dec_in_low[0].size, (854, 480))
+
+            # First-window default saves lossless PNGs (0000.png..0064.png)
+            self.assertTrue(os.path.isfile(os.path.join(clip_prediction_dir(lin_480_dir, "clip_long"), "0064.png")))
+
+            # 5) ExternalVFIAdapter subclass on `first17_4x` @ `scale_480p` + `--skip_existing` persistence
+            class _DummyLowFpsAdapter(ExternalVFIAdapter):
+                method_name = "dummy_ext"
+
+                def setup_model(self) -> None:
+                    pass
+
+                def interpolate_clip(self, keyframes, task):
+                    def _iv(img0, img1, factor):
+                        a0 = np.asarray(img0, dtype=np.float32)
+                        a1 = np.asarray(img1, dtype=np.float32)
+                        mids = [
+                            Image.fromarray(np.round((1.0 - m / factor) * a0 + (m / factor) * a1).astype(np.uint8))
+                            for m in range(1, factor)
+                        ]
+                        return mids, factor - 1
+
+                    return interpolate_sequence_via_arbitrary_pair(keyframes, task.interp_factor, _iv)
+
+            ext_480_dir = os.path.join(proto_480_dir, "dummy_ext")
+            ext_cli = [
+                "--offline",
+                "--manifest",
+                m_first_paths[0],
+                "--repo_dir",
+                tmp,
+                "--output_dir",
+                ext_480_dir,
+                "--method_tag",
+                "dummy_ext",
+                "--spatial_protocol",
+                "scale_480p",
+                "--save_input_low_dir",
+                shared_in_low,
+                "--save_preview_videos",
+                "0",
+                "--warmup_runs",
+                "1",
+                "--device",
+                "cpu",
+            ]
+            ext_parser = _DummyLowFpsAdapter.build_arg_parser()
+            _DummyLowFpsAdapter(ext_parser.parse_args(ext_cli)).run()
+
+            ext_mp4 = clip_video_path(ext_480_dir, "clip_long")
+            self.assertTrue(os.path.isfile(ext_mp4))
+            self.assertFalse(_has_audio_stream(ext_mp4))
+            dec_ext, _ = read_video_frames_passthrough(ext_mp4)
+            self.assertEqual(len(dec_ext), 65)
+            self.assertEqual(dec_ext[0].size, (854, 480))
+            self.assertTrue(os.path.isfile(os.path.join(clip_prediction_dir(ext_480_dir, "clip_long"), "0064.png")))
+
+            # Re-run with `--skip_existing` and confirm efficiency summary is preserved
+            _DummyLowFpsAdapter(ext_parser.parse_args(ext_cli + ["--skip_existing"])).run()
+            with open(os.path.join(ext_480_dir, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                ext_eff = json.load(f)
+            self.assertEqual(ext_eff["summary"]["primary_steady_state"]["num_clips"], 1)
+
+            # 6) Verify exact 1920x1080 MP4 export under `scale_1080p` (tiny 3-frame low-fps clip for speed)
+            tiny_dir = os.path.join(tmp, "tiny_1080_dir")
+            os.makedirs(tiny_dir, exist_ok=True)
+            tiny_mp4 = os.path.join(tiny_dir, "tiny_1080.mp4")
+            _make_mp4_with_audio(tiny_mp4, num_frames=3, w=320, h=180, fps=15)
+            m_1080_paths = build_low_fps_video_folder_manifests(
+                videos_dir=tiny_dir,
+                output_dir=os.path.join(tmp, "m1080"),
+                dataset_name="tiny1080",
+                interp_factor=4,
+                first_window_only=False,
+            )
+            m_1080_json = m_1080_paths[0]
+            out_1080_dir = os.path.join(tmp, "out_1080_lin")
+            with mock.patch(
+                "sys.argv",
+                [
+                    "run_benchmark_infer.py",
+                    "--offline",
+                    "--manifest",
+                    m_1080_json,
+                    "--output_dir",
+                    out_1080_dir,
+                    "--method",
+                    "linear",
+                    "--spatial_protocol",
+                    "scale_1080p",
+                    "--save_preview_videos",
+                    "0",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                run_bench_main()
+            mp4_1080 = clip_video_path(out_1080_dir, "tiny_1080")
+            self.assertTrue(os.path.isfile(mp4_1080))
+            self.assertFalse(_has_audio_stream(mp4_1080))
+            dec_1080, _ = read_video_frames_passthrough(mp4_1080)
+            self.assertEqual(len(dec_1080), 9)
+            self.assertEqual(dec_1080[0].size, (1920, 1080))  # Exact 1920x1080, NOT 1920x1088!
+            # Full-video mode defaults `--save_pngs auto` -> False (no PNGs written)
+            self.assertFalse(os.path.isfile(os.path.join(clip_prediction_dir(out_1080_dir, "tiny_1080"), "0000.png")))
+
+            # 7) Full-video MP4-only mode + `--skip_existing` recovery from `.clip_meta.json` + no-GT compare preview
+            full_root = os.path.join(tmp, "custom_eval_full", m_full.name, "scale_480p")
+            full_lin_dir = os.path.join(full_root, "linear")
+            full_ext_dir = os.path.join(full_root, "dummy_ext")
+            with mock.patch(
+                "sys.argv",
+                [
+                    "run_benchmark_infer.py",
+                    "--offline",
+                    "--manifest",
+                    m_full_paths[0],
+                    "--output_dir",
+                    full_lin_dir,
+                    "--method",
+                    "linear",
+                    "--spatial_protocol",
+                    "scale_480p",
+                    "--save_preview_videos",
+                    "0",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                run_bench_main()
+            self.assertFalse(os.path.isfile(os.path.join(clip_prediction_dir(full_lin_dir, "clip_long"), "0000.png")))
+            self.assertTrue(os.path.isfile(clip_video_path(full_lin_dir, "clip_long")))
+            self.assertTrue(os.path.isfile(clip_video_path(full_lin_dir, "nested/clip_short")))
+
+            # Remove top-level efficiency_summary.json and resume with `--skip_existing` -> recovers from `.clip_meta.json`
+            os.remove(os.path.join(full_lin_dir, "efficiency_summary.json"))
+            with mock.patch(
+                "sys.argv",
+                [
+                    "run_benchmark_infer.py",
+                    "--offline",
+                    "--manifest",
+                    m_full_paths[0],
+                    "--output_dir",
+                    full_lin_dir,
+                    "--method",
+                    "linear",
+                    "--spatial_protocol",
+                    "scale_480p",
+                    "--save_preview_videos",
+                    "0",
+                    "--skip_existing",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                run_bench_main()
+            with open(os.path.join(full_lin_dir, "efficiency_summary.json"), "r", encoding="utf-8") as f:
+                rec_eff = json.load(f)
+            self.assertEqual(rec_eff["summary"]["primary_steady_state"]["num_clips"], 2)
+
+            _DummyLowFpsAdapter(
+                ext_parser.parse_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        m_full_paths[0],
+                        "--repo_dir",
+                        tmp,
+                        "--output_dir",
+                        full_ext_dir,
+                        "--method_tag",
+                        "dummy_ext",
+                        "--spatial_protocol",
+                        "scale_480p",
+                        "--save_preview_videos",
+                        "0",
+                        "--warmup_runs",
+                        "0",
+                        "--device",
+                        "cpu",
+                    ]
+                )
+            ).run()
+
+            # 8) Render no-GT multi-method comparison MP4s from BOTH PNG-backed (`first17`) and MP4-only (`full`) dirs
+            cmp_png_out = os.path.join(proto_480_dir, "compare_previews")
+            written_png = render_previews_from_args(
+                parse_render_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        m_first_paths[0],
+                        "--method_dirs",
+                        lin_480_dir,
+                        ext_480_dir,
+                        "--spatial_protocol",
+                        "scale_480p",
+                        "--layout",
+                        "grid",
+                        "--labels",
+                        "--output_dir",
+                        cmp_png_out,
+                    ]
+                )
+            )
+            self.assertEqual(len(written_png), 1)
+            self.assertFalse(_has_audio_stream(written_png[0]))
+            dec_cmp_png, _ = read_video_frames_passthrough(written_png[0])
+            self.assertEqual(len(dec_cmp_png), 65)
+
+            cmp_mp4_out = os.path.join(full_root, "compare_previews")
+            written_mp4 = render_previews_from_args(
+                parse_render_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        m_full_paths[0],
+                        "--method_dirs",
+                        full_lin_dir,
+                        full_ext_dir,
+                        "--spatial_protocol",
+                        "scale_480p",
+                        "--layout",
+                        "row",
+                        "--labels",
+                        "--output_dir",
+                        cmp_mp4_out,
+                    ]
+                )
+            )
+            self.assertEqual(len(written_mp4), 2)
+            self.assertFalse(_has_audio_stream(written_mp4[0]))
+
+            # 9) Mock a `wan_vfi` directory with per-stage timing and test `export_latency_report.py`
+            wan_mock_dir = os.path.join(proto_480_dir, "wan_vfi_token_50s")
+            os.makedirs(wan_mock_dir, exist_ok=True)
+            prof = TaskEfficiencyProfiler(device="cpu")
+            prof.record_clip(
+                clip_id="clip_long",
+                e2e_s=34.0,
+                num_input_frames=17,
+                num_output_frames=65,
+                num_interpolated_frames=48,
+                resolution=(854, 480),
+                total_nfe=50,
+                is_steady_state=True,
+                stage_stats={
+                    "encoder_s": 0.35,
+                    "dit_s": 29.25,
+                    "dit_per_step_s": 0.585,
+                    "vfi_cond_prefill_s": 0.45,
+                    "dit_denoise_s": 28.80,
+                    "dit_denoise_per_step_s": 0.576,
+                    "decoder_s": 4.00,
+                },
+                mem_stats={"peak_allocated_gib": 15.21, "peak_reserved_gib": 16.0},
+            )
+            self.assertAlmostEqual(prof.records[0]["pad_overhead_s"], 0.40, places=5)
+            save_efficiency_summary(
+                path=os.path.join(wan_mock_dir, "efficiency_summary.json"),
+                method_tag="wan_vfi_token_50s",
+                new_records=prof.records,
+                num_total_clips=1,
+            )
+            write_json_atomic(
+                os.path.join(wan_mock_dir, "run_meta.json"),
+                {
+                    "method": "wan_vfi",
+                    "method_tag": "wan_vfi_token_50s",
+                    "manifest_name": m_first.name,
+                    "spatial_protocol": "scale_480p",
+                    "interp_factor": 4,
+                    "tiled": False,
+                },
+            )
+
+            lat_entries = discover_latency_entries([eval_root])
+            self.assertEqual(len(lat_entries), 3)
+            lat_out_dir = os.path.join(eval_root, "latency_reports")
+            rep = export_latency_report_from_entries(
+                entries=lat_entries,
+                output_dir=lat_out_dir,
+                sort_by="e2e_s",
+                include_per_clip=True,
+                print_stdout=False,
+            )
+            self.assertTrue(os.path.isfile(rep["md"]))
+            self.assertTrue(os.path.isfile(rep["csv"]))
+            self.assertTrue(os.path.isfile(rep["json"]))
+            md_txt = rep["markdown"]
+            self.assertIn("Stage-Level Latency Breakdown", md_txt)
+            self.assertIn("`wan_vfi_token_50s`", md_txt)
+            self.assertIn("0.350s", md_txt)
+            self.assertIn("29.250s", md_txt)
+            self.assertIn("4.000s", md_txt)
+            self.assertIn("0.400s", md_txt)
+            self.assertIn("Cond Prefill (s)", md_txt)
+
+            with open(rep["csv"], "r", encoding="utf-8") as f:
+                csv_rows = list(csv.DictReader(f))
+            self.assertEqual(len(csv_rows), 3)
+            wan_row = next(r for r in csv_rows if r["method_tag"] == "wan_vfi_token_50s")
+            self.assertAlmostEqual(float(wan_row["encoder_mean_s"]), 0.35, places=4)
+            self.assertAlmostEqual(float(wan_row["dit_mean_s"]), 29.25, places=4)
+            self.assertAlmostEqual(float(wan_row["decoder_mean_s"]), 4.00, places=4)
+            self.assertAlmostEqual(float(wan_row["pad_overhead_mean_s"]), 0.40, places=4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

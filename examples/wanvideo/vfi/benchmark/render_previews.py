@@ -19,12 +19,12 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     SPATIAL_PROTOCOLS,
     BenchmarkClipTask,
     BenchmarkManifest,
-    apply_eval_spatial_protocol,
     enable_offline_environment,
     extract_input_keyframes,
-    load_prediction_frames_png,
-    load_task_raw_gt_frames,
+    load_prediction_frames_auto,
+    load_task_input_and_gt_frames,
 )
+from examples.wanvideo.vfi.video_io import write_video_frames_mp4_silent
 
 
 def save_preview_video(
@@ -34,43 +34,10 @@ def save_preview_video(
     quality: int = 7,
 ) -> str:
     """
-    Save RGB PIL frames to an MP4 preview video without depending on `diffsynth` internals.
-    Uses `imageio` (FFMPEG) first, with a fallback to `cv2.VideoWriter` for isolated external VFI envs.
+    Atomically save RGB PIL frames to an audio-free MP4 preview video without depending on `diffsynth` internals.
+    Preserves exact even resolutions (`854x480`, `1920x1080`, etc.) via `macro_block_size=1`.
     """
-    if not frames:
-        raise ValueError("Cannot save preview video from an empty frame list.")
-    abs_path = os.path.abspath(save_path)
-    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-    safe_fps = max(float(fps), 0.5)
-
-    try:
-        import imageio
-
-        writer = imageio.get_writer(abs_path, fps=safe_fps, quality=int(quality))
-        try:
-            for frame in frames:
-                writer.append_data(np.asarray(frame.convert("RGB")))
-        finally:
-            writer.close()
-        return abs_path
-    except Exception as imageio_err:
-        try:
-            import cv2
-        except ImportError:
-            raise imageio_err
-
-        w, h = frames[0].size
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        vw = cv2.VideoWriter(abs_path, fourcc, safe_fps, (w, h))
-        if not vw.isOpened():
-            raise RuntimeError(f"Failed to open OpenCV VideoWriter for `{abs_path}`.") from imageio_err
-        try:
-            for frame in frames:
-                rgb = np.asarray(frame.convert("RGB"))
-                vw.write(rgb[:, :, ::-1])
-        finally:
-            vw.release()
-        return abs_path
+    return write_video_frames_mp4_silent(frames, save_path, fps=fps, quality=quality)
 
 
 def build_side_by_side_frames(
@@ -274,13 +241,12 @@ def build_comparison_frames(
     return composed
 
 
-def _build_low_fps_hold_frames(
-    eval_gt: list[Image.Image],
+def _build_low_fps_hold_from_keyframes(
+    keyframes: list[Image.Image],
     keyframe_positions: list[int],
     num_frames: int,
 ) -> list[Image.Image]:
     """Sample-and-hold keyframes over [0..num_frames-1] for arbitrary keyframe positions."""
-    keyframes = extract_input_keyframes(eval_gt, keyframe_positions)
     out: list[Image.Image] = []
     k_ptr = 0
     for t in range(num_frames):
@@ -290,22 +256,32 @@ def _build_low_fps_hold_frames(
     return out
 
 
+def _build_low_fps_hold_frames(
+    eval_gt: list[Image.Image],
+    keyframe_positions: list[int],
+    num_frames: int,
+) -> list[Image.Image]:
+    """Sample-and-hold keyframes over [0..num_frames-1] for arbitrary keyframe positions."""
+    keyframes = extract_input_keyframes(eval_gt, keyframe_positions)
+    return _build_low_fps_hold_from_keyframes(keyframes, keyframe_positions, num_frames)
+
+
 def normalize_method_dir(raw_path: str) -> tuple[str, Optional[str]]:
     """
     Normalize a user-supplied path into `(method_out_dir, inferred_clip_id)`:
       - `.../rife` -> `(.../rife, None)`
-      - `.../rife/predictions` -> `(.../rife, None)`
+      - `.../rife/predictions` or `.../rife/videos` -> `(.../rife, None)`
       - `.../rife/predictions/<clip_id>` -> `(.../rife, <clip_id>)`
     """
     norm = os.path.abspath(raw_path).rstrip("/\\")
     if not os.path.isdir(norm):
         raise FileNotFoundError(f"Directory does not exist: `{norm}`")
 
-    if os.path.isdir(os.path.join(norm, "predictions")):
+    if os.path.isdir(os.path.join(norm, "predictions")) or os.path.isdir(os.path.join(norm, "videos")):
         return norm, None
 
     base = os.path.basename(norm)
-    if base == "predictions":
+    if base in ("predictions", "videos"):
         return os.path.dirname(norm), None
 
     # Check if path is inside `<method_dir>/predictions/<clip_id>`
@@ -514,9 +490,8 @@ def render_previews_from_args(args: argparse.Namespace) -> list[str]:
             written.append(out_mp4)
             continue
 
-        raw_gt, clip_fps = load_task_raw_gt_frames(task)
-        eval_gt = apply_eval_spatial_protocol(
-            raw_gt,
+        keyframes, eval_gt, clip_fps, _ = load_task_input_and_gt_frames(
+            task,
             spatial_protocol=spatial_protocol,
             target_height=args.height,
             target_width=args.width,
@@ -524,14 +499,14 @@ def render_previews_from_args(args: argparse.Namespace) -> list[str]:
 
         panel_specs: list[tuple[str, list[Image.Image]]] = []
         if not args.no_low_fps:
-            low_hold = _build_low_fps_hold_frames(eval_gt, task.keyframe_positions, task.num_frames)
+            low_hold = _build_low_fps_hold_from_keyframes(keyframes, task.keyframe_positions, task.num_frames)
             panel_specs.append(("Low-FPS", low_hold))
 
         for m_dir, tag in zip(normalized_dirs, method_tags):
-            preds = load_prediction_frames_png(m_dir, task.clip_id, task.num_frames)
+            preds = load_prediction_frames_auto(m_dir, task.clip_id, task.num_frames)
             panel_specs.append((tag, preds))
 
-        if not args.no_gt:
+        if (not args.no_gt) and eval_gt is not None:
             panel_specs.append(("GT", eval_gt))
 
         cmp_frames = build_comparison_frames(

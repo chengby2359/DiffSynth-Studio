@@ -25,10 +25,13 @@ QUALITY_COLUMNS = [
 _SKIP_WALK_DIRS = frozenset(
     {
         "predictions",
+        "videos",
+        "input_low",
         "previews",
         "comparisons",
         "compare_previews",
         "leaderboards",
+        "latency_reports",
         "__pycache__",
         ".git",
     }

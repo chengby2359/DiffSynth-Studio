@@ -56,19 +56,22 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     SPATIAL_PROTOCOLS,
     BenchmarkClipTask,
     BenchmarkManifest,
-    apply_eval_spatial_protocol,
     build_path_fingerprint,
     clip_prediction_dir,
     compute_infer_config_hash,
     enable_offline_environment,
     extract_input_keyframes,
-    has_complete_prediction_pngs,
+    format_spatial_target_size,
+    has_complete_clip_outputs,
+    is_first_window_manifest,
     is_offline_mode,
     load_persisted_clip_efficiency_records,
-    load_task_raw_gt_frames,
+    load_task_input_and_gt_frames,
     pad_frames_for_divisor,
     prepare_fresh_overwrite_dir,
-    save_prediction_frames_png,
+    resolve_tri_state_bool,
+    save_clip_outputs,
+    save_input_low_video_if_needed,
     should_allow_legacy_unmarked_clips,
     unpad_frames,
     validate_skip_existing_run_meta,
@@ -77,8 +80,8 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
 from examples.wanvideo.vfi.infer_vfi import (
     WanVideoUnit_CachedPromptEmbedder,
     build_side_by_side_frames,
-    save_video_silent,
 )
+from examples.wanvideo.vfi.video_io import write_video_frames_mp4_silent
 
 NATIVE_METHODS = ("wan_vfi", "wan_vae_oracle", "wan2.2_vae_oracle", "wan_fun_inp", "linear", "nearest")
 
@@ -717,15 +720,22 @@ def _run_wan_fun_inp_on_padded(
 
 def execute_single_clip_method(
     pipe: Optional[WanVideoPipeline],
-    eval_gt_frames: list[Image.Image],
+    eval_gt_frames: Optional[list[Image.Image]],
     task: BenchmarkClipTask,
     args,
     show_progress: bool,
+    keyframes: Optional[list[Image.Image]] = None,
 ) -> tuple[list[Image.Image], int, dict]:
+    eff_keyframes = (
+        keyframes
+        if keyframes is not None
+        else (extract_input_keyframes(eval_gt_frames, task.keyframe_positions) if eval_gt_frames is not None else None)
+    )
     if args.method in ("linear", "nearest"):
-        keyframes = extract_input_keyframes(eval_gt_frames, task.keyframe_positions)
+        if eff_keyframes is None:
+            raise ValueError(f"`{args.method}` requires input keyframes.")
         preds = interpolate_naive_sequence(
-            keyframes=keyframes,
+            keyframes=eff_keyframes,
             keyframe_positions=task.keyframe_positions,
             num_frames=task.num_frames,
             mode=args.method,
@@ -735,12 +745,15 @@ def execute_single_clip_method(
     spatial_divisor = int(getattr(pipe, "height_division_factor", 16)) if pipe is not None else 16
 
     if args.method in ("wan_vae_oracle", "wan2.2_vae_oracle"):
+        if eval_gt_frames is None:
+            raise ValueError(f"`{args.method}` requires ground-truth frames (not available in `low_fps_input` mode).")
         padded_gt, pads = pad_frames_for_divisor(eval_gt_frames, divisor=spatial_divisor)
         pred_pad, nfe, stage = _run_wan_vae_oracle_on_padded(pipe, padded_gt, args)
         return unpad_frames(pred_pad, pads), nfe, stage
 
-    keyframes = extract_input_keyframes(eval_gt_frames, task.keyframe_positions)
-    padded_kf, pads = pad_frames_for_divisor(keyframes, divisor=spatial_divisor)
+    if eff_keyframes is None:
+        raise ValueError(f"`{args.method}` requires input keyframes.")
+    padded_kf, pads = pad_frames_for_divisor(eff_keyframes, divisor=spatial_divisor)
 
     if args.method == "wan_vfi":
         pred_pad, nfe, stage = _run_wan_vfi_on_padded(
@@ -763,7 +776,7 @@ def execute_single_clip_method(
 
     pred_frames = unpad_frames(pred_pad, pads)
     if args.replace_keyframes:
-        for k_img, pos in zip(keyframes, task.keyframe_positions):
+        for k_img, pos in zip(eff_keyframes, task.keyframe_positions):
             if pos < len(pred_frames):
                 pred_frames[pos] = k_img
     return pred_frames, nfe, stage
@@ -855,6 +868,36 @@ def parse_args():
         default=4,
         help="Save up to N side-by-side preview MP4s globally across all ranks (0=none, <0=all).",
     )
+    parser.add_argument(
+        "--save_video",
+        type=str,
+        default="auto",
+        help="Export standalone audio-free MP4 under `<output_dir>/videos/` (`auto`: True for `low_fps_input`, False for GT; or `true`/`false`/`1`/`0`).",
+    )
+    parser.add_argument(
+        "--save_pngs",
+        type=str,
+        default="auto",
+        help="Save lossless PNG frames under `<output_dir>/predictions/` (`auto`: True for GT & first-window low-FPS, False for full-video low-FPS; or `true`/`false`/`1`/`0`).",
+    )
+    parser.add_argument(
+        "--output_fps",
+        type=float,
+        default=None,
+        help="Optional FPS override for exported MP4s and previews (defaults to `input_fps * interp_factor` or GT FPS).",
+    )
+    parser.add_argument("--video_quality", type=int, default=7, help="MP4 encoding quality (1-10, default: 7).")
+    parser.add_argument(
+        "--save_input_low_dir",
+        type=str,
+        default=None,
+        help="Optional directory to write preprocessed low-FPS reference MP4s (audio discarded; defaults to `<output_dir>/input_low` in `low_fps_input` mode).",
+    )
+    parser.add_argument(
+        "--no_save_input_low",
+        action="store_true",
+        help="Disable exporting preprocessed low-FPS reference MP4s in `low_fps_input` mode.",
+    )
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--low_vram", action="store_true")
     parser.add_argument("--fp8_offload", action="store_true")
@@ -898,7 +941,7 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         "method": args.method,
         "manifest_hash": manifest.manifest_hash,
         "spatial_protocol": args.spatial_protocol,
-        "target_480p_size": f"{args.width}x{args.height}" if args.spatial_protocol == "resize_crop_480p" else "native",
+        "target_480p_size": format_spatial_target_size(args.spatial_protocol, args.width, args.height),
         "dit_checkpoint": os.path.abspath(args.dit_checkpoint) if (is_wan_vfi and args.dit_checkpoint) else None,
         "dit_checkpoint_fp": build_path_fingerprint(args.dit_checkpoint) if is_wan_vfi else None,
         "lora_checkpoint": os.path.abspath(args.lora_checkpoint) if (is_wan_vfi and args.lora_checkpoint) else None,
@@ -992,6 +1035,7 @@ def _build_run_meta_payload(
         "method_tag": method_tag,
         "manifest_name": manifest.name,
         "manifest_hash": manifest.manifest_hash,
+        "task_mode": manifest.task_mode,
         "dataset": manifest.dataset,
         "subset": manifest.subset,
         "interp_factor": manifest.interp_factor,
@@ -999,7 +1043,7 @@ def _build_run_meta_payload(
         "vfi_exec_stride": int(stride_spec["exec_stride"]) if stride_spec else None,
         "vfi_output_subsample": int(stride_spec["subsample"]) if stride_spec else None,
         "spatial_protocol": args.spatial_protocol,
-        "target_480p_size": f"{args.width}x{args.height}" if args.spatial_protocol == "resize_crop_480p" else "native",
+        "target_480p_size": format_spatial_target_size(args.spatial_protocol, args.width, args.height),
         "offline": is_offline_mode(args.offline),
         "dit_checkpoint": args.dit_checkpoint,
         "lora_checkpoint": args.lora_checkpoint,
@@ -1067,11 +1111,35 @@ def main():
 
     is_dist, rank, world_size, _ = init_distributed(args)
     manifest = BenchmarkManifest.load(args.manifest)
+    if (not manifest.has_gt) and args.method in ("wan_vae_oracle", "wan2.2_vae_oracle"):
+        raise ValueError(
+            f"`--method {args.method}` requires ground-truth frames (`gt_subsample` manifest), "
+            f"but manifest `{manifest.name}` has `task_mode='{manifest.task_mode}'` (no GT)."
+        )
+
+    save_video_flag = resolve_tri_state_bool(args.save_video, default_val=(not manifest.has_gt), arg_name="--save_video")
+    save_pngs_flag = resolve_tri_state_bool(
+        args.save_pngs,
+        default_val=(manifest.has_gt or is_first_window_manifest(manifest)),
+        arg_name="--save_pngs",
+    )
+    if not save_pngs_flag and not save_video_flag:
+        raise ValueError("At least one of `--save_pngs` or `--save_video` must be enabled.")
+
     all_clips = manifest.clips[: args.max_clips] if args.max_clips is not None else manifest.clips
     my_clips = all_clips[rank::world_size]
 
     method_tag = args.method_tag or args.method
     abs_out = os.path.abspath(args.output_dir)
+    if args.no_save_input_low:
+        input_low_dir = None
+    elif args.save_input_low_dir:
+        input_low_dir = os.path.abspath(args.save_input_low_dir)
+    elif not manifest.has_gt:
+        input_low_dir = os.path.join(abs_out, "input_low")
+    else:
+        input_low_dir = None
+
     infer_config = build_benchmark_infer_config(args, manifest)
     infer_config_hash = compute_infer_config_hash(infer_config)
 
@@ -1083,6 +1151,8 @@ def main():
         os.makedirs(abs_out, exist_ok=True)
         if args.save_preview_videos != 0:
             os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
+        if input_low_dir is not None:
+            os.makedirs(input_low_dir, exist_ok=True)
         run_meta_path = os.path.join(abs_out, "run_meta.json")
         if not args.skip_existing:
             prepare_fresh_overwrite_dir(abs_out)
@@ -1100,6 +1170,8 @@ def main():
                 status="running",
                 clip_meta_version=CLIP_META_VERSION,
             )
+            init_meta["save_pngs"] = save_pngs_flag
+            init_meta["save_video"] = save_video_flag
             write_json_atomic(run_meta_path, init_meta)
         vfi_desc = ""
         if args.method == "wan_vfi":
@@ -1133,9 +1205,15 @@ def main():
                     f"trained_stride={stride_spec['trained_stride']}x; running single-pass `vfi_stride={manifest.interp_factor}` "
                     "directly (native single-pass >=4x requires a multi-stride trained checkpoint)."
                 )
+        out_modes = []
+        if save_video_flag:
+            out_modes.append("mp4")
+        if save_pngs_flag:
+            out_modes.append("png")
         print(
-            f"[BenchInfer] Manifest: `{manifest.name}` ({len(all_clips)} clips, {manifest.interp_factor}x) | "
-            f"Protocol: `{args.spatial_protocol}` | Method: `{method_tag}`{vfi_desc} | GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"
+            f"[BenchInfer] Manifest: `{manifest.name}` ({len(all_clips)} clips, {manifest.interp_factor}x, mode={manifest.task_mode}) | "
+            f"Protocol: `{args.spatial_protocol}` | Outputs: {'+'.join(out_modes)} | Method: `{method_tag}`{vfi_desc} | "
+            f"GPUs: {world_size} | Offline: {is_offline_mode(args.offline)}"
         )
     if is_dist:
         dist.barrier()
@@ -1143,10 +1221,12 @@ def main():
     needs_infer = any(
         not (
             args.skip_existing
-            and has_complete_prediction_pngs(
+            and has_complete_clip_outputs(
                 abs_out,
                 task.clip_id,
                 task.num_frames,
+                require_pngs=save_pngs_flag,
+                require_video=save_video_flag,
                 expected_config_hash=infer_config_hash,
                 allow_legacy_unmarked=allow_legacy_unmarked,
             )
@@ -1170,19 +1250,20 @@ def main():
         global_idx = rank + clip_i * world_size
         rank_prefix = f"[GPU {rank}/{world_size} | {clip_i + 1}/{len(my_clips)}]"
         try:
-            if args.skip_existing and has_complete_prediction_pngs(
+            if args.skip_existing and has_complete_clip_outputs(
                 abs_out,
                 task.clip_id,
                 task.num_frames,
+                require_pngs=save_pngs_flag,
+                require_video=save_video_flag,
                 expected_config_hash=infer_config_hash,
                 allow_legacy_unmarked=allow_legacy_unmarked,
             ):
                 print(f"{rank_prefix} Skipping existing `{task.clip_id}`.")
                 continue
 
-            raw_gt, fps = load_task_raw_gt_frames(task)
-            eval_gt = apply_eval_spatial_protocol(
-                raw_gt,
+            keyframes, eval_gt, clip_out_fps, clip_in_fps = load_task_input_and_gt_frames(
+                task,
                 spatial_protocol=args.spatial_protocol,
                 target_height=args.height,
                 target_width=args.width,
@@ -1191,10 +1272,14 @@ def main():
             # Optional warmup & single-clip FLOPs probe before timed measurement
             if exec_idx == 0 and pipe is not None:
                 for _ in range(max(0, args.warmup_runs)):
-                    _ = execute_single_clip_method(pipe, eval_gt, task, args, show_progress=False)
+                    _ = execute_single_clip_method(
+                        pipe, eval_gt, task, args, show_progress=False, keyframes=keyframes
+                    )
                 if args.profile_flops and rank == 0:
                     profiler.measured_task_tflops = measure_task_tflops_once(
-                        lambda: execute_single_clip_method(pipe, eval_gt, task, args, show_progress=False)
+                        lambda: execute_single_clip_method(
+                            pipe, eval_gt, task, args, show_progress=False, keyframes=keyframes
+                        )
                     )
 
             reset_device_peak_memory(args.device)
@@ -1205,6 +1290,7 @@ def main():
                 task=task,
                 args=args,
                 show_progress=(rank == 0),
+                keyframes=keyframes,
             )
             t1 = sync_and_perf_counter(args.device)
             mem_stats = query_device_memory_gib(args.device)
@@ -1213,6 +1299,13 @@ def main():
                 raise RuntimeError(
                     f"Clip `{task.clip_id}` produced {len(pred_frames)} frames, expected {task.num_frames}."
                 )
+
+            eff_out_fps = float(args.output_fps) if args.output_fps is not None else float(clip_out_fps)
+            eff_in_fps = (
+                eff_out_fps / float(max(1, int(task.interp_factor)))
+                if args.output_fps is not None
+                else float(clip_in_fps)
+            )
 
             is_steady = bool(args.warmup_runs > 0 or exec_idx > 0 or pipe is None)
             rec = profiler.record_clip(
@@ -1227,28 +1320,48 @@ def main():
                 stage_stats=stage_stats,
                 mem_stats=mem_stats,
             )
-            save_prediction_frames_png(
-                pred_frames,
-                abs_out,
-                task.clip_id,
+            save_clip_outputs(
+                frames=pred_frames,
+                method_out_dir=abs_out,
+                clip_id=task.clip_id,
+                fps=eff_out_fps,
+                save_pngs=save_pngs_flag,
+                save_video=save_video_flag,
+                video_quality=args.video_quality,
                 config_hash=infer_config_hash,
                 efficiency_record=rec,
             )
 
+            if input_low_dir is not None:
+                save_input_low_video_if_needed(
+                    keyframes=keyframes,
+                    input_low_dir=input_low_dir,
+                    clip_id=task.clip_id,
+                    input_fps=eff_in_fps,
+                    quality=args.video_quality,
+                    overwrite=False,
+                )
+
             save_preview = args.save_preview_videos < 0 or global_idx < args.save_preview_videos
             if save_preview:
-                keyframes = extract_input_keyframes(eval_gt, task.keyframe_positions)
                 cmp_frames = build_side_by_side_frames(
                     keyframes, pred_frames, vfi_stride=task.interp_factor, gt_frames=eval_gt
                 )
                 safe_name = task.clip_id.replace("/", "__")
                 preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
-                save_video_silent(cmp_frames, preview_path, fps=fps)
+                write_video_frames_mp4_silent(cmp_frames, preview_path, fps=eff_out_fps, quality=args.video_quality)
 
             exec_idx += 1
+            stage_desc = ""
+            if rec.get("encoder_s") is not None and rec.get("dit_s") is not None and rec.get("decoder_s") is not None:
+                stage_desc = (
+                    f" | enc={rec['encoder_s']:.3f}s, dit={rec['dit_s']:.3f}s, dec={rec['decoder_s']:.3f}s"
+                )
+                if rec.get("pad_overhead_s") is not None:
+                    stage_desc += f", pad={rec['pad_overhead_s']:.3f}s"
             print(
                 f"{rank_prefix} Done `{task.clip_id}` ({rec['resolution']}) | "
-                f"E2E={rec['e2e_s']:.3f}s ({rec['ms_per_output_frame']:.1f}ms/f, NFE={total_nfe})"
+                f"E2E={rec['e2e_s']:.3f}s ({rec['ms_per_output_frame']:.1f}ms/f, NFE={total_nfe}){stage_desc}"
             )
         except Exception as e:
             local_failures.append({"clip_id": task.clip_id, "rank": rank, "error": str(e)})
@@ -1304,6 +1417,8 @@ def main():
             status="completed" if len(all_fails) == 0 else "completed_with_failures",
             clip_meta_version=out_clip_meta_version,
         )
+        run_meta["save_pngs"] = save_pngs_flag
+        run_meta["save_video"] = save_video_flag
         write_json_atomic(os.path.join(abs_out, "run_meta.json"), run_meta)
         if args.skip_existing and not all_recs and had_existing_eff:
             print(

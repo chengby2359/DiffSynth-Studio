@@ -106,6 +106,7 @@ class TaskEfficiencyProfiler:
                 "dit_s",
                 "dit_per_step_s",
                 "decoder_s",
+                "pad_overhead_s",
                 "vfi_cond_prefill_s",
                 "dit_denoise_s",
                 "dit_denoise_per_step_s",
@@ -117,6 +118,16 @@ class TaskEfficiencyProfiler:
             ):
                 if k in stage_stats and stage_stats[k] is not None:
                     rec[k] = float(stage_stats[k])
+            if (
+                "pad_overhead_s" not in rec
+                and rec.get("encoder_s") is not None
+                and rec.get("dit_s") is not None
+                and rec.get("decoder_s") is not None
+            ):
+                rec["pad_overhead_s"] = max(
+                    0.0,
+                    float(e2e_s) - (float(rec["encoder_s"]) + float(rec["dit_s"]) + float(rec["decoder_s"])),
+                )
         if mem_stats:
             rec.update(mem_stats)
         self.records.append(rec)
@@ -143,6 +154,7 @@ class TaskEfficiencyProfiler:
                 "dit_denoise_s",
                 "dit_denoise_per_step_s",
                 "decoder_s",
+                "pad_overhead_s",
             )
             for k in timing_keys:
                 vals = [r[k] for r in subset if r.get(k) is not None]
@@ -169,11 +181,14 @@ class TaskEfficiencyProfiler:
                 mean_out_f = float(np.mean([r["num_output_frames"] for r in subset]))
                 out["effective_output_fps"] = float(mean_out_f / mean_e2e)
                 if "mean_encoder_s" in out and "mean_dit_s" in out and "mean_decoder_s" in out:
-                    out["stage_share_pct"] = {
+                    share = {
                         "encoder_pct": round(100.0 * out["mean_encoder_s"] / mean_e2e, 2),
                         "dit_pct": round(100.0 * out["mean_dit_s"] / mean_e2e, 2),
                         "decoder_pct": round(100.0 * out["mean_decoder_s"] / mean_e2e, 2),
                     }
+                    if "mean_pad_overhead_s" in out:
+                        share["pad_overhead_pct"] = round(100.0 * out["mean_pad_overhead_s"] / mean_e2e, 2)
+                    out["stage_share_pct"] = share
 
             nfes = [r["total_nfe"] for r in subset if r.get("total_nfe") is not None]
             if nfes:

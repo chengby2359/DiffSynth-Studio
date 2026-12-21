@@ -2,6 +2,7 @@ import argparse
 import csv
 import os
 import random
+import re
 import sys
 from typing import Optional
 
@@ -16,7 +17,10 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     BenchmarkManifest,
     build_uniform_positions,
 )
-from examples.wanvideo.vfi.video_io import probe_video_min_frames_passthrough
+from examples.wanvideo.vfi.video_io import (
+    probe_video_info_passthrough,
+    probe_video_min_frames_passthrough,
+)
 
 
 def _parse_int_list(spec: str) -> list[int]:
@@ -536,6 +540,190 @@ def build_generic_frame_folder_manifests(
     return saved_paths
 
 
+# ======================================================================================
+# 7. Custom Low-FPS Input Video Folder (`low-fps-videos`: no GT, first-window or full)
+# ======================================================================================
+def _sanitize_dataset_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "").strip()).strip("._-")
+    return cleaned or "custom_low_fps"
+
+
+def build_low_fps_video_folder_manifests(
+    videos_dir: str,
+    output_dir: str,
+    dataset_name: Optional[str] = None,
+    interp_factor: int = 4,
+    first_window_only: bool = True,
+    window_low_frames: int = 17,
+    allow_short_clips: bool = False,
+    clip_modes: Optional[list[str]] = None,
+    default_input_fps: float = 16.0,
+    max_videos: Optional[int] = None,
+) -> list[str]:
+    """
+    Build deterministic no-GT (`task_mode="low_fps_input"`) manifests from a folder of low-FPS
+    test videos (audio tracks ignored during passthrough frame probing).
+
+    Supported modes:
+      - `first_window`: takes the first `window_low_frames` (default 17 -> 65 frames at 4x) of
+        each video. By default strictly requires `>= window_low_frames` frames (skipping shorter
+        videos and printing a summary so latency averages stay strictly apples-to-apples); pass
+        `allow_short_clips=True` to keep shorter videos (`2 <= K < window_low_frames`) as
+        `K -> (K - 1) * interp_factor + 1`.
+      - `full`: takes all decoded bitstream frames `K >= 2` of each video (`K -> (K - 1) * R + 1`).
+    """
+    abs_vdir = os.path.abspath(videos_dir)
+    if not os.path.isdir(abs_vdir):
+        raise FileNotFoundError(f"Videos directory not found: `{abs_vdir}`")
+    if int(interp_factor) < 2:
+        raise ValueError(f"`interp_factor` must be >= 2, got {interp_factor}.")
+    if int(window_low_frames) < 2:
+        raise ValueError(f"`window_low_frames` must be >= 2, got {window_low_frames}.")
+
+    ds_name = _sanitize_dataset_name(dataset_name or os.path.basename(abs_vdir.rstrip("\\/")))
+    if clip_modes is not None and len(clip_modes) > 0:
+        eff_modes = [str(m).strip().lower() for m in clip_modes if str(m).strip()]
+    else:
+        eff_modes = ["first_window"] if first_window_only else ["full"]
+    for m in eff_modes:
+        if m not in ("first_window", "full"):
+            raise ValueError(f"Unsupported clip mode `{m}`. Expected `first_window` or `full`.")
+
+    video_entries: list[tuple[str, str]] = []
+    for root, dirs, files in os.walk(abs_vdir):
+        dirs[:] = [d for d in sorted(dirs) if not d.startswith(".")]
+        for fn in sorted(files):
+            if fn.startswith("."):
+                continue
+            stem, ext = os.path.splitext(fn)
+            if ext.lower() not in VIDEO_EXTENSIONS:
+                continue
+            full_path = os.path.abspath(os.path.join(root, fn))
+            rel_dir = os.path.relpath(root, abs_vdir).replace("\\", "/")
+            rel_stem = stem if rel_dir == "." else f"{rel_dir}/{stem}"
+            video_entries.append((full_path, rel_stem))
+
+    if not video_entries:
+        raise ValueError(f"No video files ({VIDEO_EXTENSIONS}) found under `{abs_vdir}`.")
+    if max_videos is not None and int(max_videos) > 0:
+        video_entries = video_entries[: int(max_videos)]
+
+    need_full_count = "full" in eff_modes
+    probe_limit = None if need_full_count else int(window_low_frames)
+
+    probed: list[tuple[str, str, dict]] = []
+    unreadable: list[str] = []
+    for vpath, rel_stem in video_entries:
+        info = probe_video_info_passthrough(
+            vpath,
+            max_probe_frames=probe_limit,
+            default_fps=float(default_input_fps),
+        )
+        if not info.get("ok") or int(info.get("num_frames", 0)) < 2:
+            unreadable.append(f"{rel_stem} (frames={info.get('num_frames', 0)})")
+            continue
+        probed.append((vpath, rel_stem, info))
+
+    if unreadable:
+        print(
+            f"[Manifest] Warning: skipped {len(unreadable)} unreadable or <2-frame video(s): "
+            f"{', '.join(unreadable[:10])}{' ...' if len(unreadable) > 10 else ''}"
+        )
+    if not probed:
+        raise ValueError(f"No readable videos with >= 2 frames found under `{abs_vdir}`.")
+
+    saved_paths: list[str] = []
+    for mode in eff_modes:
+        clips: list[BenchmarkClipTask] = []
+        skipped_short: list[str] = []
+        for vpath, rel_stem, info in probed:
+            n_avail = int(info["num_frames"])
+            in_fps = float(info["fps"])
+            src_w = int(info["width"])
+            src_h = int(info["height"])
+
+            if mode == "first_window":
+                if n_avail < int(window_low_frames):
+                    if not allow_short_clips:
+                        skipped_short.append(f"{rel_stem} ({n_avail}f < {window_low_frames}f)")
+                        continue
+                    k_frames = n_avail
+                else:
+                    k_frames = int(window_low_frames)
+                subset_tag = f"first{window_low_frames}_{interp_factor}x"
+                window_mode_meta = "first_window"
+            else:
+                k_frames = n_avail
+                subset_tag = f"full_{interp_factor}x"
+                window_mode_meta = "full_video"
+
+            out_frames = (k_frames - 1) * int(interp_factor) + 1
+            key_pos, interp_pos = build_uniform_positions(out_frames, int(interp_factor))
+            out_fps = in_fps * float(interp_factor)
+            clips.append(
+                BenchmarkClipTask(
+                    clip_id=rel_stem,
+                    dataset=ds_name,
+                    subset=subset_tag,
+                    interp_factor=int(interp_factor),
+                    num_frames=out_frames,
+                    keyframe_positions=key_pos,
+                    interp_positions=interp_pos,
+                    source_video_path=vpath,
+                    fps=out_fps,
+                    task_mode="low_fps_input",
+                    input_frame_indices=list(range(k_frames)),
+                    metadata={
+                        "input_fps": in_fps,
+                        "output_fps": out_fps,
+                        "num_input_frames": k_frames,
+                        "num_output_frames": out_frames,
+                        "source_num_frames_probed": n_avail,
+                        "source_reached_eof": bool(info.get("reached_eof", False)),
+                        "source_width": src_w,
+                        "source_height": src_h,
+                        "window_mode": window_mode_meta,
+                        "window_low_frames": int(window_low_frames) if mode == "first_window" else None,
+                    },
+                )
+            )
+
+        if skipped_short:
+            print(
+                f"[Manifest] Skipped {len(skipped_short)} short video(s) (< {window_low_frames} frames) "
+                f"in strict first-window mode (pass `--allow_short_clips` to include them): "
+                f"{', '.join(skipped_short[:10])}{' ...' if len(skipped_short) > 10 else ''}"
+            )
+        if not clips:
+            raise ValueError(
+                f"0 videos matched mode=`{mode}` (window_low_frames={window_low_frames}, "
+                f"allow_short_clips={allow_short_clips}) under `{abs_vdir}`."
+            )
+
+        subset_tag = f"first{window_low_frames}_{interp_factor}x" if mode == "first_window" else f"full_{interp_factor}x"
+        m_name = f"{ds_name}_{subset_tag}"
+        desc = (
+            f"Custom low-FPS input videos `{ds_name}` ({subset_tag}, no GT, audio discarded, "
+            f"{len(clips)} clips; skipped_short={len(skipped_short)})."
+        )
+        manifest = BenchmarkManifest(
+            name=m_name,
+            dataset=ds_name,
+            subset=subset_tag,
+            interp_factor=int(interp_factor),
+            clips=clips,
+            description=desc,
+            task_mode="low_fps_input",
+        )
+        out_path = manifest.save(os.path.join(output_dir, f"{m_name}.json"))
+        print(
+            f"[Manifest] Saved `{out_path}` ({len(clips)} low-FPS clips, mode={mode}, "
+            f"{interp_factor}x, hash={manifest.manifest_hash})."
+        )
+        saved_paths.append(out_path)
+    return saved_paths
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Build deterministic JSON manifests for public VFI benchmarks without duplicating raw frames."
@@ -582,6 +770,49 @@ def parse_args():
     p_gen.add_argument("--output_dir", type=str, default="./outputs/vfi_manifests")
     p_gen.add_argument("--interp_factors", type=str, default="4,8")
     p_gen.add_argument("--clip_lengths", type=str, default="65,0")
+
+    p_low = sub.add_parser(
+        "low-fps-videos",
+        help="Build no-GT (`low_fps_input`) manifests from a folder of custom low-FPS test videos (audio ignored).",
+    )
+    p_low.add_argument("--videos_dir", type=str, required=True, help="Folder of low-FPS input videos (recursively scanned).")
+    p_low.add_argument("--output_dir", type=str, default="./outputs/vfi_manifests")
+    p_low.add_argument(
+        "--dataset_name",
+        type=str,
+        default=None,
+        help="Manifest prefix / dataset name (defaults to sanitized folder basename).",
+    )
+    p_low.add_argument("--interp_factor", type=int, default=4, help="Interpolation multiplier (default: 4).")
+    p_low.add_argument(
+        "--first_window_only",
+        action="store_true",
+        help="Only include the first window of `--window_low_frames` frames per video (default: 17 -> 65 frames at 4x).",
+    )
+    p_low.add_argument(
+        "--clip_mode",
+        choices=["first_window", "full", "both"],
+        default=None,
+        help="Explicit clip mode (`first_window`, `full`, or `both`; overrides `--first_window_only` if provided).",
+    )
+    p_low.add_argument(
+        "--window_low_frames",
+        type=int,
+        default=17,
+        help="Number of low-FPS input frames in first-window mode (default: 17 -> 65 output frames at 4x).",
+    )
+    p_low.add_argument(
+        "--allow_short_clips",
+        action="store_true",
+        help="In first-window mode, keep videos shorter than `--window_low_frames` (`>=2` frames) instead of skipping them.",
+    )
+    p_low.add_argument(
+        "--default_input_fps",
+        type=float,
+        default=16.0,
+        help="Fallback input FPS when container metadata has no valid FPS (default: 16.0).",
+    )
+    p_low.add_argument("--max_videos", type=int, default=None, help="Optional cap on number of videos scanned.")
 
     return parser.parse_args()
 
@@ -634,6 +865,25 @@ def main():
             output_dir=args.output_dir,
             interp_factors=_parse_int_list(args.interp_factors),
             clip_lengths=_parse_int_list(args.clip_lengths),
+        )
+    elif args.command == "low-fps-videos":
+        if args.clip_mode == "both":
+            modes = ["first_window", "full"]
+        elif args.clip_mode in ("first_window", "full"):
+            modes = [args.clip_mode]
+        else:
+            modes = ["first_window"] if args.first_window_only else ["full"]
+        build_low_fps_video_folder_manifests(
+            videos_dir=args.videos_dir,
+            output_dir=args.output_dir,
+            dataset_name=args.dataset_name,
+            interp_factor=args.interp_factor,
+            first_window_only=("first_window" in modes),
+            window_low_frames=args.window_low_frames,
+            allow_short_clips=args.allow_short_clips,
+            clip_modes=modes,
+            default_input_fps=args.default_input_fps,
+            max_videos=args.max_videos,
         )
 
 

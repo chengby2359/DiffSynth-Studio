@@ -43,10 +43,13 @@ from examples.wanvideo.vfi.benchmark.render_previews import (
 SKIP_WALK_DIRS = frozenset(
     {
         "predictions",
+        "videos",
+        "input_low",
         "previews",
         "comparisons",
         "compare_previews",
         "leaderboards",
+        "latency_reports",
         "__pycache__",
         ".git",
     }
@@ -243,6 +246,10 @@ def _inspect_method_dir(method_dir: str, root_base: str) -> MethodCandidate:
     parsed_size = parse_target_480p_size(run_meta or {})
     if spatial_protocol == "native_pad":
         target_size_str = "native"
+    elif spatial_protocol == "scale_480p":
+        target_size_str = "480p(aspect)"
+    elif spatial_protocol == "scale_1080p":
+        target_size_str = "1080p(aspect)"
     elif parsed_size is not None:
         target_size_str = f"{parsed_size[0]}x{parsed_size[1]}"
     else:

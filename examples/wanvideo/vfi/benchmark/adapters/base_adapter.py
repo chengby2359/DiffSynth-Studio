@@ -35,18 +35,20 @@ from examples.wanvideo.vfi.benchmark.manifest_schema import (
     SPATIAL_PROTOCOLS,
     BenchmarkClipTask,
     BenchmarkManifest,
-    apply_eval_spatial_protocol,
     build_path_fingerprint,
     clip_prediction_dir,
     compute_infer_config_hash,
     enable_offline_environment,
-    extract_input_keyframes,
-    has_complete_prediction_pngs,
+    format_spatial_target_size,
+    has_complete_clip_outputs,
+    is_first_window_manifest,
     is_offline_mode,
     load_persisted_clip_efficiency_records,
-    load_task_raw_gt_frames,
+    load_task_input_and_gt_frames,
     prepare_fresh_overwrite_dir,
-    save_prediction_frames_png,
+    resolve_tri_state_bool,
+    save_clip_outputs,
+    save_input_low_video_if_needed,
     should_allow_legacy_unmarked_clips,
     validate_skip_existing_run_meta,
     write_json_atomic,
@@ -207,6 +209,36 @@ class ExternalVFIAdapter(ABC):
             default=None,
             help="Optional FPS override for saved preview MP4s (defaults to clip FPS).",
         )
+        parser.add_argument(
+            "--save_video",
+            type=str,
+            default="auto",
+            help="Export standalone audio-free MP4 under `<output_dir>/videos/` (`auto`: True for `low_fps_input`, False for GT; or `true`/`false`/`1`/`0`).",
+        )
+        parser.add_argument(
+            "--save_pngs",
+            type=str,
+            default="auto",
+            help="Save lossless PNG frames under `<output_dir>/predictions/` (`auto`: True for GT & first-window low-FPS, False for full-video low-FPS; or `true`/`false`/`1`/`0`).",
+        )
+        parser.add_argument(
+            "--output_fps",
+            type=float,
+            default=None,
+            help="Optional FPS override for exported MP4s (defaults to `input_fps * interp_factor` or GT FPS).",
+        )
+        parser.add_argument("--video_quality", type=int, default=7, help="MP4 encoding quality (1-10, default: 7).")
+        parser.add_argument(
+            "--save_input_low_dir",
+            type=str,
+            default=None,
+            help="Optional directory to write preprocessed low-FPS reference MP4s (audio discarded; defaults to `<output_dir>/input_low` in `low_fps_input` mode).",
+        )
+        parser.add_argument(
+            "--no_save_input_low",
+            action="store_true",
+            help="Disable exporting preprocessed low-FPS reference MP4s in `low_fps_input` mode.",
+        )
         parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
         parser.add_argument(
             "--cli_template",
@@ -288,6 +320,12 @@ class ExternalVFIAdapter(ABC):
             "skip_existing",
             "save_preview_videos",
             "preview_fps",
+            "save_video",
+            "save_pngs",
+            "output_fps",
+            "video_quality",
+            "save_input_low_dir",
+            "no_save_input_low",
             "device",
             "height",
             "width",
@@ -305,10 +343,8 @@ class ExternalVFIAdapter(ABC):
             "method": self.method_name,
             "manifest_hash": manifest.manifest_hash,
             "spatial_protocol": self.args.spatial_protocol,
-            "target_480p_size": (
-                f"{self.args.width}x{self.args.height}"
-                if self.args.spatial_protocol == "resize_crop_480p"
-                else "native"
+            "target_480p_size": format_spatial_target_size(
+                self.args.spatial_protocol, self.args.width, self.args.height
             ),
             "repo_dir": self.repo_dir,
             "ckpt_path": os.path.abspath(self.args.ckpt_path) if self.args.ckpt_path else None,
@@ -334,16 +370,42 @@ class ExternalVFIAdapter(ABC):
         infer_config = self._build_infer_compat_config(manifest)
         infer_config_hash = compute_infer_config_hash(infer_config)
 
+        save_video_flag = resolve_tri_state_bool(
+            getattr(self.args, "save_video", "auto"),
+            default_val=(not manifest.has_gt),
+            arg_name="--save_video",
+        )
+        save_pngs_flag = resolve_tri_state_bool(
+            getattr(self.args, "save_pngs", "auto"),
+            default_val=(manifest.has_gt or is_first_window_manifest(manifest)),
+            arg_name="--save_pngs",
+        )
+        if not save_pngs_flag and not save_video_flag:
+            raise ValueError("At least one of `--save_pngs` or `--save_video` must be enabled.")
+
+        if getattr(self.args, "no_save_input_low", False):
+            input_low_dir = None
+        elif getattr(self.args, "save_input_low_dir", None):
+            input_low_dir = os.path.abspath(self.args.save_input_low_dir)
+        elif not manifest.has_gt:
+            input_low_dir = os.path.join(abs_out, "input_low")
+        else:
+            input_low_dir = None
+
         existing_meta = validate_skip_existing_run_meta(abs_out, infer_config) if self.args.skip_existing else None
         allow_legacy_unmarked = should_allow_legacy_unmarked_clips(existing_meta) if self.args.skip_existing else False
 
         save_preview_limit = int(getattr(self.args, "save_preview_videos", 0))
         preview_fps_override = getattr(self.args, "preview_fps", None)
+        output_fps_override = getattr(self.args, "output_fps", None)
+        video_quality = int(getattr(self.args, "video_quality", 7))
 
         if self.rank == 0:
             os.makedirs(abs_out, exist_ok=True)
             if save_preview_limit != 0:
                 os.makedirs(os.path.join(abs_out, "previews"), exist_ok=True)
+            if input_low_dir is not None:
+                os.makedirs(input_low_dir, exist_ok=True)
             run_meta_path = os.path.join(abs_out, "run_meta.json")
             if not self.args.skip_existing:
                 prepare_fresh_overwrite_dir(abs_out)
@@ -358,11 +420,14 @@ class ExternalVFIAdapter(ABC):
                         "ckpt_path": self.args.ckpt_path,
                         "manifest_name": manifest.name,
                         "manifest_hash": manifest.manifest_hash,
+                        "task_mode": manifest.task_mode,
                         "dataset": manifest.dataset,
                         "subset": manifest.subset,
                         "interp_factor": manifest.interp_factor,
                         "spatial_protocol": self.args.spatial_protocol,
                         "target_480p_size": infer_config["target_480p_size"],
+                        "save_pngs": save_pngs_flag,
+                        "save_video": save_video_flag,
                         "offline": is_offline_mode(self.args.offline),
                         "infer_config": infer_config,
                         "infer_config_hash": infer_config_hash,
@@ -374,9 +439,14 @@ class ExternalVFIAdapter(ABC):
                     },
                 )
             if self.is_dist:
+                out_modes = []
+                if save_video_flag:
+                    out_modes.append("mp4")
+                if save_pngs_flag:
+                    out_modes.append("png")
                 print(
-                    f"[{method_tag}] Manifest: `{manifest.name}` ({len(clips)} clips, {manifest.interp_factor}x) | "
-                    f"Protocol: `{self.args.spatial_protocol}` | GPUs: {self.world_size} | "
+                    f"[{method_tag}] Manifest: `{manifest.name}` ({len(clips)} clips, {manifest.interp_factor}x, mode={manifest.task_mode}) | "
+                    f"Protocol: `{self.args.spatial_protocol}` | Outputs: {'+'.join(out_modes)} | GPUs: {self.world_size} | "
                     f"Offline: {is_offline_mode(self.args.offline)}",
                     flush=True,
                 )
@@ -387,10 +457,12 @@ class ExternalVFIAdapter(ABC):
         pending_items: list[tuple[int, BenchmarkClipTask]] = []
         skipped_count = 0
         for idx, task in enumerate(clips):
-            if self.args.skip_existing and has_complete_prediction_pngs(
+            if self.args.skip_existing and has_complete_clip_outputs(
                 abs_out,
                 task.clip_id,
                 task.num_frames,
+                require_pngs=save_pngs_flag,
+                require_video=save_video_flag,
                 expected_config_hash=infer_config_hash,
                 allow_legacy_unmarked=allow_legacy_unmarked,
             ):
@@ -420,14 +492,12 @@ class ExternalVFIAdapter(ABC):
                 else f"[{method_tag} | {global_idx + 1}/{len(clips)}]"
             )
             try:
-                raw_gt, fps = load_task_raw_gt_frames(task)
-                eval_gt = apply_eval_spatial_protocol(
-                    raw_gt,
+                keyframes, eval_gt, clip_out_fps, clip_in_fps = load_task_input_and_gt_frames(
+                    task,
                     spatial_protocol=self.args.spatial_protocol,
                     target_height=self.args.height,
                     target_width=self.args.width,
                 )
-                keyframes = extract_input_keyframes(eval_gt, task.keyframe_positions)
 
                 if exec_idx == 0 and self.args.warmup_runs > 0:
                     for _ in range(self.args.warmup_runs):
@@ -439,7 +509,7 @@ class ExternalVFIAdapter(ABC):
                 t1 = sync_and_perf_counter(self.args.device)
                 mem_stats = query_device_memory_gib(self.args.device)
 
-                target_size = eval_gt[0].size
+                target_size = keyframes[0].size
                 pred_frames = [
                     im.resize(target_size, Image.BICUBIC) if im.size != target_size else im
                     for im in pred_frames
@@ -448,6 +518,13 @@ class ExternalVFIAdapter(ABC):
                     raise RuntimeError(
                         f"Adapter `{method_tag}` returned {len(pred_frames)} frames, expected {task.num_frames}."
                     )
+
+                eff_out_fps = float(output_fps_override) if output_fps_override is not None else float(clip_out_fps)
+                eff_in_fps = (
+                    eff_out_fps / float(max(1, int(task.interp_factor)))
+                    if output_fps_override is not None
+                    else float(clip_in_fps)
+                )
 
                 rec = profiler.record_clip(
                     clip_id=task.clip_id,
@@ -460,13 +537,27 @@ class ExternalVFIAdapter(ABC):
                     is_steady_state=bool(self.args.warmup_runs > 0 or exec_idx > 0),
                     mem_stats=mem_stats,
                 )
-                save_prediction_frames_png(
-                    pred_frames,
-                    abs_out,
-                    task.clip_id,
+                save_clip_outputs(
+                    frames=pred_frames,
+                    method_out_dir=abs_out,
+                    clip_id=task.clip_id,
+                    fps=eff_out_fps,
+                    save_pngs=save_pngs_flag,
+                    save_video=save_video_flag,
+                    video_quality=video_quality,
                     config_hash=infer_config_hash,
                     efficiency_record=rec,
                 )
+
+                if input_low_dir is not None:
+                    save_input_low_video_if_needed(
+                        keyframes=keyframes,
+                        input_low_dir=input_low_dir,
+                        clip_id=task.clip_id,
+                        input_fps=eff_in_fps,
+                        quality=video_quality,
+                        overwrite=False,
+                    )
 
                 save_preview = save_preview_limit < 0 or global_idx < save_preview_limit
                 if save_preview:
@@ -476,8 +567,8 @@ class ExternalVFIAdapter(ABC):
                         )
                         safe_name = task.clip_id.replace("/", "__")
                         preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
-                        out_fps = float(preview_fps_override) if preview_fps_override is not None else float(fps)
-                        save_preview_video(cmp_frames, preview_path, fps=out_fps)
+                        prev_fps = float(preview_fps_override) if preview_fps_override is not None else eff_out_fps
+                        save_preview_video(cmp_frames, preview_path, fps=prev_fps, quality=video_quality)
                     except Exception as prev_err:
                         print(f"[{method_tag}] Warning: failed to write preview MP4 for `{task.clip_id}`: {prev_err}", flush=True)
                 exec_idx += 1
@@ -537,11 +628,14 @@ class ExternalVFIAdapter(ABC):
                 "ckpt_path": self.args.ckpt_path,
                 "manifest_name": manifest.name,
                 "manifest_hash": manifest.manifest_hash,
+                "task_mode": manifest.task_mode,
                 "dataset": manifest.dataset,
                 "subset": manifest.subset,
                 "interp_factor": manifest.interp_factor,
                 "spatial_protocol": self.args.spatial_protocol,
                 "target_480p_size": infer_config["target_480p_size"],
+                "save_pngs": save_pngs_flag,
+                "save_video": save_video_flag,
                 "offline": is_offline_mode(self.args.offline),
                 "infer_config": infer_config,
                 "infer_config_hash": infer_config_hash,

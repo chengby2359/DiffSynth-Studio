@@ -220,7 +220,8 @@ bash examples/wanvideo/vfi/scripts/eval_gt_480p_8xa100.sh --save_side_by_side
 面向科研论文横向对比与模型迭代归因，在 `examples/wanvideo/vfi/benchmark/` 下提供了**生成与评分完全解耦**的公开基准套件（数据集下载与外部方法部署详见 [`benchmark/DATASETS_AND_BASELINES.md`](benchmark/DATASETS_AND_BASELINES.md)，全部质量/时序/分布/效率指标的定义与解读详见 [`benchmark/METRICS_GUIDE.md`](benchmark/METRICS_GUIDE.md)）：
 
 - **支持数据集**：`DAVIS-Seq`（65f/33f/Entire）、`SNU-FILM-Entire`（$4\times/8\times/16\times$）、`SNU-FILM 4-Splits`（Easy/Medium/Hard/Extreme）、`X-Test / X4K1000FPS`（33f $4\times/8\times/16\times$）、`OpenVidHD-Val`（源隔离验证集）及任意帧文件夹（`VFITex`、`DAVIS-7`）。
-- **双空间分辨率协议**：同时支持 `resize_crop_480p`（统一等比中心裁剪至 `480×832` 或 `448×832`）与 `native_pad`（保持原始 720p/1080p/4K 分辨率填充推理后逆裁剪还原，自动搭配 `--tiled`）。
+- **双/四空间分辨率协议**：同时支持 `resize_crop_480p`（统一等比中心裁剪至 `480×832` 或 `448×832`）、`native_pad`（保持原始分辨率 Pad/Unpad），以及面向自有测试视频的 **`scale_480p` / `scale_1080p`**（短边等比缩放至 480/1080、长边取偶数不裁剪、横竖屏自适应 + 内部 Pad/Unpad 精确还原）。
+- **自有 Low-FPS 测试视频文件夹多方法推理（无 GT，丢弃音频）**：支持 `prepare_manifests.py low-fps-videos`（首窗口 `17→65` 帧或全视频）+ 一键编排脚本 `benchmark/scripts/run_custom_videos_suite.sh`（支持跨 Conda 环境调度我们的方法与全部 6 大外部基线、1080p 自动对 `wan_vfi` 开启 `--tiled`、导出无音频独立 MP4 与首窗口无损 PNG、以及 `export_latency_report.py` 跨方法时延 & `wan_vfi` 分阶段时延汇总表，详见 [`benchmark/DATASETS_AND_BASELINES.md`](benchmark/DATASETS_AND_BASELINES.md) 第 4 节）。
 - **四维离线评测指标**：严格分离 `interpolated`（纯插值帧主指标）与 `keyframes`（关键帧重建保真），涵盖 `PSNR`、`SSIM`、`LPIPS (Alex/VGG)`、`FloLPIPS`（内置零 `cupy` 依赖纯 PyTorch PWC-Net）、`FID`、`FVD (Full & 16f)`、`Boundary Jump Ratio` 以及稳态 `E2E / Stage Latency / NFE / TFLOPs / Peak VRAM`。
 - **内置基线与外部 SOTA 适配器**：原生支持 `wan_vfi`、`wan_vae_oracle`、`wan_fun_inp`（`PAI/Wan2.1-Fun-1.3B-InP`）、`linear/nearest`，并在 `benchmark/adapters/` 提供 `RIFE`、`GIMM-VFI`、`BiM-VFI`、`EDEN`、`LDF-VFI`、`LDMVFI` 标准适配器。
 

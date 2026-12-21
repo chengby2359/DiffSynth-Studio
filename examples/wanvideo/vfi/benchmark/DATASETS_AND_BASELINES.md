@@ -375,3 +375,98 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
     --output_dir ./outputs/vfi_benchmarks/davis_val_480p_65f_4x/leaderboards \
     --reference_method linear
   ```
+
+---
+
+## 4. 自有 Low-FPS 测试视频文件夹多方法推理、480p/1080p 与时延剖析（无 GT，丢弃音频）
+
+若你在某个文件夹下有一批自有低帧率输入视频（无高帧率 GT，可能含音频或混合分辨率/横竖屏），可直接复用本框架完成多方法推理、无音频 MP4/PNG 导出、480p & 1080p 测试与分阶段时延汇总：
+
+### 4.1 关键能力与约定
+- **无 GT Low-FPS 清单（`prepare_manifests.py low-fps-videos`）**：1:1 passthrough 探测帧数/FPS/分辨率（完全忽略音频、杜绝 FFmpeg CFR 重复帧）。
+  - `--first_window_only`（默认 `--window_low_frames 17`、`--interp_factor 4`，即 **17→65 帧**）：默认严格要求视频 `>= 17` 帧（不足 17 帧自动跳过并打印清单，保证 17→65 帧时延均值口径完全统一）；附加 `--allow_short_clips` 可按实际帧数 `K -> (K-1)*4+1` 保留短片。
+  - 省略 `--first_window_only`（或传 `--clip_mode full`）则推理完整视频。
+- **480p & 1080p 空间协议（不裁剪、横竖屏自适应）**：
+  - `scale_480p` / `scale_1080p`：按短边等比缩放至 `480` / `1080`（长边取偶数兼容 H.264，如 16:9 → `854×480` / `1920×1080`，9:16 → `480×854` / `1080×1920`；原片已达目标尺寸且宽高为偶数时零缩放直通）；各模型内部按各自整除粒度 Pad 后在输出时精确裁回目标尺寸。
+- **严格丢弃音频 & 智能输出产物**：
+  - 全部输出 MP4（`videos/<clip_id>.mp4`、`input_low/<clip_id>.mp4`、`compare_previews/*.mp4`）均使用 `-an` 与 `macro_block_size=1`（偶数尺寸零隐式改尺寸）原子写出，**不含任何音频轨**。
+  - PNG 智能默认（`--save_pngs auto`）：首窗口模式默认同时保存无损 PNG（`predictions/<clip_id>/0000.png..0064.png`），全视频模式默认仅存 MP4（可显式传 `--save_pngs true` 开启）。
+- **时延记录与分阶段剖析**：
+  - 纯模型推理 CUDA 同步计时（含内部 Pad/Unpad，排除磁盘读视频/写 MP4 与 PNG）。
+  - 我们的方法（`wan_vfi`）自动记录 `encoder_s`、`dit_s`（含 `dit_per_step_s`；非对称 KV-Cache 开启时拆分 `vfi_cond_prefill_s` / `dit_denoise_s`）、`decoder_s`、`pad_overhead_s`、各阶段占比与峰值显存；由 `export_latency_report.py` 导出全方法 E2E 表与分阶段表（`latency_summary.{md,csv,json}`）。
+
+### 4.2 一键多方法编排脚本（支持跨 Conda 环境与多个 `wan_vfi` Checkpoint）
+
+```bash
+# 默认：首窗口 17->65 帧、同时跑 480p 与 1080p（1080p 对 wan_vfi 自动开 --tiled）、8 卡并发 + warmup=1
+# （如需单卡零争抢稳态测速，将 NUM_GPUS=8 改为 NUM_GPUS=1）
+VIDEOS_DIR=/path/to/my_low_fps_videos \
+FIRST_WINDOW_ONLY=1 \
+PROTOCOLS=scale_480p,scale_1080p \
+NUM_GPUS=8 \
+WARMUP_RUNS=1 \
+DIT_CKPT=./models/train/vfi_sel_5b_main100k_lr1e5/framewise_token/step-12500.safetensors \
+PROMPT_CACHE=./models/train/vfi_sel_5b_main100k_lr1e5/fixed_prompt_context.pt \
+RIFE_REPO_DIR=/path/to/Practical-RIFE RIFE_CKPT_PATH=/path/to/Practical-RIFE/train_log \
+GIMM_REPO_DIR=/path/to/GIMM-VFI GIMM_CKPT_PATH=/path/to/gimmvfi_r_arb.pt \
+BIM_REPO_DIR=/path/to/BiM-VFI BIM_CKPT_PATH=/path/to/BiM-VFI/pretrained/bim_vfi.pth \
+EDEN_REPO_DIR=/path/to/EDEN EDEN_CKPT_PATH=/path/to/EDEN/checkpoints/eden.pt \
+LDF_REPO_DIR=/path/to/LDF-VFI LDF_CKPT_PATH=/path/to/LDF-VFI/transformer LDF_CONDA_ENV=ldf_vfi \
+LDMVFI_REPO_DIR=/path/to/LDMVFI LDMVFI_CKPT_PATH=/path/to/ldmvfi-vqflow-f32-c256-concat_max.ckpt LDMVFI_CONDA_ENV=ldmvfi \
+bash examples/wanvideo/vfi/benchmark/scripts/run_custom_videos_suite.sh
+```
+
+> 产物目录结构（以 `my_videos_first17_4x` 为例）：
+> - `./outputs/vfi_custom_eval/my_videos_first17_4x/latency_reports/latency_summary.{md,csv,json}`（含 480p/1080p 全方法 E2E 表 + `wan_vfi` 分阶段时延表）
+> - `./outputs/vfi_custom_eval/my_videos_first17_4x/{scale_480p,scale_1080p}/input_low/<clip>.mp4`（预处理后低帧率无音频参考）
+> - `./outputs/vfi_custom_eval/my_videos_first17_4x/{scale_480p,scale_1080p}/<method_tag>/videos/<clip>.mp4`（各方法独立无音频结果 MP4）
+> - `./outputs/vfi_custom_eval/my_videos_first17_4x/{scale_480p,scale_1080p}/<method_tag>/predictions/<clip>/0000.png..0064.png`（首窗口默认无损 PNG）
+> - `./outputs/vfi_custom_eval/my_videos_first17_4x/{scale_480p,scale_1080p}/compare_previews/<clip>_compare.mp4`（多方法同屏无 GT 对比 MP4）
+
+### 4.3 分步独立命令（按需在各自 Conda 环境单独执行）
+
+```bash
+# 1) 扫描文件夹生成无 GT 首窗口 17->65 清单（省略 --first_window_only 则跑全视频）
+python examples/wanvideo/vfi/benchmark/prepare_manifests.py low-fps-videos \
+  --videos_dir /path/to/my_low_fps_videos \
+  --dataset_name my_videos \
+  --interp_factor 4 \
+  --first_window_only \
+  --window_low_frames 17 \
+  --output_dir ./outputs/vfi_manifests
+
+# 2) 运行我们的方法（480p 不开 tiled；1080p 加 --tiled）
+torchrun --standalone --nproc_per_node=8 \
+  examples/wanvideo/vfi/benchmark/run_benchmark_infer.py \
+  --offline \
+  --manifest ./outputs/vfi_manifests/my_videos_first17_4x.json \
+  --output_dir ./outputs/vfi_custom_eval/my_videos_first17_4x/scale_1080p/wan_vfi_token \
+  --method wan_vfi --method_tag wan_vfi_token \
+  --dit_checkpoint /path/to/step-12500.safetensors \
+  --cached_prompt_emb_path /path/to/fixed_prompt_context.pt \
+  --spatial_protocol scale_1080p --tiled \
+  --warmup_runs 1 --skip_existing
+
+# 3) 运行任意外部适配器（例如 RIFE / LDF-VFI / LDMVFI 等，在其对应 Conda 环境执行）
+torchrun --standalone --nproc_per_node=8 \
+  examples/wanvideo/vfi/benchmark/adapters/rife_adapter.py \
+  --offline \
+  --manifest ./outputs/vfi_manifests/my_videos_first17_4x.json \
+  --repo_dir /path/to/Practical-RIFE --ckpt_path /path/to/Practical-RIFE/train_log \
+  --output_dir ./outputs/vfi_custom_eval/my_videos_first17_4x/scale_1080p/rife \
+  --spatial_protocol scale_1080p --warmup_runs 1 --skip_existing
+
+# 4) 汇总全部方法端到端时延与我们方法分阶段时延表（Markdown / CSV / JSON）
+python examples/wanvideo/vfi/benchmark/export_latency_report.py \
+  --search_dirs ./outputs/vfi_custom_eval/my_videos_first17_4x \
+  --output_dir ./outputs/vfi_custom_eval/my_videos_first17_4x/latency_reports
+
+# 5) 渲染无 GT 多方法同屏对比 MP4（自动兼容 PNG 与 MP4 输出，无音频）
+python examples/wanvideo/vfi/benchmark/render_previews.py \
+  --offline --no_gt --labels --layout grid \
+  --manifest ./outputs/vfi_manifests/my_videos_first17_4x.json \
+  --method_dirs \
+    ./outputs/vfi_custom_eval/my_videos_first17_4x/scale_1080p/rife \
+    ./outputs/vfi_custom_eval/my_videos_first17_4x/scale_1080p/wan_vfi_token \
+  --output_dir ./outputs/vfi_custom_eval/my_videos_first17_4x/scale_1080p/compare_previews
+```

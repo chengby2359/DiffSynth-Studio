@@ -262,6 +262,209 @@ def probe_video_min_frames_passthrough(
                 pass
 
 
+def probe_video_info_passthrough(
+    video_path: str,
+    max_probe_frames: Optional[int] = None,
+    default_fps: float = 16.0,
+) -> dict:
+    """
+    Probe bitstream frame count, FPS, and spatial dimensions `(width, height)` in 1:1 passthrough
+    mode (ignoring audio tracks and disabling FFmpeg CFR frame duplication).
+
+    - When `max_probe_frames` is a positive int (e.g. `17` for first-window manifests), decoding
+      stops immediately once `max_probe_frames` frames are observed.
+    - When `max_probe_frames` is `None` (full-video mode), decodes only the first frame for exact
+      `(width, height)` and counts all bitstream frames via FFmpeg's fast `null` muxer.
+    """
+    reader = None
+    try:
+        reader = open_ffmpeg_passthrough_reader(video_path)
+        meta = reader.get_meta_data()
+
+        if max_probe_frames is not None and int(max_probe_frames) > 0:
+            limit = int(max_probe_frames)
+            count = 0
+            width = 0
+            height = 0
+            reached_eof = True
+            for raw in reader:
+                if count == 0:
+                    height, width = int(raw.shape[0]), int(raw.shape[1])
+                count += 1
+                if count >= limit:
+                    reached_eof = False
+                    break
+            fps = resolve_video_fps(
+                meta,
+                default_fps=default_fps,
+                num_frames=count,
+                reached_eof=reached_eof,
+            )
+            return {
+                "ok": count > 0,
+                "num_frames": int(count),
+                "reached_eof": bool(reached_eof),
+                "fps": float(fps),
+                "width": int(width),
+                "height": int(height),
+            }
+
+        # Full-video probe: read 1 frame for exact decoded dimensions, then fast null-muxer count
+        first_frame = None
+        for raw in reader:
+            first_frame = raw
+            break
+        if first_frame is None:
+            return {
+                "ok": False,
+                "num_frames": 0,
+                "reached_eof": True,
+                "fps": 0.0,
+                "width": 0,
+                "height": 0,
+            }
+        height, width = int(first_frame.shape[0]), int(first_frame.shape[1])
+        reader.close()
+        reader = None
+
+        try:
+            total_frames = count_video_frames_passthrough(video_path)
+        except Exception:
+            # Fallback to sequential passthrough count if `count_frames_and_secs` fails
+            reader = open_ffmpeg_passthrough_reader(video_path)
+            total_frames = 0
+            for _ in reader:
+                total_frames += 1
+
+        fps = resolve_video_fps(
+            meta,
+            default_fps=default_fps,
+            num_frames=total_frames,
+            reached_eof=True,
+        )
+        return {
+            "ok": total_frames > 0,
+            "num_frames": int(total_frames),
+            "reached_eof": True,
+            "fps": float(fps),
+            "width": int(width),
+            "height": int(height),
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "num_frames": 0,
+            "reached_eof": False,
+            "fps": 0.0,
+            "width": 0,
+            "height": 0,
+        }
+    finally:
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
+
+
+def write_video_frames_mp4_silent(
+    frames: list[Image.Image],
+    save_path: str,
+    fps: float = 30.0,
+    quality: int = 7,
+) -> str:
+    """
+    Atomically write RGB PIL frames to a video-only MP4 file (strictly NO audio track).
+    Uses `macro_block_size=1` for even dimensions so resolutions like `1920x1080` and `854x480`
+    are preserved bit-exact instead of being silently resized to multiples of 16 by imageio-ffmpeg.
+    Falls back to `cv2.VideoWriter` if `imageio` is unavailable in an isolated external env.
+    """
+    if not frames:
+        raise ValueError("Cannot write MP4 video from an empty frame list.")
+    abs_path = os.path.abspath(save_path)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    fps_val = float(fps) if (fps is not None and math.isfinite(float(fps))) else 30.0
+    safe_fps = max(fps_val, 0.5)
+
+    w, h = frames[0].size
+    root, ext = os.path.splitext(abs_path)
+    tmp_path = f"{root}.tmp.{os.getpid()}{ext or '.mp4'}"
+
+    try:
+        import imageio
+
+        macro_block = 1 if (w % 2 == 0 and h % 2 == 0) else 2
+        writer = None
+        try:
+            try:
+                writer = imageio.get_writer(
+                    tmp_path,
+                    fps=safe_fps,
+                    quality=int(quality),
+                    macro_block_size=macro_block,
+                    output_params=["-an"],
+                )
+            except TypeError:
+                writer = imageio.get_writer(
+                    tmp_path,
+                    fps=safe_fps,
+                    quality=int(quality),
+                    macro_block_size=macro_block,
+                )
+            for frame in frames:
+                writer.append_data(np.asarray(frame.convert("RGB")))
+            writer.close()
+            writer = None
+            if not (os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0):
+                raise RuntimeError(f"FFmpeg produced an empty video file at `{tmp_path}`.")
+            os.replace(tmp_path, abs_path)
+            return abs_path
+        except BaseException:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+    except ImportError as imageio_err:
+        try:
+            import cv2
+        except ImportError:
+            raise imageio_err
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(tmp_path, fourcc, safe_fps, (w, h))
+        if not vw.isOpened():
+            raise RuntimeError(f"Failed to open OpenCV VideoWriter for `{abs_path}`.") from imageio_err
+        try:
+            for frame in frames:
+                rgb = np.asarray(frame.convert("RGB"))
+                vw.write(rgb[:, :, ::-1])
+            vw.release()
+            vw = None
+            if not (os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0):
+                raise RuntimeError(f"OpenCV produced an empty video file at `{tmp_path}`.")
+            os.replace(tmp_path, abs_path)
+            return abs_path
+        except BaseException:
+            if vw is not None:
+                try:
+                    vw.release()
+                except Exception:
+                    pass
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+
+
 def count_consecutive_near_duplicate_frames(
     frames: list[Image.Image],
     mae_threshold: float = 0.5,
