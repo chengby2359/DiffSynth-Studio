@@ -18,6 +18,7 @@
 log*.txt
 AGENTS.md
 STATE.md
+examples/wanvideo/vfi/context/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

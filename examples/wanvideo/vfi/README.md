@@ -1,18 +1,18 @@
 # Wan2.1-T2V-1.3B / Wan2.2-TI2V-5B 视频插帧 (4x VFI, 480p, 8× A100) 训练与推理指南
 
-本目录基于 **Wan2.1-T2V-1.3B（16/32/36ch）** 与 **Wan2.2-TI2V-5B（48/96/100ch，主推）** 实现视频片段尺度的统一时空插帧（Video Frame Interpolation）：
+本目录基于 **Wan2.1-T2V-1.3B（16/32/36ch）** 与 **Wan2.2-TI2V-5B（48/96/100ch）** 实现视频片段尺度的统一时空插帧（Video Frame Interpolation）：
 - **训推分辨率（480p）**：默认 `height=480, width=832`（同时满足 `16` 与 `32` 整除）：
   - `Wan2.1-T2V-1.3B`（`Wan2.1_VAE` $4\times 8\times 8$, 16ch）：潜在空间 `60×104`，65 帧 DiT 序列长度 `26,520` tokens；
-  - `Wan2.2-TI2V-5B`（`Wan2.2_VAE` $4\times 16\times 16$, 48ch）：潜在空间 `30×52`，65 帧通道拼接 DiT 序列长度仅 **`6,630` tokens（缩短 4×）**，Token 拼接（`framewise_token`）为 `13,260` tokens（仍为 1.3B 单流的一半），感知/关键帧重建上限更高且训推速度更快。
+  - `Wan2.2-TI2V-5B`（`Wan2.2_VAE` $4\times 16\times 16$, 48ch）：潜在空间 `30×52`，65 帧通道拼接 DiT 序列长度 `6,630` tokens，Token 拼接（`framewise_token`）为 `13,260` tokens。
 - **四种条件注入模式（`--vfi_cond_mode`）与通道/Token 架构支持**：
   - `repeat`（默认基线）：17 帧经 3D VAE 编码为 `T=5` 后，第 0 时间步不动、后 4 个时间步 `repeat_interleave(4)` 复制对齐至 `T=17`。
   - `pre_interp`（方法 1：预插帧 + 3D VAE 编码，免复制）：17 帧先在像素/张量空间预插帧至 65 帧（`--vfi_pre_interp_mode {linear,nearest,zero,rife}`，默认 `linear`），再经 3D VAE 直接编码为 `T=17` 通道拼接。
   - `framewise`（方法 2：并行逐帧 VAE 编码 + 通道拼接，免复制）：对 17 帧关键帧沿 Batch 分块独立做 `T=1` VAE 编码（支持 `tiled` 高分模式并自动释放缓存），直接产出 `T=17` 通道拼接。
   - `framewise_token`（方法 3：并行逐帧 VAE 编码 + **Token 维度拼接**，零通道扩展）：Target 与 Condition **共享原版预训练 `patch_embedding`**（5B 保持 `48ch` / 1.3B 保持 `16ch`，无 Phase Mask / Stream Embedding，保留后续消融扩展位），Condition tokens 使用与目标潜帧槽位对齐的 3D RoPE `(t_k, h, w)` 与固定 `timestep=0`（通过 per-token AdaLN `t_mod_seq` 隐式区分流），仅截断 Target Tokens 预测输出与计算 Loss；支持 `4x / 8x / 16x` 槽对齐倍率（`2x` 继续走 `4x -> [::2]` 自动协议）。支持通过 `--vfi_token_attn_mode`（环境变量 `VFI_TOKEN_ATTN_MODE`）切换两种注意力拓扑：
     - `bidirectional`（默认，向后兼容）：全双向 Joint Self-Attention；
-    - `asymmetric`（推理加速实验分支）：`Cond -> Cond` 独立编码、`Target -> [Target, Cond]` 全访问；推理期默认单次预填充全层 `Condition KV-Cache` 跨步复用（末层仅计算 K/V，去噪完成即释放，目标将 50 步 E2E 从 `~62.9s` 降至 `~34s`），可附加 `--disable_vfi_kv_cache`（`VFI_DISABLE_KV_CACHE=1`）关闭缓存作数值等价性/独立加速消融。
+    - `asymmetric`：非对称注意力拓扑（`Cond -> Cond` 独立编码、`Target -> [Target, Cond]` 全访问）；推理期默认单次预填充全层 `Condition KV-Cache` 跨步复用（末层仅计算 K/V，去噪完成即释放），可附加 `--disable_vfi_kv_cache`（`VFI_DISABLE_KV_CACHE=1`）关闭缓存。
   - **通道配置与自动解析**：通道拼接默认含 4ch 相位掩码（`36ch` / `100ch`），支持 `--no_vfi_mask`（`VFI_USE_MASK=0`）切换无掩码（`32ch` / `96ch`）；`framewise_token` 保持原生 `16ch` / `48ch`（自动规范化 `vfi_use_mask=False`）。训练根据**实际加载模型属性**写入 `<output_path>/vfi_model_config.json`；`infer` 与 `benchmark` 默认以 `auto` 读取同级配置（48ch/16ch 或纯 LoRA 缺少配置时拒绝猜测，需显式传 `--vfi_cond_mode framewise_token`）。
-- **输出通道（16 通道）**：Flow Matching 速度场预测，解码还原 65 帧连续视频。
+- **输出通道（16 通道 [1.3B] / 48 通道 [5B]）**：Flow Matching 速度场预测，解码还原 65 帧连续视频。
 - **固定文本特征预缓存**：训练默认启用固定插帧 Prompt 特征缓存，8 卡启动时仅由 Rank 0 计算一次 `(1, 512, 4096)` 的 `UMT5-XXL` 文本特征并落盘至 `<output_path>/fixed_prompt_context.pt`，随后全部 8 张 A100 直接加载 4MB 缓存特征而**完全无需加载约 9.5GB 的 UMT5 模型**；推理时亦自动检测并复用同目录下的 `fixed_prompt_context.pt`。
 
 ---
