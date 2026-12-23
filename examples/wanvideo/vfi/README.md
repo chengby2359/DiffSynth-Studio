@@ -174,6 +174,38 @@ STAGE=p1_ext MODE=posttrain RESUME_CKPT=... bash examples/wanvideo/vfi/scripts/r
 #    VFI_TRAIN_SIGMA_SHIFT=3.0 | VFI_TIMESTEP_SAMPLING=logit_normal VFI_DISABLE_BELL_WEIGHT=1
 ```
 
+### 方式 D：带完整优化器状态的可启停长程续训（`manage_vfi_train.sh` / `--auto_resume`）
+- `train_vfi.py` 支持 `--auto_resume`、`--save_state_every_updates N`、`--enable_graceful_stop`、`--stop_file <path>` 与 `--save_weights_on_stop`，在 `<output_path>/resume_states/state_step-<micro>/` 下以原子提交+单份滚动清理方式保留最新一份完整训练状态（DeepSpeed ZeRO-2 模型/fp32 优化器状态、`scheduler_state.pt`、各 Rank RNG、`trainer_state.json` 及精确 `DataLoader` 游标），由 `<output_path>/latest_resume_state.json` 指向。
+- **优雅停机**：在每个 optimizer update 边界（`sync_gradients`）全卡同步检测 `<output_path>/STOP` 文件及 `SIGTERM`/`SIGUSR1`/首次 `SIGINT`；当前 update 完成后立即原子落盘完整状态并自动清理 `STOP` 文件退出释放 GPU（不会写入 `final_checkpoint.json`；若需在暂停步同时导出独立 `step-<N>.safetensors`，可加 `--save-weights` 或向 `STOP` 文件写入 `save_weights`）。
+- **原地续跑与日志连续性**：同目录再次启动自动跳过已训 batch（`skip_first_batches`）、接着原 `completed_updates` / `num_steps` 递增，并通过 `SummaryWriter(purge_step=resumed_step+1)` 与 `loss.csv` 尾部裁剪确保同目录内 TensorBoard 与 CSV 曲线连续无回折。
+- [`scripts/manage_vfi_train.sh`](scripts/manage_vfi_train.sh) 默认预置 `Wan2.2-TI2V-5B`（48ch `framewise_token` `bidirectional`）+ `manifests_with_hfr/curated_main_100k.jsonl` 续训参数，并在首次 `start` 时持久化配置至 `<OUTPUT_PATH>/run_config.env`：
+
+```bash
+# 1) 首次启动（将参数持久化至 <OUTPUT_PATH>/run_config.env 并后台脱离终端运行）
+OPENVID_VIDEOS_DIR=/path/to/OpenVidHD/videos \
+OUTPUT_PATH=./models/train/wan2.2_5b_main100k_hfr_lr1e5_ftok_bidir \
+RESUME_FROM_CHECKPOINT=./models/train/vfi_sel_5b_main100k_lr1e5/framewise_token/step-12500.safetensors \
+MAX_TRAIN_STEPS=3125 \
+bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh start
+
+# 2) 查看运行状态、当前 updates/step 进度、状态目录磁盘占用与 TensorBoard 命令
+bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh status
+
+# 3) 随时优雅停机（等待当前 update 跑完并保存完整 ZeRO-2 优化器状态后退出释放 8 卡）
+bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh stop
+#    若希望停机步同时导出独立 safetensors 权重：
+#    bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh stop --save-weights
+
+# 4) 随时原地续训（自动读取 run_config.env + latest_resume_state.json，无需重填路径参数）
+bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh start
+
+# 5) 训满目标步数后无缝加训（沿用原优化器状态继续）
+MAX_TRAIN_STEPS=6250 bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh start
+
+# 6) 实时查看日志（Ctrl+C 仅退出日志查看，不影响后台训练）
+bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh logs
+```
+
 ---
 
 ## 3. 480p 推理与定量评测（支持单视频 / 文件夹 8 卡并行）
