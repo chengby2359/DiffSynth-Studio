@@ -65,12 +65,19 @@ def _parse_source_ratios_arg(spec: Optional[str]) -> Optional[dict[str, float]]:
     return out
 
 
+DEFAULT_SAME_STRIDE_DEDUP_GROUPS: frozenset[str] = frozenset({"hfr"})
+
+
 def _deduplicate_per_source_video(
     records: list[CuratedWindowRecord],
     max_windows_per_video: int = 2,
+    same_stride_only: bool = False,
 ) -> list[CuratedWindowRecord]:
     """
     Keep at most `max_windows_per_video` non-overlapping highest-scoring windows per `source_video_id`.
+    When `same_stride_only=True`, temporal overlap is checked only among windows sharing the same
+    `sample_stride` (matching `ingest_external_datasets.py` multi-stride HFR harvesting), while
+    `max_windows_per_video` still caps total windows per source video across all strides.
     """
     sorted_recs = sorted(records, key=lambda r: (r.vfi_quality_score, r.flow_residual_p95, r.clip_id), reverse=True)
     by_vid: dict[str, list[CuratedWindowRecord]] = defaultdict(list)
@@ -81,7 +88,8 @@ def _deduplicate_per_source_video(
         if len(prev_list) >= max_windows_per_video:
             continue
         overlaps = any(
-            not (rec.end_frame < p.start_frame or rec.start_frame > p.end_frame)
+            (not same_stride_only or int(rec.sample_stride) == int(p.sample_stride))
+            and not (rec.end_frame < p.start_frame or rec.start_frame > p.end_frame)
             for p in prev_list
         )
         if not overlaps:
@@ -147,6 +155,7 @@ def select_stratified_subset(
     spec: PresetSpec,
     max_windows_per_video: int = 2,
     max_windows_per_video_by_group: Optional[dict[str, int]] = None,
+    same_stride_dedup_groups: Optional[set[str] | frozenset[str]] = None,
     target_size_override: Optional[int] = None,
     source_ratios_override: Optional[dict[str, float]] = None,
 ) -> list[CuratedWindowRecord]:
@@ -157,7 +166,8 @@ def select_stratified_subset(
          from the same source video;
       2) Filter by `min_sharpness_quantile` within each `source_group`;
       3) Enforce per-source-group `max_windows_per_video` non-overlapping deduplication ONLY
-         among preset-eligible candidates;
+         among preset-eligible candidates (by default, `hfr` deduplicates overlaps within the
+         same `sample_stride` so multi-stride HFR windows can coexist up to the per-video cap);
       4) Allocate across `source_group` (`openvidhd`, `hfr`, `synthetic`) with automatic fallback;
       5) Within each `source_group`, allocate across `motion_bucket` taking the top `vfi_quality_score`.
     """
@@ -175,6 +185,11 @@ def select_stratified_subset(
     # Step 2 & 3: Per-source sharpness quantile gate, followed by non-overlapping video cap
     filtered_by_src: dict[str, list[CuratedWindowRecord]] = {}
     group_caps = max_windows_per_video_by_group or {}
+    same_stride_groups = (
+        DEFAULT_SAME_STRIDE_DEDUP_GROUPS
+        if same_stride_dedup_groups is None
+        else frozenset(same_stride_dedup_groups)
+    )
     for sg, recs in by_src_raw.items():
         if not recs:
             continue
@@ -184,7 +199,11 @@ def select_stratified_subset(
         else:
             eligible_sg = list(recs)
         sg_cap = max(1, int(group_caps.get(sg, max_windows_per_video)))
-        deduped_sg = _deduplicate_per_source_video(eligible_sg, max_windows_per_video=sg_cap)
+        deduped_sg = _deduplicate_per_source_video(
+            eligible_sg,
+            max_windows_per_video=sg_cap,
+            same_stride_only=(sg in same_stride_groups),
+        )
         if deduped_sg:
             filtered_by_src[sg] = deduped_sg
 
@@ -425,6 +444,15 @@ def parse_args():
         default=8,
         help="Max non-overlapping windows per source video for external `hfr` sources (default: 8 to harvest multi-shot long HFR videos).",
     )
+    p.add_argument(
+        "--hfr_cross_stride_dedup",
+        action="store_true",
+        help=(
+            "Block temporal overlaps across different `sample_stride` values for external `hfr` sources "
+            "(legacy behavior). By default, `hfr` checks overlap only within the same `sample_stride` "
+            "while still enforcing `--max_windows_per_video_hfr`."
+        ),
+    )
     p.add_argument("--exclude_list", type=str, default=None, help="Held-out benchmark/validation exclude file.")
 
     # Optional gate overrides for rapid Stage-3 re-thresholding without re-decoding videos
@@ -482,6 +510,7 @@ def main():
         "openvidhd": max(1, int(args.max_windows_per_video)),
         "hfr": max(1, int(args.max_windows_per_video_hfr)) if args.max_windows_per_video_hfr else max(1, int(args.max_windows_per_video)),
     }
+    same_stride_groups: frozenset[str] = frozenset() if args.hfr_cross_stride_dedup else DEFAULT_SAME_STRIDE_DEDUP_GROUPS
 
     if args.recompute_composite_score:
         parts_sr = [float(x.strip()) for x in args.sharpness_norm_range.split(",") if x.strip()]
@@ -528,6 +557,7 @@ def main():
             main_spec,
             max_windows_per_video=args.max_windows_per_video,
             max_windows_per_video_by_group=group_caps,
+            same_stride_dedup_groups=same_stride_groups,
             target_size_override=main_target,
             source_ratios_override=source_ratios_override,
         )
@@ -554,6 +584,7 @@ def main():
             ann_spec,
             max_windows_per_video=args.max_windows_per_video,
             max_windows_per_video_by_group=group_caps,
+            same_stride_dedup_groups=same_stride_groups,
             target_size_override=ann_target,
             source_ratios_override=source_ratios_override,
         )
@@ -584,6 +615,7 @@ def main():
             custom_spec,
             max_windows_per_video=args.max_windows_per_video,
             max_windows_per_video_by_group=group_caps,
+            same_stride_dedup_groups=same_stride_groups,
             source_ratios_override=source_ratios_override,
         )
         p_cust = os.path.join(args.output_dir, f"curated_{custom_spec.name}.jsonl")
@@ -607,6 +639,7 @@ def main():
         print(f"[Random Baseline] Exported {n_rand} unfiltered records -> `{p_rand}`")
 
     audit_payload = {
+        "hfr_same_stride_dedup": not bool(args.hfr_cross_stride_dedup),
         "gate_reject_counts": dict(gate_drops),
         "exported_manifests": exported_files,
         "audits": audits,

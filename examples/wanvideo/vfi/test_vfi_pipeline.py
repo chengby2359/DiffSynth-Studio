@@ -4003,6 +4003,375 @@ def test_vfi_launch_training_task_component_logging():
     print("  -> Passed!")
 
 
+def test_vfi_stateful_pause_resume_and_graceful_stop():
+    print("[Test 19] Verifying stateful pause/resume (full optimizer+scheduler+RNG+cursor bit-exact parity, STOP file, epoch boundary, CSV/TB purge & guardrails)...")
+    import csv
+    import json
+    import shutil
+    from types import SimpleNamespace
+    import accelerate
+    from diffsynth.diffusion.logger import ModelLogger
+    from train_vfi import (
+        RESUME_STATES_SUBDIR,
+        inspect_stop_file,
+        read_resume_state_pointer,
+        resolve_resume_state_dir,
+        truncate_csv_log_after_step,
+        wan_vfi_parser,
+    )
+
+    class _IndexedDataset(torch.utils.data.Dataset):
+        load_from_cache = False
+        sampling_weights = None
+
+        def __init__(self, n_items: int):
+            self.n_items = n_items
+            g = torch.Generator().manual_seed(999)
+            self.xs = torch.randn(n_items, 4, generator=g)
+            self.ys = torch.randn(n_items, 2, generator=g)
+
+        def __len__(self):
+            return self.n_items
+
+        def __getitem__(self, idx):
+            return {"x": self.xs[idx], "y": self.ys[idx], "idx": int(idx)}
+
+    class _DeterministicToyModel(torch.nn.Module):
+        def __init__(self, seen_log=None, on_forward_cb=None):
+            super().__init__()
+            self.seen_log = seen_log
+            self.on_forward_cb = on_forward_cb
+            self._forward_calls = 0
+            g = torch.Generator().manual_seed(2026)
+            self.lin = torch.nn.Linear(4, 2)
+            with torch.no_grad():
+                self.lin.weight.copy_(torch.randn(2, 4, generator=g))
+                self.lin.bias.copy_(torch.randn(2, generator=g))
+
+        def trainable_modules(self):
+            return self.parameters()
+
+        def export_trainable_state_dict(self, state_dict, remove_prefix=None):
+            return state_dict
+
+        def forward(self, data):
+            self._forward_calls += 1
+            if self.seen_log is not None:
+                self.seen_log.append(int(data["idx"]))
+            if self.on_forward_cb is not None:
+                self.on_forward_cb(self._forward_calls)
+            # Also sample global torch RNG to verify RNG state restoration across pause/resume!
+            noise = torch.randn_like(data["y"]) * 0.05
+            pred = self.lin(data["x"])
+            return ((pred - (data["y"] + noise)) ** 2).mean()
+
+    def _make_args(out_dir: str, manifest_path: str, **overrides):
+        base = dict(
+            output_path=out_dir,
+            dataset_metadata_path=manifest_path,
+            gradient_accumulation_steps=2,
+            num_epochs=3,
+            max_train_steps=7,
+            save_steps=6,
+            learning_rate=1e-2,
+            weight_decay=1e-2,
+            warm_up_steps=4,
+            customized_optimizer=None,
+            dataset_num_workers=0,
+            enable_model_cpu_offload=False,
+            enable_optimizer_cpu_offload=False,
+            cpu_offload_split_threshold=None,
+            use_manifest_weights=False,
+            enable_csv_log=True,
+            log_train_stats=True,
+            seed=123,
+            vfi_cond_mode="framewise_token",
+            vfi_token_attn_mode="bidirectional",
+            vfi_use_mask=False,
+            vfi_loss_mode="standard",
+            auto_resume=False,
+            resume_state_dir=None,
+            save_state_every_updates=None,
+            stop_file=None,
+            enable_graceful_stop=False,
+            save_weights_on_stop=False,
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def _read_csv_losses(path: str) -> list[tuple[int, float]]:
+        rows = []
+        with open(path, "r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r["key"] == "loss":
+                    rows.append((int(r["step"]), float(r["value"])))
+        return rows
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manifest_file = os.path.join(tmpdir, "manifest_hfr.jsonl")
+        with open(manifest_file, "w", encoding="utf-8") as f:
+            f.write('{"path": "a.mp4"}\n{"path": "b.mp4"}\n')
+
+        # 1) Reference continuous run: 0 -> 7 updates (14 micro-steps across epoch 0 -> epoch 1)
+        ref_dir = os.path.join(tmpdir, "ref_continuous")
+        ref_seen: list[int] = []
+        ref_model = _DeterministicToyModel(seen_log=ref_seen)
+        ref_acc = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        ref_logger = ModelLogger(ref_dir, enable_csv_log=True, enable_tensorboard_log=False)
+        launch_vfi_training_task(
+            ref_acc,
+            _IndexedDataset(10),
+            ref_model,
+            ref_logger,
+            args=_make_args(ref_dir, manifest_file),
+        )
+        assert len(ref_seen) == 14
+        ref_losses = _read_csv_losses(os.path.join(ref_dir, "loss.csv"))
+        assert [s for s, _ in ref_losses] == list(range(1, 15))
+        ref_w = ref_model.lin.weight.detach().clone()
+        ref_b = ref_model.lin.bias.detach().clone()
+
+        # 2) Multi-segment pause/resume run in ONE shared `res_dir`:
+        #    Seg 1: 0 -> 2 updates (micro 4), STOP file (empty -> no unaligned safetensors)
+        #    Seg 2: 2 -> 5 updates (micro 10, exact end of epoch 0!), STOP file with `save_weights`
+        #    Crash injection: append orphaned steps 11, 12 to loss.csv
+        #    Seg 3: 5 -> 7 updates (micro 14, into epoch 1!) -> completes and must match Reference bit-exact!
+        res_dir = os.path.join(tmpdir, "res_paused")
+        stop_path = os.path.join(res_dir, "STOP")
+        res_seen: list[int] = []
+
+        # Segment 1: pause at micro-step 4 (update 2)
+        def _cb_seg1(count_so_far: int):
+            if count_so_far == 4:
+                os.makedirs(res_dir, exist_ok=True)
+                open(stop_path, "w", encoding="utf-8").close()
+
+        m1 = _DeterministicToyModel(seen_log=res_seen, on_forward_cb=_cb_seg1)
+        acc1 = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        lg1 = ModelLogger(res_dir, enable_csv_log=True, enable_tensorboard_log=False)
+        launch_vfi_training_task(
+            acc1,
+            _IndexedDataset(10),
+            m1,
+            lg1,
+            args=_make_args(res_dir, manifest_file, auto_resume=True, save_state_every_updates=2),
+        )
+        assert not os.path.exists(stop_path), "STOP file should be cleaned up after graceful pause!"
+        assert read_final_checkpoint_metadata(res_dir) is None, "Paused run must NOT write final_checkpoint.json!"
+        assert not os.path.exists(os.path.join(res_dir, "step-4.safetensors")), "Empty STOP should not litter unaligned safetensors!"
+        ptr1 = read_resume_state_pointer(res_dir)
+        assert ptr1 is not None and ptr1["status"] == "paused"
+        assert ptr1["completed_updates"] == 2 and ptr1["logger_micro_steps"] == 4
+        assert ptr1["next_epoch_id"] == 0 and ptr1["next_epoch_micro_steps"] == 4
+        assert os.listdir(os.path.join(res_dir, RESUME_STATES_SUBDIR)) == ["state_step-4"]
+
+        # Segment 2: auto-resume from update 2 -> pause at micro-step 10 (update 5, exact end of epoch 0!) with save_weights
+        seg2_seen: list[int] = []
+
+        def _cb_seg2(count_so_far: int):
+            if count_so_far == 6:  # 4 already done + 6 more = micro-step 10 (exact epoch 0 end)
+                with open(stop_path, "w", encoding="utf-8") as f:
+                    f.write("save_weights\n")
+
+        m2 = _DeterministicToyModel(seen_log=seg2_seen, on_forward_cb=_cb_seg2)
+        acc2 = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        lg2 = ModelLogger(res_dir, enable_csv_log=True, enable_tensorboard_log=False)
+        launch_vfi_training_task(
+            acc2,
+            _IndexedDataset(10),
+            m2,
+            lg2,
+            args=_make_args(res_dir, manifest_file, auto_resume=True, save_state_every_updates=2),
+        )
+        res_seen.extend(seg2_seen)
+        assert lg2.tensorboard_purge_step == 5, f"Expected purge_step=5 (4+1), got {lg2.tensorboard_purge_step}"
+        assert os.path.isfile(os.path.join(res_dir, "step-6.safetensors"))
+        assert os.path.isfile(os.path.join(res_dir, "step-10.safetensors")), "STOP with `save_weights` must export step-10.safetensors!"
+        ptr2 = read_resume_state_pointer(res_dir)
+        assert ptr2 is not None and ptr2["status"] == "paused"
+        assert ptr2["completed_updates"] == 5 and ptr2["logger_micro_steps"] == 10
+        assert ptr2["next_epoch_id"] == 1 and ptr2["next_epoch_micro_steps"] == 0, (
+            f"Exact end-of-epoch pause must advance cursor to (epoch=1, batch=0), got {ptr2}"
+        )
+        assert os.listdir(os.path.join(res_dir, RESUME_STATES_SUBDIR)) == ["state_step-10"], (
+            f"Expected single rolling state dir, got {os.listdir(os.path.join(res_dir, RESUME_STATES_SUBDIR))}"
+        )
+
+        # Simulate ungraceful crash orphan rows (> step 10) in loss.csv before Segment 3
+        csv_path = os.path.join(res_dir, "loss.csv")
+        with open(csv_path, "a", encoding="utf-8", newline="") as f:
+            f.write("11,loss,999.0\n12,loss,888.0\n")
+
+        # Segment 3: auto-resume from (epoch=1, batch=0) -> completes at update 7 (micro-step 14)
+        seg3_seen: list[int] = []
+        m3 = _DeterministicToyModel(seen_log=seg3_seen)
+        acc3 = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        lg3 = ModelLogger(res_dir, enable_csv_log=True, enable_tensorboard_log=False)
+        launch_vfi_training_task(
+            acc3,
+            _IndexedDataset(10),
+            m3,
+            lg3,
+            args=_make_args(res_dir, manifest_file, auto_resume=True, save_state_every_updates=2),
+        )
+        res_seen.extend(seg3_seen)
+        assert lg3.tensorboard_purge_step == 11, f"Expected purge_step=11 (10+1), got {lg3.tensorboard_purge_step}"
+
+        # BIT-EXACT PARITY CHECKS vs continuous Reference run!
+        assert res_seen == ref_seen, f"Data order diverged across pause/resume!\n  ref={ref_seen}\n  res={res_seen}"
+        res_losses = _read_csv_losses(csv_path)
+        assert [s for s, _ in res_losses] == list(range(1, 15)), f"Expected clean monotonic steps 1..14, got {res_losses}"
+        max_loss_diff = max(abs(a[1] - b[1]) for a, b in zip(ref_losses, res_losses))
+        assert max_loss_diff < 1e-6, f"Per-step loss diverged across pause/resume: max_diff={max_loss_diff}"
+        w_diff = float((m3.lin.weight.detach() - ref_w).abs().max().item())
+        b_diff = float((m3.lin.bias.detach() - ref_b).abs().max().item())
+        assert w_diff < 1e-6 and b_diff < 1e-6, (
+            f"Final weights diverged across pause/resume (optimizer/LR/RNG mismatch): w_diff={w_diff}, b_diff={b_diff}"
+        )
+
+        fin_meta = read_final_checkpoint_metadata(res_dir)
+        assert fin_meta is not None and fin_meta["completed_updates"] == 7 and fin_meta["logger_micro_steps"] == 14
+        assert fin_meta["final_checkpoint_name"] == "step-14.safetensors"
+        ptr3 = read_resume_state_pointer(res_dir)
+        assert ptr3 is not None and ptr3["status"] == "completed" and ptr3["completed_updates"] == 7
+
+        # 3) Idempotent re-run when already completed at max_train_steps=7 -> 0 work done
+        noop_seen: list[int] = []
+        acc_noop = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        lg_noop = ModelLogger(res_dir, enable_csv_log=True, enable_tensorboard_log=False)
+        launch_vfi_training_task(
+            acc_noop,
+            _IndexedDataset(10),
+            _DeterministicToyModel(seen_log=noop_seen),
+            lg_noop,
+            args=_make_args(res_dir, manifest_file, auto_resume=True, max_train_steps=7),
+        )
+        assert len(noop_seen) == 0, f"Completed run should do 0 extra batches, got {len(noop_seen)}"
+
+        # 4) Extend target budget seamlessly (7 -> 9 updates, micro-steps 15..18)
+        ext_seen: list[int] = []
+        acc_ext = accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True)
+        lg_ext = ModelLogger(res_dir, enable_csv_log=True, enable_tensorboard_log=False)
+        launch_vfi_training_task(
+            acc_ext,
+            _IndexedDataset(10),
+            _DeterministicToyModel(seen_log=ext_seen),
+            lg_ext,
+            args=_make_args(res_dir, manifest_file, auto_resume=True, max_train_steps=9),
+        )
+        assert len(ext_seen) == 4
+        ext_losses = _read_csv_losses(csv_path)
+        assert [s for s, _ in ext_losses] == list(range(1, 19))
+        assert resolve_final_checkpoint_path(res_dir, expected_max_train_steps=9) == os.path.join(res_dir, "step-18.safetensors")
+
+        # 5) Compatibility guardrails & corrupt pointer fail-fast
+        # 5a) Attention topology mismatch (`asymmetric` vs saved `bidirectional`) must fail fast
+        raised_attn = False
+        try:
+            launch_vfi_training_task(
+                accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True),
+                _IndexedDataset(10),
+                _DeterministicToyModel(),
+                ModelLogger(res_dir, enable_csv_log=False, enable_tensorboard_log=False),
+                args=_make_args(res_dir, manifest_file, auto_resume=True, max_train_steps=12, vfi_token_attn_mode="asymmetric"),
+            )
+        except ValueError as err:
+            assert "vfi_token_attn_mode" in str(err)
+            raised_attn = True
+        assert raised_attn, "Expected ValueError when resuming with mismatched vfi_token_attn_mode!"
+
+        # 5b) Manifest change must fail fast
+        manifest_alt = os.path.join(tmpdir, "manifest_changed.jsonl")
+        with open(manifest_alt, "w", encoding="utf-8") as f:
+            f.write('{"path": "different.mp4"}\n')
+        raised_sha = False
+        try:
+            launch_vfi_training_task(
+                accelerate.Accelerator(gradient_accumulation_steps=2, cpu=True),
+                _IndexedDataset(10),
+                _DeterministicToyModel(),
+                ModelLogger(res_dir, enable_csv_log=False, enable_tensorboard_log=False),
+                args=_make_args(res_dir, manifest_alt, auto_resume=True, max_train_steps=12),
+            )
+        except ValueError as err:
+            assert "dataset_manifest_sha256" in str(err)
+            raised_sha = True
+        assert raised_sha, "Expected ValueError when resuming with a different dataset manifest!"
+
+        # 5c) Missing target directory referenced by latest_resume_state.json must raise FileNotFoundError
+        shutil.rmtree(os.path.join(res_dir, RESUME_STATES_SUBDIR))
+        raised_missing = False
+        try:
+            resolve_resume_state_dir(res_dir, auto_resume=True)
+        except FileNotFoundError:
+            raised_missing = True
+        assert raised_missing, "Missing state dir under existing latest_resume_state.json must fail fast!"
+
+        # 6) Stop-file inspection & CLI round-trip
+        sf_plain = os.path.join(tmpdir, "STOP_plain")
+        sf_w = os.path.join(tmpdir, "STOP_w")
+        open(sf_plain, "w", encoding="utf-8").close()
+        with open(sf_w, "w", encoding="utf-8") as f:
+            f.write("save_weights\n")
+        assert inspect_stop_file(sf_plain) == (True, False)
+        assert inspect_stop_file(sf_w) == (True, True)
+        assert inspect_stop_file(os.path.join(tmpdir, "NO_SUCH_STOP")) == (False, False)
+
+        parser = wan_vfi_parser()
+        parsed = parser.parse_args([
+            "--dataset_base_path", "/tmp/dummy",
+            "--auto_resume",
+            "--save_state_every_updates", "250",
+            "--stop_file", "/tmp/my_stop",
+            "--enable_graceful_stop",
+            "--save_weights_on_stop",
+        ])
+        assert parsed.auto_resume is True
+        assert parsed.save_state_every_updates == 250
+        assert parsed.stop_file == "/tmp/my_stop"
+        assert parsed.enable_graceful_stop is True
+        assert parsed.save_weights_on_stop is True
+
+        # 7) Verify ModelLogger forwards `tensorboard_purge_step` to SummaryWriter(log_dir=..., purge_step=...)
+        import types as _types
+        tb_captured = {}
+
+        class _FakeSummaryWriter:
+            def __init__(self, **kw):
+                tb_captured.update(kw)
+
+            def add_scalar(self, k, v, s):
+                tb_captured.setdefault("scalars", []).append((k, float(v), int(s)))
+
+            def close(self):
+                tb_captured["closed"] = True
+
+        fake_tb_mod = _types.ModuleType("torch.utils.tensorboard")
+        fake_tb_mod.SummaryWriter = _FakeSummaryWriter
+        prev_tb_mod = sys.modules.get("torch.utils.tensorboard")
+        sys.modules["torch.utils.tensorboard"] = fake_tb_mod
+        try:
+            tb_logger = ModelLogger(
+                os.path.join(tmpdir, "tb_test"),
+                enable_tensorboard_log=True,
+                enable_csv_log=False,
+                tensorboard_purge_step=1401,
+            )
+            tb_logger.num_steps = 1400
+            tb_logger.init_loggers()
+            assert tb_captured.get("purge_step") == 1401, f"Expected purge_step=1401, got {tb_captured}"
+            tb_logger.loggers[0].log("loss", 0.25, 1401)
+            tb_logger.close_loggers()
+            assert tb_captured.get("closed") is True
+            assert tb_captured["scalars"] == [("loss", 0.25, 1401)]
+        finally:
+            if prev_tb_mod is None:
+                sys.modules.pop("torch.utils.tensorboard", None)
+            else:
+                sys.modules["torch.utils.tensorboard"] = prev_tb_mod
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -4022,4 +4391,5 @@ if __name__ == "__main__":
     test_vfi_stage1_loss_modes_backward_and_cache_failfast()
     test_vfi_reserved_timestep_and_shift_interface()
     test_vfi_launch_training_task_component_logging()
-    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache, Stage-1 motion-focused loss & multi-GPU tests passed!")
+    test_vfi_stateful_pause_resume_and_graceful_stop()
+    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache, Stage-1 motion-focused loss, stateful pause/resume & multi-GPU tests passed!")

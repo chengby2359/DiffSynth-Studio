@@ -3,9 +3,12 @@ from accelerate import Accelerator
 
 
 class TensorBoardLogger:
-    def __init__(self, log_dir):
+    def __init__(self, log_dir, purge_step=None):
         from torch.utils.tensorboard import SummaryWriter
-        self.writer = SummaryWriter(log_dir=log_dir)
+        kwargs = {"log_dir": log_dir}
+        if purge_step is not None:
+            kwargs["purge_step"] = int(purge_step)
+        self.writer = SummaryWriter(**kwargs)
         print(f"TensorBoard is enabled. Run `tensorboard --logdir={log_dir}` to visualize the training progress.")
 
     def log(self, key, value, step):
@@ -75,6 +78,7 @@ class ModelLogger:
         enable_swanlab_log=False, swanlab_project="DiffSynth-Studio",
         enable_wandb_log=False, wandb_project="DiffSynth-Studio",
         enable_csv_log=False,
+        tensorboard_purge_step=None,
     ):
         self.output_path = output_path
         self.remove_prefix_in_ckpt = remove_prefix_in_ckpt
@@ -87,12 +91,18 @@ class ModelLogger:
         self.enable_wandb_log = enable_wandb_log
         self.wandb_project = wandb_project
         self.enable_csv_log = enable_csv_log
+        self.tensorboard_purge_step = tensorboard_purge_step
         self.loggers = []
         self.loggers_initialized = False
 
     def init_loggers(self):
         if self.enable_tensorboard_log:
-            self.loggers.append(TensorBoardLogger(os.path.join(self.output_path, "tensorboard_log")))
+            self.loggers.append(
+                TensorBoardLogger(
+                    os.path.join(self.output_path, "tensorboard_log"),
+                    purge_step=self.tensorboard_purge_step,
+                )
+            )
         if self.enable_swanlab_log:
             self.loggers.append(SwanLabLogger(project_name=self.swanlab_project, log_dir=os.path.join(self.output_path, "swanlab_log")))
         if self.enable_wandb_log:
@@ -116,11 +126,14 @@ class ModelLogger:
     def on_epoch_end(self, accelerator: Accelerator, model: torch.nn.Module, epoch_id):
         self.save_model(accelerator, model, f"epoch-{epoch_id}.safetensors")
 
+    def close_loggers(self):
+        for logger in self.loggers:
+            logger.close()
+
     def on_training_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None):
         if save_steps is not None and self.num_steps % save_steps != 0:
             self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
-        for logger in self.loggers:
-            logger.close()
+        self.close_loggers()
 
     def save_model(self, accelerator: Accelerator, model: torch.nn.Module, file_name):
         accelerator.wait_for_everyone()
@@ -130,4 +143,6 @@ class ModelLogger:
             state_dict = self.state_dict_converter(state_dict)
             os.makedirs(self.output_path, exist_ok=True)
             path = os.path.join(self.output_path, file_name)
-            accelerator.save(state_dict, path, safe_serialization=True)
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            accelerator.save(state_dict, tmp_path, safe_serialization=True)
+            os.replace(tmp_path, path)

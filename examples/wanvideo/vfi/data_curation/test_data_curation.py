@@ -2031,6 +2031,169 @@ def test_compare_datasets_viz():
     print("  -> Passed!")
 
 
+def test_hfr_same_stride_dedup_and_cross_stride_flag():
+    print("[Test 12] Verifying HFR same-stride deduplication default, per-video cap, OpenVidHD invariance & CLI `--hfr_cross_stride_dedup`...")
+    # Same HFR video with overlapping st=1, st=2, st=4 plus a lower-scoring overlapping st=2
+    hfr_st4 = CuratedWindowRecord(
+        clip_id="inter4k/clip1_s00000_e00256_st4",
+        source_dataset="inter4k",
+        path="1.mp4",
+        start_frame=0,
+        end_frame=256,
+        sample_stride=4,
+        sharpness=78.0,
+        blur_ratio=0.98,
+        vfi_quality_score=0.65,
+        motion_bucket="extreme",
+    )
+    hfr_st2_hi = CuratedWindowRecord(
+        clip_id="inter4k/clip1_s00000_e00128_st2",
+        source_dataset="inter4k",
+        path="1.mp4",
+        start_frame=0,
+        end_frame=128,
+        sample_stride=2,
+        sharpness=76.0,
+        blur_ratio=0.98,
+        vfi_quality_score=0.55,
+        motion_bucket="hard",
+    )
+    hfr_st2_lo_overlap = CuratedWindowRecord(
+        clip_id="inter4k/clip1_s00032_e00160_st2",
+        source_dataset="inter4k",
+        path="1.mp4",
+        start_frame=32,
+        end_frame=160,
+        sample_stride=2,
+        sharpness=75.0,
+        blur_ratio=0.98,
+        vfi_quality_score=0.50,
+        motion_bucket="hard",
+    )
+    hfr_st1 = CuratedWindowRecord(
+        clip_id="inter4k/clip1_s00000_e00064_st1",
+        source_dataset="inter4k",
+        path="1.mp4",
+        start_frame=0,
+        end_frame=64,
+        sample_stride=1,
+        sharpness=74.0,
+        blur_ratio=0.98,
+        vfi_quality_score=0.45,
+        motion_bucket="medium",
+    )
+    # OpenVidHD video with overlapping st=1 and st=2 must STILL deduplicate across strides by default
+    ov_st2 = CuratedWindowRecord(
+        clip_id="openvidhd/vidA_s00000_e00128_st2",
+        source_dataset="openvidhd",
+        path="vidA.mp4",
+        start_frame=0,
+        end_frame=128,
+        sample_stride=2,
+        sharpness=70.0,
+        blur_ratio=0.96,
+        vfi_quality_score=0.60,
+        motion_bucket="hard",
+    )
+    ov_st1 = CuratedWindowRecord(
+        clip_id="openvidhd/vidA_s00000_e00064_st1",
+        source_dataset="openvidhd",
+        path="vidA.mp4",
+        start_frame=0,
+        end_frame=64,
+        sample_stride=1,
+        sharpness=68.0,
+        blur_ratio=0.96,
+        vfi_quality_score=0.40,
+        motion_bucket="medium",
+    )
+    pool = [hfr_st4, hfr_st2_hi, hfr_st2_lo_overlap, hfr_st1, ov_st2, ov_st1]
+
+    # 1) Default: HFR keeps all 3 distinct strides, still drops same-stride overlapping st=2; OpenVidHD keeps only 1
+    sel_default = select_stratified_subset(
+        pool,
+        PRESET_SPECS["main_100k"],
+        max_windows_per_video=2,
+        max_windows_per_video_by_group={"openvidhd": 2, "hfr": 8},
+        target_size_override=10,
+    )
+    sel_ids = {r.clip_id for r in sel_default}
+    assert sel_ids == {
+        hfr_st4.clip_id,
+        hfr_st2_hi.clip_id,
+        hfr_st1.clip_id,
+        ov_st2.clip_id,
+    }, f"Unexpected default same-stride HFR selection: {sorted(sel_ids)}"
+
+    # 2) Per-video cap still bounds total HFR windows across all strides
+    sel_capped = select_stratified_subset(
+        pool,
+        PRESET_SPECS["main_100k"],
+        max_windows_per_video=2,
+        max_windows_per_video_by_group={"openvidhd": 2, "hfr": 2},
+        target_size_override=10,
+    )
+    hfr_capped_ids = {r.clip_id for r in sel_capped if r.source_group == "hfr"}
+    assert hfr_capped_ids == {hfr_st4.clip_id, hfr_st2_hi.clip_id}, (
+        f"Expected HFR cap=2 to keep top 2 strides, got {sorted(hfr_capped_ids)}"
+    )
+
+    # 3) Explicit legacy cross-stride dedup via `same_stride_dedup_groups=frozenset()`
+    sel_legacy = select_stratified_subset(
+        pool,
+        PRESET_SPECS["main_100k"],
+        max_windows_per_video=2,
+        max_windows_per_video_by_group={"openvidhd": 2, "hfr": 8},
+        same_stride_dedup_groups=frozenset(),
+        target_size_override=10,
+    )
+    legacy_ids = {r.clip_id for r in sel_legacy}
+    assert legacy_ids == {hfr_st4.clip_id, ov_st2.clip_id}, (
+        f"Expected cross-stride dedup to keep 1 HFR + 1 OpenVidHD, got {sorted(legacy_ids)}"
+    )
+
+    # 4) End-to-end CLI verification (default vs `--hfr_cross_stride_dedup`)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        scores_p = os.path.join(tmpdir, "merged_scores.jsonl")
+        save_window_records_jsonl(pool, scores_p)
+
+        out_same = os.path.join(tmpdir, "out_same")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(os.path.dirname(__file__), "build_curated_manifest.py"),
+                "--score_jsonl", scores_p,
+                "--output_dir", out_same,
+                "--preset", "main_100k",
+                "--target_size", "10",
+            ],
+            check=True,
+        )
+        same_recs = load_window_records_jsonl(os.path.join(out_same, "curated_main_100k.jsonl"))
+        assert {r.clip_id for r in same_recs} == {hfr_st4.clip_id, hfr_st2_hi.clip_id, hfr_st1.clip_id, ov_st2.clip_id}
+        with open(os.path.join(out_same, "curation_audit_report.json"), "r", encoding="utf-8") as f:
+            assert json.load(f)["hfr_same_stride_dedup"] is True
+
+        out_cross = os.path.join(tmpdir, "out_cross")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(os.path.dirname(__file__), "build_curated_manifest.py"),
+                "--score_jsonl", scores_p,
+                "--output_dir", out_cross,
+                "--preset", "main_100k",
+                "--target_size", "10",
+                "--hfr_cross_stride_dedup",
+            ],
+            check=True,
+        )
+        cross_recs = load_window_records_jsonl(os.path.join(out_cross, "curated_main_100k.jsonl"))
+        assert {r.clip_id for r in cross_recs} == {hfr_st4.clip_id, ov_st2.clip_id}
+        with open(os.path.join(out_cross, "curation_audit_report.json"), "r", encoding="utf-8") as f:
+            assert json.load(f)["hfr_same_stride_dedup"] is False
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
@@ -2043,4 +2206,5 @@ if __name__ == "__main__":
     test_codex_hfr_remediation_and_multigpu_ingest()
     test_bvi_hfr_and_bvi_vfi_prep_dedup_and_ingest()
     test_compare_datasets_viz()
+    test_hfr_same_stride_dedup_and_cross_stride_flag()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

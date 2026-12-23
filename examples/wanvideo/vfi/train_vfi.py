@@ -1,11 +1,15 @@
 import argparse
+import csv
 import datetime
 import gc
 import glob
+import hashlib
 import json
 import math
 import os
 import random
+import shutil
+import signal
 import sys
 import time
 import warnings
@@ -209,6 +213,318 @@ def _apply_wan_common_redirection(model_configs: list[ModelConfig]):
 
 
 FINAL_CHECKPOINT_META_FILENAME = "final_checkpoint.json"
+RESUME_STATE_POINTER_FILENAME = "latest_resume_state.json"
+RESUME_STATES_SUBDIR = "resume_states"
+TRAINER_STATE_FILENAME = "trainer_state.json"
+SCHEDULER_STATE_FILENAME = "scheduler_state.pt"
+DEFAULT_STOP_FILENAME = "STOP"
+
+
+def _atomic_write_json(path: str, payload: dict) -> str:
+    abs_path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, abs_path)
+    return abs_path
+
+
+def compute_file_sha256(path: Optional[str]) -> Optional[str]:
+    if not path or not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_resume_state_pointer(output_path: str) -> Optional[dict]:
+    ptr_path = os.path.join(os.path.abspath(output_path), RESUME_STATE_POINTER_FILENAME)
+    if not os.path.isfile(ptr_path):
+        return None
+    with open(ptr_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, dict) else None
+
+
+def read_trainer_state(state_dir: str) -> dict:
+    ts_path = os.path.join(os.path.abspath(state_dir), TRAINER_STATE_FILENAME)
+    if not os.path.isfile(ts_path):
+        raise FileNotFoundError(f"Missing `{TRAINER_STATE_FILENAME}` inside resume state dir `{state_dir}`.")
+    with open(ts_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt `{ts_path}`: expected JSON object.")
+    return data
+
+
+def resolve_resume_state_dir(
+    output_path: str,
+    auto_resume: bool = False,
+    resume_state_dir: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Resolve a committed full-training resume state directory (containing DeepSpeed/Accelerate
+    model+optimizer+RNG state, `scheduler_state.pt`, and `trainer_state.json`).
+
+    - Explicit `--resume_state_dir <dir>` (other than `"auto"`): must exist and contain `trainer_state.json`.
+    - `--auto_resume` or `--resume_state_dir auto`: reads `<output_path>/latest_resume_state.json`;
+      returns `None` on a fresh output directory, or raises `FileNotFoundError` if the pointer exists
+      but its target state directory is missing/corrupt (never silently resets from step 0).
+    """
+    explicit = str(resume_state_dir).strip() if resume_state_dir is not None else ""
+    if explicit and explicit.lower() != "auto":
+        abs_dir = os.path.abspath(explicit)
+        if not os.path.isdir(abs_dir) or not os.path.isfile(os.path.join(abs_dir, TRAINER_STATE_FILENAME)):
+            raise FileNotFoundError(
+                f"Explicit `--resume_state_dir` is missing or incomplete (expected `{TRAINER_STATE_FILENAME}`): `{abs_dir}`."
+            )
+        return abs_dir
+
+    if not auto_resume and explicit.lower() != "auto":
+        return None
+
+    abs_out = os.path.abspath(output_path)
+    pointer = read_resume_state_pointer(abs_out)
+    if pointer is None:
+        return None
+
+    rel_path = pointer.get("state_rel_path")
+    dir_name = pointer.get("state_dir_name")
+    candidates: list[str] = []
+    if rel_path:
+        candidates.append(os.path.join(abs_out, str(rel_path)))
+    if dir_name:
+        candidates.append(os.path.join(abs_out, RESUME_STATES_SUBDIR, str(dir_name)))
+    for cand in candidates:
+        if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, TRAINER_STATE_FILENAME)):
+            return os.path.abspath(cand)
+    raise FileNotFoundError(
+        f"`{os.path.join(abs_out, RESUME_STATE_POINTER_FILENAME)}` points to missing or corrupt state "
+        f"({candidates}); refusing to silently restart from step 0."
+    )
+
+
+def validate_resume_state_compatibility(
+    trainer_state: dict,
+    *,
+    world_size: int,
+    grad_accum: int,
+    dataset_len: int,
+    manifest_sha256: Optional[str],
+    use_manifest_weights: bool,
+    vfi_cond_mode: Optional[str],
+    vfi_token_attn_mode: Optional[str],
+    vfi_use_mask: Optional[bool],
+) -> None:
+    mismatches: list[str] = []
+    if int(trainer_state.get("world_size", world_size)) != int(world_size):
+        mismatches.append(
+            f"world_size (saved={trainer_state.get('world_size')} vs current={world_size}; "
+            "DeepSpeed ZeRO-2 optimizer shards require matching GPU count)"
+        )
+    if int(trainer_state.get("gradient_accumulation_steps", grad_accum)) != int(grad_accum):
+        mismatches.append(
+            f"gradient_accumulation_steps (saved={trainer_state.get('gradient_accumulation_steps')} vs current={grad_accum})"
+        )
+    if int(trainer_state.get("dataset_len", dataset_len)) != int(dataset_len):
+        mismatches.append(
+            f"dataset_len (saved={trainer_state.get('dataset_len')} vs current={dataset_len})"
+        )
+    saved_sha = trainer_state.get("dataset_manifest_sha256")
+    if saved_sha and manifest_sha256 and str(saved_sha) != str(manifest_sha256):
+        mismatches.append(
+            f"dataset_manifest_sha256 (saved={str(saved_sha)[:12]} vs current={str(manifest_sha256)[:12]})"
+        )
+    if bool(trainer_state.get("use_manifest_weights", False)) != bool(use_manifest_weights):
+        mismatches.append(
+            f"use_manifest_weights (saved={trainer_state.get('use_manifest_weights')} vs current={use_manifest_weights})"
+        )
+    saved_cond = trainer_state.get("vfi_cond_mode")
+    if saved_cond is not None and vfi_cond_mode is not None and str(saved_cond) != str(vfi_cond_mode):
+        mismatches.append(f"vfi_cond_mode (saved={saved_cond} vs current={vfi_cond_mode})")
+    saved_attn = trainer_state.get("vfi_token_attn_mode")
+    if saved_attn is not None and vfi_token_attn_mode is not None and str(saved_attn) != str(vfi_token_attn_mode):
+        mismatches.append(f"vfi_token_attn_mode (saved={saved_attn} vs current={vfi_token_attn_mode})")
+    saved_mask = trainer_state.get("vfi_use_mask")
+    if saved_mask is not None and vfi_use_mask is not None and bool(saved_mask) != bool(vfi_use_mask):
+        mismatches.append(f"vfi_use_mask (saved={saved_mask} vs current={vfi_use_mask})")
+    if mismatches:
+        raise ValueError(
+            "Incompatible resume state configuration detected; refusing to load mismatched state:\n  - "
+            + "\n  - ".join(mismatches)
+        )
+
+
+def truncate_csv_log_after_step(csv_path: str, max_step: int) -> int:
+    """
+    Remove any trailing rows in `loss.csv` whose `step > max_step` (e.g. orphaned rows logged
+    after the last committed state prior to an ungraceful crash), preserving strict monotonicity.
+    """
+    if not os.path.isfile(csv_path) or os.path.getsize(csv_path) <= 0:
+        return 0
+    kept_rows: list[dict] = []
+    dropped = 0
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames or ["step", "key", "value"]
+        for row in reader:
+            try:
+                step_val = int(float(row.get("step", "0")))
+            except (TypeError, ValueError):
+                dropped += 1
+                continue
+            if step_val <= int(max_step):
+                kept_rows.append(row)
+            else:
+                dropped += 1
+    if dropped == 0:
+        return 0
+    tmp_path = f"{csv_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(kept_rows)
+        f.flush()
+    os.replace(tmp_path, csv_path)
+    return dropped
+
+
+def inspect_stop_file(stop_file_path: Optional[str]) -> tuple[bool, bool]:
+    """
+    Check whether the graceful-stop sentinel file exists.
+    Returns `(exists, wants_save_weights)` where `wants_save_weights` is True if the sentinel
+    file contains `"save_weights"` or `"save-weights"` (case-insensitive).
+    """
+    if not stop_file_path or not os.path.exists(stop_file_path):
+        return False, False
+    wants_weights = False
+    try:
+        with open(stop_file_path, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read(1024).lower()
+        if "save_weights" in txt or "save-weights" in txt:
+            wants_weights = True
+    except OSError:
+        pass
+    return True, wants_weights
+
+
+def save_vfi_resume_state(
+    accelerator,
+    scheduler,
+    output_path: str,
+    trainer_state: dict,
+    status: str = "running",
+) -> str:
+    """
+    Crash-safe rolling full-state checkpoint (model + DeepSpeed ZeRO-2 / AdamW optimizer +
+    RNG states + LR scheduler + dataloader cursor + step counters).
+
+    Protocol:
+      1. Stage into `<output_path>/resume_states/state_step-<micro>.tmp` across all ranks.
+      2. After barrier, Rank 0 writes `scheduler_state.pt` and `trainer_state.json`, renames
+         `.tmp` -> `state_step-<micro>`, and atomically commits `latest_resume_state.json`.
+      3. Only AFTER pointer commit does Rank 0 prune older `state_step-*` / `.tmp` folders so
+         at most 1 rolling state stays on disk and crashes during saving never corrupt the prior state.
+    """
+    abs_out = os.path.abspath(output_path)
+    state_root = os.path.join(abs_out, RESUME_STATES_SUBDIR)
+    micro_steps = int(trainer_state["logger_micro_steps"])
+    state_name = f"state_step-{micro_steps}"
+    tmp_dir = os.path.join(state_root, f"{state_name}.tmp")
+    final_dir = os.path.join(state_root, state_name)
+
+    if accelerator.is_main_process:
+        os.makedirs(state_root, exist_ok=True)
+        for stale in (tmp_dir, final_dir):
+            if os.path.exists(stale):
+                shutil.rmtree(stale)
+        os.makedirs(tmp_dir, exist_ok=True)
+    accelerator.wait_for_everyone()
+
+    accelerator.save_state(tmp_dir, safe_serialization=False)
+    accelerator.wait_for_everyone()
+
+    if accelerator.is_main_process:
+        sched_path = os.path.join(tmp_dir, SCHEDULER_STATE_FILENAME)
+        torch.save(scheduler.state_dict(), sched_path)
+
+        full_state = dict(trainer_state)
+        full_state["format_version"] = 1
+        full_state["status"] = str(status)
+        full_state["saved_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        _atomic_write_json(os.path.join(tmp_dir, TRAINER_STATE_FILENAME), full_state)
+
+        os.rename(tmp_dir, final_dir)
+
+        pointer_payload = {
+            "format_version": 1,
+            "status": str(status),
+            "state_dir_name": state_name,
+            "state_rel_path": f"{RESUME_STATES_SUBDIR}/{state_name}",
+            "completed_updates": int(full_state["completed_updates"]),
+            "logger_micro_steps": micro_steps,
+            "next_epoch_id": int(full_state["next_epoch_id"]),
+            "next_epoch_micro_steps": int(full_state["next_epoch_micro_steps"]),
+            "max_train_steps": full_state.get("max_train_steps"),
+            "last_saved_weights_name": full_state.get("last_saved_weights_name"),
+            "stop_reason": full_state.get("stop_reason"),
+            "saved_at": full_state["saved_at"],
+        }
+        _atomic_write_json(os.path.join(abs_out, RESUME_STATE_POINTER_FILENAME), pointer_payload)
+
+        # Prune older state directories and leftover `.tmp` dirs ONLY after pointer commit
+        for entry in os.listdir(state_root):
+            entry_path = os.path.join(state_root, entry)
+            if os.path.abspath(entry_path) == os.path.abspath(final_dir):
+                continue
+            if entry.startswith("state_step-") or entry.endswith(".tmp"):
+                try:
+                    if os.path.isdir(entry_path):
+                        shutil.rmtree(entry_path)
+                    else:
+                        os.remove(entry_path)
+                except OSError as exc:
+                    warnings.warn(f"[VFI Resume] Failed to prune old state `{entry_path}`: {exc}")
+    accelerator.wait_for_everyone()
+    return final_dir
+
+
+def load_vfi_resume_state(
+    accelerator,
+    optimizer,
+    scheduler,
+    state_dir: str,
+) -> dict:
+    """
+    Restore full model + DeepSpeed ZeRO-2 / AdamW optimizer + RNG + LR scheduler state from `state_dir`.
+    """
+    abs_dir = os.path.abspath(state_dir)
+    trainer_state = read_trainer_state(abs_dir)
+    accelerator.load_state(abs_dir)
+
+    sched_path = os.path.join(abs_dir, SCHEDULER_STATE_FILENAME)
+    if os.path.isfile(sched_path):
+        try:
+            sched_sd = torch.load(sched_path, map_location="cpu", weights_only=True)
+        except TypeError:
+            sched_sd = torch.load(sched_path, map_location="cpu")
+        scheduler.load_state_dict(sched_sd)
+        # Ensure active optimizer param_groups immediately reflect restored scheduler LR before the first step
+        last_lrs = scheduler.get_last_lr() if hasattr(scheduler, "get_last_lr") else None
+        if last_lrs:
+            for opt_obj in (optimizer, getattr(optimizer, "optimizer", None), getattr(scheduler, "optimizer", None)):
+                pgs = getattr(opt_obj, "param_groups", None)
+                if isinstance(pgs, list) and len(pgs) == len(last_lrs):
+                    for pg, lr_val in zip(pgs, last_lrs):
+                        pg["lr"] = float(lr_val)
+    accelerator.wait_for_everyone()
+    return trainer_state
 
 
 def write_final_checkpoint_metadata(
@@ -974,6 +1290,29 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
     log_train_stats = bool(getattr(args, "log_train_stats", False))
     train_seed = getattr(args, "seed", None)
+    auto_resume = bool(getattr(args, "auto_resume", False))
+    resume_state_dir_arg = getattr(args, "resume_state_dir", None)
+    save_state_every_updates_raw = getattr(args, "save_state_every_updates", None)
+    save_state_every_updates = int(save_state_every_updates_raw) if save_state_every_updates_raw is not None else None
+    stop_file_arg = getattr(args, "stop_file", None)
+    enable_graceful_stop = bool(getattr(args, "enable_graceful_stop", False))
+    save_weights_on_stop = bool(getattr(args, "save_weights_on_stop", False))
+    use_stateful_resume = (
+        auto_resume
+        or (resume_state_dir_arg is not None and str(resume_state_dir_arg).strip() != "")
+        or (save_state_every_updates is not None and save_state_every_updates > 0)
+        or (stop_file_arg is not None and str(stop_file_arg).strip() != "")
+        or enable_graceful_stop
+        or save_weights_on_stop
+    )
+    graceful_stop_enabled = use_stateful_resume
+    stop_file_path: Optional[str] = None
+    if graceful_stop_enabled:
+        if stop_file_arg is not None and str(stop_file_arg).strip() != "":
+            stop_file_path = os.path.abspath(str(stop_file_arg))
+        else:
+            stop_file_path = os.path.join(os.path.abspath(args.output_path), DEFAULT_STOP_FILENAME)
+
     has_custom_loss_or_ts = (
         (str(getattr(args, "vfi_loss_mode", "standard")) != "standard")
         or (getattr(args, "vfi_train_sigma_shift", None) is not None)
@@ -987,6 +1326,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         and not log_train_stats
         and train_seed is None
         and not has_custom_loss_or_ts
+        and not use_stateful_resume
     ):
         res = launch_training_task(accelerator, dataset, model, model_logger, args=args)
         accelerator.wait_for_everyone()
@@ -1013,11 +1353,74 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             print(f"[VFI Checkpoint] Recorded final checkpoint `{final_name}` in `{meta_path}`.")
         return res
 
+    if use_stateful_resume and getattr(args, "enable_model_cpu_offload", False):
+        raise ValueError(
+            "Stateful `--auto_resume` / `--resume_state_dir` / `--save_state_every_updates` is not supported "
+            "with `--enable_model_cpu_offload` (use DeepSpeed ZeRO-2 or DDP)."
+        )
+
+    resolved_resume_state_dir = resolve_resume_state_dir(
+        output_path=args.output_path,
+        auto_resume=auto_resume,
+        resume_state_dir=resume_state_dir_arg,
+    )
+    manifest_path_arg = getattr(args, "dataset_metadata_path", None)
+    manifest_sha256 = compute_file_sha256(manifest_path_arg)
+    resumed_trainer_state: Optional[dict] = None
+    if resolved_resume_state_dir is not None:
+        resumed_trainer_state = read_trainer_state(resolved_resume_state_dir)
+        validate_resume_state_compatibility(
+            resumed_trainer_state,
+            world_size=accelerator.num_processes,
+            grad_accum=effective_grad_accum,
+            dataset_len=len(dataset),
+            manifest_sha256=manifest_sha256,
+            use_manifest_weights=use_weights,
+            vfi_cond_mode=getattr(args, "vfi_cond_mode", None),
+            vfi_token_attn_mode=getattr(args, "vfi_token_attn_mode", None),
+            vfi_use_mask=getattr(args, "vfi_use_mask", None),
+        )
+        resumed_u = int(resumed_trainer_state.get("completed_updates", 0))
+        resumed_next_ep = int(resumed_trainer_state.get("next_epoch_id", 0))
+        if args.max_train_steps is not None and resumed_u >= int(args.max_train_steps):
+            if accelerator.is_main_process:
+                print(
+                    f"[VFI Auto-Resume] Already completed {resumed_u} updates >= target "
+                    f"`--max_train_steps {args.max_train_steps}` (state: `{resolved_resume_state_dir}`). "
+                    "Increase `--max_train_steps` to continue training further."
+                )
+            return
+        if resumed_next_ep >= int(args.num_epochs):
+            if accelerator.is_main_process:
+                print(
+                    f"[VFI Auto-Resume] Already finished epoch {resumed_next_ep} >= `--num_epochs {args.num_epochs}` "
+                    f"(state: `{resolved_resume_state_dir}`). Increase `--num_epochs` to continue training further."
+                )
+            return
+
     if accelerator.is_main_process:
         save_training_args(args)
 
+    dataloader_seed: Optional[int] = None
+    if resumed_trainer_state is not None and resumed_trainer_state.get("dataloader_seed") is not None:
+        dataloader_seed = int(resumed_trainer_state["dataloader_seed"])
+    elif train_seed is not None:
+        dataloader_seed = int(train_seed)
+    elif use_stateful_resume:
+        seed_local = int(torch.randint(0, 2 ** 31 - 1, (1,)).item()) if accelerator.is_main_process else 0
+        if accelerator.num_processes > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+            seed_t = torch.tensor([seed_local], device=accelerator.device, dtype=torch.int64)
+            torch.distributed.broadcast(seed_t, src=0)
+            dataloader_seed = int(seed_t.item())
+        else:
+            dataloader_seed = seed_local
+
     dl_generator: Optional[torch.Generator] = None
     worker_init_fn = None
+    if dataloader_seed is not None:
+        dl_generator = torch.Generator()
+        dl_generator.manual_seed(dataloader_seed)
+
     if train_seed is not None:
         base_seed = int(train_seed)
         rank_seed = base_seed + int(accelerator.process_index)
@@ -1026,8 +1429,6 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         torch.manual_seed(rank_seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed(rank_seed)
-        dl_generator = torch.Generator()
-        dl_generator.manual_seed(base_seed)
 
         def _make_worker_init_fn(seed_val: int, rank_idx: int):
             def _worker_init(worker_id: int):
@@ -1115,9 +1516,94 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             f"final_ckpt=step-{post_budget['expected_logger_step']}.safetensors"
         )
     effective_grad_accum = post_prepare_grad_accum
+
+    start_epoch_id = 0
+    resume_epoch_micro_steps = 0
     completed_updates = 0
     stopped_early = False
+    paused_by_stop = False
     last_saved_name: Optional[str] = None
+    last_saved_state_micro_step: Optional[int] = None
+    resumed_from_updates: Optional[int] = None
+
+    if resolved_resume_state_dir is not None:
+        if resumed_trainer_state is not None:
+            validate_resume_state_compatibility(
+                resumed_trainer_state,
+                world_size=accelerator.num_processes,
+                grad_accum=effective_grad_accum,
+                dataset_len=len(dataset),
+                manifest_sha256=manifest_sha256,
+                use_manifest_weights=use_weights,
+                vfi_cond_mode=getattr(args, "vfi_cond_mode", None),
+                vfi_token_attn_mode=getattr(args, "vfi_token_attn_mode", None),
+                vfi_use_mask=getattr(args, "vfi_use_mask", None),
+            )
+        loaded_state = load_vfi_resume_state(accelerator, optimizer, scheduler, resolved_resume_state_dir)
+        completed_updates = int(loaded_state.get("completed_updates", 0))
+        resumed_from_updates = completed_updates
+        resumed_micro_steps = int(loaded_state.get("logger_micro_steps", 0))
+        start_epoch_id = int(loaded_state.get("next_epoch_id", 0))
+        resume_epoch_micro_steps = int(loaded_state.get("next_epoch_micro_steps", 0))
+        last_saved_name = loaded_state.get("last_saved_weights_name")
+        last_saved_state_micro_step = resumed_micro_steps
+
+        model_logger.num_steps = resumed_micro_steps
+        if resumed_micro_steps > 0:
+            if hasattr(model_logger, "tensorboard_purge_step"):
+                model_logger.tensorboard_purge_step = resumed_micro_steps + 1
+            if accelerator.is_main_process and getattr(args, "enable_csv_log", False):
+                pruned = truncate_csv_log_after_step(
+                    os.path.join(os.path.abspath(args.output_path), "loss.csv"),
+                    max_step=resumed_micro_steps,
+                )
+                if pruned > 0:
+                    print(
+                        f"[VFI Auto-Resume] Pruned {pruned} orphaned row(s) (> step {resumed_micro_steps}) from `loss.csv`."
+                    )
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            cur_lr = (
+                scheduler.get_last_lr()[0]
+                if hasattr(scheduler, "get_last_lr") and scheduler.get_last_lr()
+                else args.learning_rate
+            )
+            print(
+                f"[VFI Auto-Resume] Restored full state from `{resolved_resume_state_dir}` | "
+                f"updates={completed_updates} | micro_steps={resumed_micro_steps} | "
+                f"next=epoch {start_epoch_id} batch {resume_epoch_micro_steps} | "
+                f"lr={cur_lr:.6g} | tb_purge_step={getattr(model_logger, 'tensorboard_purge_step', None)}",
+                flush=True,
+            )
+
+    def _build_trainer_state_payload(
+        *,
+        stop_reason: str,
+        next_epoch_id: int,
+        next_epoch_micro_steps: int,
+    ) -> dict:
+        return {
+            "completed_updates": int(completed_updates),
+            "logger_micro_steps": int(model_logger.num_steps),
+            "next_epoch_id": int(next_epoch_id),
+            "next_epoch_micro_steps": int(next_epoch_micro_steps),
+            "dataloader_seed": int(dataloader_seed) if dataloader_seed is not None else None,
+            "world_size": int(accelerator.num_processes),
+            "gradient_accumulation_steps": int(effective_grad_accum),
+            "dataset_len": int(len(dataset)),
+            "dataset_metadata_path": str(manifest_path_arg) if manifest_path_arg is not None else None,
+            "dataset_manifest_sha256": manifest_sha256,
+            "use_manifest_weights": bool(use_weights),
+            "vfi_cond_mode": getattr(args, "vfi_cond_mode", None),
+            "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
+            "vfi_use_mask": getattr(args, "vfi_use_mask", None),
+            "vfi_loss_mode": getattr(args, "vfi_loss_mode", "standard"),
+            "learning_rate": float(args.learning_rate),
+            "warm_up_steps": int(args.warm_up_steps),
+            "max_train_steps": int(args.max_train_steps) if args.max_train_steps is not None else None,
+            "last_saved_weights_name": last_saved_name,
+            "stop_reason": str(stop_reason),
+        }
 
     def _sync_device(dev):
         if torch.cuda.is_available() and getattr(dev, "type", str(dev)) == "cuda":
@@ -1169,164 +1655,376 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     window_comp_count = 0
     update_comp_history: list[dict[str, float]] = []
 
-    for epoch_id in range(args.num_epochs):
-        if dl_generator is not None and train_seed is not None:
-            dl_generator.manual_seed(int(train_seed) + int(epoch_id))
-        for data in tqdm(dataloader, desc=f"Epoch {epoch_id}", disable=not accelerator.is_local_main_process):
-            if log_train_stats and update_micro_count == 0:
-                _sync_device(accelerator.device)
-                t_update_start = time.perf_counter()
-            with accelerator.accumulate(model):
-                loss = model({}, inputs=data) if dataset.load_from_cache else model(data)
-                if log_train_stats:
-                    # Pure async GPU accumulation per micro-step (zero per-micro-step CPU sync!)
-                    loss_det = loss.detach().float()
-                    is_fin = torch.isfinite(loss_det)
-                    window_nonfinite_gpu = window_nonfinite_gpu + (~is_fin).to(torch.int64)
-                    total_nonfinite_gpu = total_nonfinite_gpu + (~is_fin).to(torch.int64)
-                    window_loss_sum_gpu = window_loss_sum_gpu + torch.where(is_fin, loss_det, torch.zeros_like(loss_det))
-                    total_micro_steps_local += 1
-                    update_micro_count += 1
-                if track_loss_components:
-                    comps = getattr(unwrapped_model, "last_loss_components", None)
-                    if comps:
-                        comp_vec = torch.stack(
-                            [comps.get(k, zero_comp_gpu).detach().float().to(device=accelerator.device).reshape(()) for k in comp_raw_keys]
-                        )
-                        window_comp_sum_gpu = window_comp_sum_gpu + torch.where(
-                            torch.isfinite(comp_vec), comp_vec, torch.zeros_like(comp_vec)
-                        )
-                        window_comp_count += 1
+    signal_stop_flag = [False]
+    signal_stop_name = [""]
+    sigint_count = [0]
+    prev_signal_handlers: dict[int, object] = {}
 
-                accelerator.backward(loss)
-                if args.enable_model_cpu_offload:
-                    offload_manager.after_backward()
-                optimizer.step()
-                step_did_update = False
-                if accelerator.sync_gradients and not getattr(optimizer, "step_was_skipped", False):
-                    scheduler.step()
-                    completed_updates += 1
-                    step_did_update = True
-                optimizer.zero_grad()
-
-                pending_comp_log: Optional[dict[str, float]] = None
-                if track_loss_components and accelerator.sync_gradients:
-                    comp_mean_local = window_comp_sum_gpu / float(max(1, window_comp_count))
-                    comp_gathered = accelerator.gather(comp_mean_local.unsqueeze(0)).detach().cpu()
-                    pending_comp_log = {}
-                    for idx_k, raw_k in enumerate(comp_raw_keys):
-                        if raw_k == "temp_lat_2nd" and not include_temp_2nd_log:
-                            continue
-                        val_k = (
-                            float(comp_gathered[:, idx_k].max().item())
-                            if raw_k == "motion_w_max"
-                            else float(comp_gathered[:, idx_k].mean().item())
-                        )
-                        pending_comp_log[comp_log_name_map[raw_k]] = val_k
-                    if step_did_update:
-                        update_comp_history.append(pending_comp_log)
-                    window_comp_sum_gpu.zero_()
-                    window_comp_count = 0
-
-                # Stop update timer BEFORE checkpoint saving so checkpoint I/O never contaminates update_s
-                if log_train_stats and accelerator.sync_gradients:
-                    _sync_device(accelerator.device)
-                    upd_s = (time.perf_counter() - t_update_start) if t_update_start is not None else 0.0
-                    alloc_gib, res_gib = _query_peak_vram_gib(accelerator.device)
-                    win_nonfin = int(window_nonfinite_gpu.item())
-                    tot_nonfin = int(total_nonfinite_gpu.item())
-                    mean_loss_local = (
-                        float(window_loss_sum_gpu.item()) / max(1, update_micro_count)
-                        if win_nonfin == 0
-                        else float("nan")
-                    )
-                    rank_vec = torch.tensor(
-                        [
-                            [
-                                1.0 if win_nonfin == 0 else 0.0,
-                                float(tot_nonfin),
-                                alloc_gib,
-                                res_gib,
-                                upd_s,
-                                mean_loss_local,
-                            ]
-                        ],
-                        device=accelerator.device,
-                        dtype=torch.float64,
-                    )
-                    gathered = accelerator.gather(rank_vec).detach().cpu()
-                    if step_did_update:
-                        max_upd_s = float(gathered[:, 4].max().item())
-                        update_durations_s.append(max_upd_s)
-                        update_mean_losses.append(float(gathered[:, 5].mean().item()))
-                    if accelerator.is_main_process:
-                        n_ranks = int(gathered.shape[0])
-                        finite_flags = gathered[:, 0] > 0.5
-                        bad_ranks = int((~finite_flags).sum().item())
-                        max_alloc = float(gathered[:, 2].max().item())
-                        max_res = float(gathered[:, 3].max().item())
-                        max_u_s = float(gathered[:, 4].max().item())
-                        mean_u_s = float(gathered[:, 4].mean().item())
-                        mean_l = float(gathered[:, 5].mean().item())
-                        target_str = str(args.max_train_steps) if args.max_train_steps is not None else "?"
-                        comp_str = ""
-                        if pending_comp_log is not None:
-                            comp_str = (
-                                f" | fm={pending_comp_log.get('loss/fm', 0.0):.5f}"
-                                f" temp_lat={pending_comp_log.get('loss/temp_lat', 0.0):.5f}"
-                                f" sigma={pending_comp_log.get('stats/sigma', 0.0):.3f}"
-                                f" w_p95={pending_comp_log.get('stats/motion_w_p95', 1.0):.3f}"
-                                f" w_max={pending_comp_log.get('stats/motion_w_max', 1.0):.3f}"
-                                f" top5_ratio={pending_comp_log.get('stats/motion_top5_ratio', 1.0):.3f}"
-                            )
-                        print(
-                            f"[VFI Train Stats] update={completed_updates}/{target_str} | "
-                            f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f}{comp_str} | "
-                            f"update_s={max_u_s:.3f}s (rank_mean={mean_u_s:.3f}s) | "
-                            f"peak_vram={max_alloc:.2f}GiB (reserved={max_res:.2f}GiB) | "
-                            f"all_ranks_finite={bad_ranks == 0} (bad_ranks={bad_ranks}/{n_ranks})",
-                            flush=True,
-                        )
-                    window_loss_sum_gpu.zero_()
-                    window_nonfinite_gpu.zero_()
-                    update_micro_count = 0
-                    t_update_start = None
-
-                will_save_step = (
-                    args.save_steps is not None
-                    and (model_logger.num_steps + 1) % args.save_steps == 0
+    if graceful_stop_enabled:
+        def _on_term_or_usr1(signum, _frame):
+            signal_stop_flag[0] = True
+            try:
+                signal_stop_name[0] = signal.Signals(signum).name
+            except Exception:
+                signal_stop_name[0] = str(signum)
+            if accelerator.is_main_process:
+                print(
+                    f"\n[VFI Graceful Stop] Received {signal_stop_name[0]}; finishing current optimizer "
+                    "update and saving full resume state...",
+                    flush=True,
                 )
-                t_save_start = None
-                if log_train_stats and will_save_step:
+
+        def _on_sigint(signum, _frame):
+            sigint_count[0] += 1
+            if sigint_count[0] == 1:
+                signal_stop_flag[0] = True
+                signal_stop_name[0] = "SIGINT"
+                if accelerator.is_main_process:
+                    print(
+                        "\n[VFI Graceful Stop] Received SIGINT; finishing current optimizer update and "
+                        "saving full resume state... (Press Ctrl+C again to force immediate abort)",
+                        flush=True,
+                    )
+            else:
+                prev_h = prev_signal_handlers.get(int(signal.SIGINT))
+                signal.signal(signal.SIGINT, prev_h if prev_h is not None else signal.SIG_DFL)
+                raise KeyboardInterrupt
+
+        for sig_name in ("SIGTERM", "SIGUSR1"):
+            sig_obj = getattr(signal, sig_name, None)
+            if sig_obj is not None:
+                try:
+                    prev_signal_handlers[int(sig_obj)] = signal.getsignal(sig_obj)
+                    signal.signal(sig_obj, _on_term_or_usr1)
+                except (ValueError, OSError):
+                    pass
+        try:
+            prev_signal_handlers[int(signal.SIGINT)] = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _on_sigint)
+        except (ValueError, OSError):
+            pass
+
+        if accelerator.is_main_process:
+            print(
+                f"[VFI Graceful Stop] Armed: create `{stop_file_path}` (or send SIGTERM/SIGUSR1) "
+                "to pause cleanly at the next optimizer update boundary with full optimizer state saved.",
+                flush=True,
+            )
+
+    full_epoch_len = len(dataloader)
+    last_next_epoch_id = start_epoch_id
+    last_next_epoch_micro_steps = resume_epoch_micro_steps
+    pending_state_save_after_ckpt = False
+
+    try:
+        for epoch_id in range(start_epoch_id, args.num_epochs):
+            if dl_generator is not None and dataloader_seed is not None:
+                dl_generator.manual_seed(int(dataloader_seed) + int(epoch_id))
+            epoch_skip_batches = (
+                resume_epoch_micro_steps
+                if (epoch_id == start_epoch_id and resume_epoch_micro_steps > 0)
+                else 0
+            )
+            if full_epoch_len > 0 and epoch_skip_batches >= full_epoch_len:
+                last_next_epoch_id = epoch_id + 1
+                last_next_epoch_micro_steps = 0
+                continue
+            epoch_dataloader = (
+                accelerator.skip_first_batches(dataloader, num_batches=epoch_skip_batches)
+                if epoch_skip_batches > 0
+                else dataloader
+            )
+            pbar = tqdm(
+                epoch_dataloader,
+                desc=f"Epoch {epoch_id}",
+                initial=epoch_skip_batches,
+                total=full_epoch_len,
+                disable=not accelerator.is_local_main_process,
+            )
+            for local_iter_idx, data in enumerate(pbar):
+                if log_train_stats and update_micro_count == 0:
                     _sync_device(accelerator.device)
-                    t_save_start = time.perf_counter()
-                model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
-                if pending_comp_log is not None and accelerator.is_main_process:
-                    for logger in getattr(model_logger, "loggers", ()):
-                        for log_k, log_v in pending_comp_log.items():
-                            logger.log(log_k, log_v, model_logger.num_steps)
-                if will_save_step:
-                    last_saved_name = f"step-{model_logger.num_steps}.safetensors"
-                    if t_save_start is not None:
+                    t_update_start = time.perf_counter()
+                did_sync_gradients = False
+                step_did_update = False
+                will_save_step = False
+                with accelerator.accumulate(model):
+                    did_sync_gradients = bool(accelerator.sync_gradients)
+                    loss = model({}, inputs=data) if dataset.load_from_cache else model(data)
+                    if log_train_stats:
+                        # Pure async GPU accumulation per micro-step (zero per-micro-step CPU sync!)
+                        loss_det = loss.detach().float()
+                        is_fin = torch.isfinite(loss_det)
+                        window_nonfinite_gpu = window_nonfinite_gpu + (~is_fin).to(torch.int64)
+                        total_nonfinite_gpu = total_nonfinite_gpu + (~is_fin).to(torch.int64)
+                        window_loss_sum_gpu = window_loss_sum_gpu + torch.where(is_fin, loss_det, torch.zeros_like(loss_det))
+                        total_micro_steps_local += 1
+                        update_micro_count += 1
+                    if track_loss_components:
+                        comps = getattr(unwrapped_model, "last_loss_components", None)
+                        if comps:
+                            comp_vec = torch.stack(
+                                [comps.get(k, zero_comp_gpu).detach().float().to(device=accelerator.device).reshape(()) for k in comp_raw_keys]
+                            )
+                            window_comp_sum_gpu = window_comp_sum_gpu + torch.where(
+                                torch.isfinite(comp_vec), comp_vec, torch.zeros_like(comp_vec)
+                            )
+                            window_comp_count += 1
+
+                    accelerator.backward(loss)
+                    if args.enable_model_cpu_offload:
+                        offload_manager.after_backward()
+                    optimizer.step()
+                    if did_sync_gradients and not getattr(optimizer, "step_was_skipped", False):
+                        scheduler.step()
+                        completed_updates += 1
+                        step_did_update = True
+                    optimizer.zero_grad()
+
+                    pending_comp_log: Optional[dict[str, float]] = None
+                    if track_loss_components and did_sync_gradients:
+                        comp_mean_local = window_comp_sum_gpu / float(max(1, window_comp_count))
+                        comp_gathered = accelerator.gather(comp_mean_local.unsqueeze(0)).detach().cpu()
+                        pending_comp_log = {}
+                        for idx_k, raw_k in enumerate(comp_raw_keys):
+                            if raw_k == "temp_lat_2nd" and not include_temp_2nd_log:
+                                continue
+                            val_k = (
+                                float(comp_gathered[:, idx_k].max().item())
+                                if raw_k == "motion_w_max"
+                                else float(comp_gathered[:, idx_k].mean().item())
+                            )
+                            pending_comp_log[comp_log_name_map[raw_k]] = val_k
+                        if step_did_update:
+                            update_comp_history.append(pending_comp_log)
+                        window_comp_sum_gpu.zero_()
+                        window_comp_count = 0
+
+                    # Stop update timer BEFORE checkpoint saving so checkpoint I/O never contaminates update_s
+                    if log_train_stats and did_sync_gradients:
                         _sync_device(accelerator.device)
-                        save_s = time.perf_counter() - t_save_start
-                        if t_update_start is not None:
-                            t_update_start += save_s
-                        checkpoint_save_durations_s.append(save_s)
+                        upd_s = (time.perf_counter() - t_update_start) if t_update_start is not None else 0.0
+                        alloc_gib, res_gib = _query_peak_vram_gib(accelerator.device)
+                        win_nonfin = int(window_nonfinite_gpu.item())
+                        tot_nonfin = int(total_nonfinite_gpu.item())
+                        mean_loss_local = (
+                            float(window_loss_sum_gpu.item()) / max(1, update_micro_count)
+                            if win_nonfin == 0
+                            else float("nan")
+                        )
+                        rank_vec = torch.tensor(
+                            [
+                                [
+                                    1.0 if win_nonfin == 0 else 0.0,
+                                    float(tot_nonfin),
+                                    alloc_gib,
+                                    res_gib,
+                                    upd_s,
+                                    mean_loss_local,
+                                ]
+                            ],
+                            device=accelerator.device,
+                            dtype=torch.float64,
+                        )
+                        gathered = accelerator.gather(rank_vec).detach().cpu()
+                        if step_did_update:
+                            max_upd_s = float(gathered[:, 4].max().item())
+                            update_durations_s.append(max_upd_s)
+                            update_mean_losses.append(float(gathered[:, 5].mean().item()))
                         if accelerator.is_main_process:
+                            n_ranks = int(gathered.shape[0])
+                            finite_flags = gathered[:, 0] > 0.5
+                            bad_ranks = int((~finite_flags).sum().item())
+                            max_alloc = float(gathered[:, 2].max().item())
+                            max_res = float(gathered[:, 3].max().item())
+                            max_u_s = float(gathered[:, 4].max().item())
+                            mean_u_s = float(gathered[:, 4].mean().item())
+                            mean_l = float(gathered[:, 5].mean().item())
+                            target_str = str(args.max_train_steps) if args.max_train_steps is not None else "?"
+                            comp_str = ""
+                            if pending_comp_log is not None:
+                                comp_str = (
+                                    f" | fm={pending_comp_log.get('loss/fm', 0.0):.5f}"
+                                    f" temp_lat={pending_comp_log.get('loss/temp_lat', 0.0):.5f}"
+                                    f" sigma={pending_comp_log.get('stats/sigma', 0.0):.3f}"
+                                    f" w_p95={pending_comp_log.get('stats/motion_w_p95', 1.0):.3f}"
+                                    f" w_max={pending_comp_log.get('stats/motion_w_max', 1.0):.3f}"
+                                    f" top5_ratio={pending_comp_log.get('stats/motion_top5_ratio', 1.0):.3f}"
+                                )
                             print(
-                                f"[VFI Train Stats] checkpoint `{last_saved_name}` saved in {save_s:.3f}s "
-                                "(excluded from update_s).",
+                                f"[VFI Train Stats] update={completed_updates}/{target_str} | "
+                                f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f}{comp_str} | "
+                                f"update_s={max_u_s:.3f}s (rank_mean={mean_u_s:.3f}s) | "
+                                f"peak_vram={max_alloc:.2f}GiB (reserved={max_res:.2f}GiB) | "
+                                f"all_ranks_finite={bad_ranks == 0} (bad_ranks={bad_ranks}/{n_ranks})",
                                 flush=True,
                             )
-            if args.max_train_steps is not None and completed_updates >= args.max_train_steps:
-                stopped_early = True
+                        window_loss_sum_gpu.zero_()
+                        window_nonfinite_gpu.zero_()
+                        update_micro_count = 0
+                        t_update_start = None
+
+                    will_save_step = (
+                        args.save_steps is not None
+                        and (model_logger.num_steps + 1) % args.save_steps == 0
+                    )
+                    t_save_start = None
+                    if log_train_stats and will_save_step:
+                        _sync_device(accelerator.device)
+                        t_save_start = time.perf_counter()
+                    model_logger.on_step_end(accelerator, model, args.save_steps, loss=loss)
+                    if pending_comp_log is not None and accelerator.is_main_process:
+                        for logger in getattr(model_logger, "loggers", ()):
+                            for log_k, log_v in pending_comp_log.items():
+                                logger.log(log_k, log_v, model_logger.num_steps)
+                    if will_save_step:
+                        last_saved_name = f"step-{model_logger.num_steps}.safetensors"
+                        if use_stateful_resume:
+                            pending_state_save_after_ckpt = True
+                        if t_save_start is not None:
+                            _sync_device(accelerator.device)
+                            save_s = time.perf_counter() - t_save_start
+                            if t_update_start is not None:
+                                t_update_start += save_s
+                            checkpoint_save_durations_s.append(save_s)
+                            if accelerator.is_main_process:
+                                print(
+                                    f"[VFI Train Stats] checkpoint `{last_saved_name}` saved in {save_s:.3f}s "
+                                    "(excluded from update_s).",
+                                    flush=True,
+                                )
+
+                # Advance deterministic dataloader cursor AFTER completing this micro-step
+                cur_epoch_micro = epoch_skip_batches + local_iter_idx + 1
+                if full_epoch_len > 0 and cur_epoch_micro >= full_epoch_len:
+                    last_next_epoch_id = epoch_id + 1
+                    last_next_epoch_micro_steps = 0
+                else:
+                    last_next_epoch_id = epoch_id
+                    last_next_epoch_micro_steps = cur_epoch_micro
+
+                reached_target_updates = (
+                    args.max_train_steps is not None and completed_updates >= args.max_train_steps
+                )
+
+                should_graceful_stop = False
+                stop_wants_weights = save_weights_on_stop
+                if graceful_stop_enabled and did_sync_gradients and not reached_target_updates:
+                    stop_file_hit, stop_file_wants_w = (
+                        inspect_stop_file(stop_file_path) if accelerator.is_main_process else (False, False)
+                    )
+                    local_stop = 1 if (signal_stop_flag[0] or stop_file_hit) else 0
+                    local_want_w = 1 if (stop_file_wants_w or save_weights_on_stop) else 0
+                    if (
+                        accelerator.num_processes > 1
+                        and torch.distributed.is_available()
+                        and torch.distributed.is_initialized()
+                    ):
+                        stop_vec = torch.tensor(
+                            [local_stop, local_want_w], device=accelerator.device, dtype=torch.int32
+                        )
+                        torch.distributed.all_reduce(stop_vec, op=torch.distributed.ReduceOp.MAX)
+                        should_graceful_stop = int(stop_vec[0].item()) > 0
+                        stop_wants_weights = int(stop_vec[1].item()) > 0
+                    else:
+                        should_graceful_stop = local_stop > 0
+                        stop_wants_weights = local_want_w > 0
+
+                if use_stateful_resume and did_sync_gradients and not reached_target_updates:
+                    periodic_state_due = (
+                        save_state_every_updates is not None
+                        and save_state_every_updates > 0
+                        and step_did_update
+                        and completed_updates % save_state_every_updates == 0
+                    )
+                    if should_graceful_stop and stop_wants_weights and not will_save_step:
+                        t_ws = None
+                        if log_train_stats:
+                            _sync_device(accelerator.device)
+                            t_ws = time.perf_counter()
+                        pause_ckpt_name = f"step-{model_logger.num_steps}.safetensors"
+                        model_logger.save_model(accelerator, model, pause_ckpt_name)
+                        last_saved_name = pause_ckpt_name
+                        if t_ws is not None:
+                            _sync_device(accelerator.device)
+                            checkpoint_save_durations_s.append(time.perf_counter() - t_ws)
+                    if should_graceful_stop or pending_state_save_after_ckpt or periodic_state_due:
+                        t_st = None
+                        if log_train_stats:
+                            _sync_device(accelerator.device)
+                            t_st = time.perf_counter()
+                        reason_str = (
+                            f"signal:{signal_stop_name[0]}"
+                            if (should_graceful_stop and signal_stop_flag[0])
+                            else ("stop_file" if should_graceful_stop else "periodic")
+                        )
+                        state_payload = _build_trainer_state_payload(
+                            stop_reason=reason_str,
+                            next_epoch_id=last_next_epoch_id,
+                            next_epoch_micro_steps=last_next_epoch_micro_steps,
+                        )
+                        saved_state_dir = save_vfi_resume_state(
+                            accelerator=accelerator,
+                            scheduler=scheduler,
+                            output_path=args.output_path,
+                            trainer_state=state_payload,
+                            status="paused" if should_graceful_stop else "running",
+                        )
+                        pending_state_save_after_ckpt = False
+                        last_saved_state_micro_step = model_logger.num_steps
+                        if t_st is not None:
+                            _sync_device(accelerator.device)
+                            st_s = time.perf_counter() - t_st
+                            checkpoint_save_durations_s.append(st_s)
+                            if accelerator.is_main_process:
+                                print(
+                                    f"[VFI Resume State] Saved rolling full state `{os.path.basename(saved_state_dir)}` "
+                                    f"in {st_s:.3f}s (excluded from update_s).",
+                                    flush=True,
+                                )
+                        elif accelerator.is_main_process:
+                            print(
+                                f"[VFI Resume State] Saved rolling full state `{os.path.basename(saved_state_dir)}` "
+                                f"(updates={completed_updates}, micro_step={model_logger.num_steps}).",
+                                flush=True,
+                            )
+
+                if reached_target_updates:
+                    stopped_early = True
+                    break
+                if should_graceful_stop:
+                    paused_by_stop = True
+                    if accelerator.is_main_process and stop_file_path and os.path.exists(stop_file_path):
+                        try:
+                            os.remove(stop_file_path)
+                        except OSError:
+                            pass
+                    break
+            if stopped_early or paused_by_stop:
                 break
-        if stopped_early:
-            break
-        if args.save_steps is None:
-            model_logger.on_epoch_end(accelerator, model, epoch_id)
-            last_saved_name = f"epoch-{epoch_id}.safetensors"
+            if args.save_steps is None:
+                model_logger.on_epoch_end(accelerator, model, epoch_id)
+                last_saved_name = f"epoch-{epoch_id}.safetensors"
+                if use_stateful_resume:
+                    ep_state_payload = _build_trainer_state_payload(
+                        stop_reason="epoch_end",
+                        next_epoch_id=epoch_id + 1,
+                        next_epoch_micro_steps=0,
+                    )
+                    save_vfi_resume_state(
+                        accelerator=accelerator,
+                        scheduler=scheduler,
+                        output_path=args.output_path,
+                        trainer_state=ep_state_payload,
+                        status="running",
+                    )
+                    last_saved_state_micro_step = model_logger.num_steps
+    finally:
+        for sig_num, prev_h in prev_signal_handlers.items():
+            try:
+                signal.signal(sig_num, prev_h)
+            except (ValueError, OSError):
+                pass
 
     if log_train_stats:
         _sync_device(accelerator.device)
@@ -1363,6 +2061,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
                 "vfi_loss_config": loss_cfg_summary,
                 "mean_loss_components": mean_loss_components,
+                "resumed_from_updates": resumed_from_updates,
+                "paused_by_stop": bool(paused_by_stop),
                 "completed_updates": int(completed_updates),
                 "logger_micro_steps": int(model_logger.num_steps),
                 "gradient_accumulation_steps": int(effective_grad_accum),
@@ -1394,6 +2094,23 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 flush=True,
             )
 
+    if paused_by_stop:
+        if hasattr(model_logger, "close_loggers"):
+            model_logger.close_loggers()
+        else:
+            for lg in getattr(model_logger, "loggers", ()):
+                lg.close()
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            target_disp = str(args.max_train_steps) if args.max_train_steps is not None else f"{args.num_epochs}ep"
+            print(
+                f"[VFI Graceful Stop] Paused cleanly at update={completed_updates}/{target_disp} "
+                f"(micro_step={model_logger.num_steps}, next=epoch {last_next_epoch_id} batch {last_next_epoch_micro_steps}). "
+                f"Re-run with `--auto_resume` on `{os.path.abspath(args.output_path)}` to continue seamlessly.",
+                flush=True,
+            )
+        return
+
     if args.save_steps is None:
         if model_logger.num_steps > 0 and (stopped_early or last_saved_name is None):
             final_name = f"step-{model_logger.num_steps}.safetensors"
@@ -1406,6 +2123,25 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         model_logger.on_training_end(accelerator, model, args.save_steps)
         if model_logger.num_steps > 0:
             last_saved_name = f"step-{model_logger.num_steps}.safetensors"
+
+    if use_stateful_resume and model_logger.num_steps > 0:
+        final_state_payload = _build_trainer_state_payload(
+            stop_reason="completed",
+            next_epoch_id=last_next_epoch_id,
+            next_epoch_micro_steps=last_next_epoch_micro_steps,
+        )
+        save_vfi_resume_state(
+            accelerator=accelerator,
+            scheduler=scheduler,
+            output_path=args.output_path,
+            trainer_state=final_state_payload,
+            status="completed",
+        )
+        if accelerator.is_main_process and stop_file_path and os.path.exists(stop_file_path):
+            try:
+                os.remove(stop_file_path)
+            except OSError:
+                pass
 
     accelerator.wait_for_everyone()
     if accelerator.is_main_process and last_saved_name is not None:
@@ -1477,6 +2213,44 @@ def wan_vfi_parser():
     parser.add_argument("--max_train_steps", type=int, default=None, help="Optional max optimizer update steps before stopping.")
     parser.add_argument("--seed", type=int, default=None, help="Optional global training seed for reproducible DataLoader shuffling, per-rank RNG, and FlowMatchSFTLoss timestep/noise sampling.")
     parser.add_argument("--log_train_stats", default=False, action="store_true", help="Log CUDA-synced per-update latency, peak VRAM, and all-rank loss finiteness stats (and write `train_stats_summary.json`).")
+
+    # Stateful Pause / Resume (Full DeepSpeed ZeRO-2 Optimizer + Scheduler + RNG + DataLoader Cursor) & Graceful Stop
+    parser.add_argument(
+        "--auto_resume",
+        default=False,
+        action="store_true",
+        help="Automatically resume in-place from `<output_path>/latest_resume_state.json` (restoring full model, DeepSpeed ZeRO-2 optimizer, scheduler, RNG, step counters, TensorBoard continuity, and DataLoader cursor). Implies graceful stop and rolling state saves at checkpoint milestones.",
+    )
+    parser.add_argument(
+        "--resume_state_dir",
+        type=str,
+        default=None,
+        help="Optional explicit resume state directory (or `auto` for `--auto_resume`) to restore full optimizer + scheduler + cursor state.",
+    )
+    parser.add_argument(
+        "--save_state_every_updates",
+        type=int,
+        default=None,
+        help="Save a rolling crash-safe full training state (`resume_states/state_step-*`) every N optimizer updates (in addition to `save_steps` milestones and graceful stop).",
+    )
+    parser.add_argument(
+        "--stop_file",
+        type=str,
+        default=None,
+        help="Path to graceful-stop sentinel file (defaults to `<output_path>/STOP` when `--auto_resume` or `--enable_graceful_stop` is enabled). Creating this file pauses cleanly at the next optimizer update boundary.",
+    )
+    parser.add_argument(
+        "--enable_graceful_stop",
+        default=False,
+        action="store_true",
+        help="Enable graceful stop via `<output_path>/STOP` sentinel file and SIGTERM/SIGUSR1/SIGINT handlers with full resume state saving.",
+    )
+    parser.add_argument(
+        "--save_weights_on_stop",
+        default=False,
+        action="store_true",
+        help="Also export a standalone `step-<N>.safetensors` weight file when pausing via graceful stop (or write `save_weights` into the `STOP` file).",
+    )
 
     # VAE tiling: disabled by default at 480p on A100 for fast single-pass GPU encoding (enable via --tiled if high-res)
     parser.add_argument("--tiled", default=False, action="store_true", help="Enable spatial tiled VAE encoding (not needed at 480p on A100; recommended only for >=1080p).")
@@ -1607,6 +2381,37 @@ if __name__ == "__main__":
 
     vfi_loss_config = build_vfi_loss_config_from_args(args)
 
+    pre_resume_state_dir = resolve_resume_state_dir(
+        output_path=args.output_path,
+        auto_resume=args.auto_resume,
+        resume_state_dir=args.resume_state_dir,
+    )
+    if pre_resume_state_dir is not None:
+        pre_state = read_trainer_state(pre_resume_state_dir)
+        pre_done_u = int(pre_state.get("completed_updates", 0))
+        pre_next_ep = int(pre_state.get("next_epoch_id", 0))
+        if args.max_train_steps is not None and pre_done_u >= int(args.max_train_steps):
+            if accelerator.is_main_process:
+                print(
+                    f"[VFI Auto-Resume] Already completed {pre_done_u} updates >= target "
+                    f"`--max_train_steps {args.max_train_steps}` (state: `{pre_resume_state_dir}`). "
+                    "Increase `--max_train_steps` to continue training further."
+                )
+            sys.exit(0)
+        if pre_next_ep >= int(args.num_epochs):
+            if accelerator.is_main_process:
+                print(
+                    f"[VFI Auto-Resume] Already finished epoch {pre_next_ep} >= `--num_epochs {args.num_epochs}` "
+                    f"(state: `{pre_resume_state_dir}`). Increase `--num_epochs` to continue training further."
+                )
+            sys.exit(0)
+        if accelerator.is_main_process:
+            print(
+                f"[VFI Auto-Resume] Found committed training state at `{pre_resume_state_dir}` "
+                f"(updates={pre_done_u}, micro_steps={pre_state.get('logger_micro_steps')}); "
+                "skipping initial `--resume_from_checkpoint` weights load and restoring full ZeRO-2 / optimizer state after prepare."
+            )
+
     model = WanVFITrainingModule(
         model_paths=filtered_model_paths,
         model_id_with_origin_paths=filtered_origin_paths,
@@ -1624,7 +2429,7 @@ if __name__ == "__main__":
         fp8_models=args.fp8_models,
         offload_models=args.offload_models,
         quant_options=args.quant_options,
-        resume_from_checkpoint=args.resume_from_checkpoint,
+        resume_from_checkpoint=None if pre_resume_state_dir is not None else args.resume_from_checkpoint,
         remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
         task=args.task,
         device="cpu" if (args.initialize_model_on_cpu or args.enable_model_cpu_offload) else accelerator.device,

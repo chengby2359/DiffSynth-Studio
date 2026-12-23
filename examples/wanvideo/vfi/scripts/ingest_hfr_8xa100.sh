@@ -94,6 +94,7 @@ MAX_FRAMES="${MAX_FRAMES:-0}"
 MAX_WINDOWS_PER_SOURCE="${MAX_WINDOWS_PER_SOURCE:-12}"
 MAX_WINDOWS_PER_VIDEO="${MAX_WINDOWS_PER_VIDEO:-2}"
 MAX_WINDOWS_PER_VIDEO_HFR="${MAX_WINDOWS_PER_VIDEO_HFR:-8}"
+HFR_CROSS_STRIDE_DEDUP="${HFR_CROSS_STRIDE_DEDUP:-0}"
 PREP_JOBS="${PREP_JOBS:-16}"
 
 if [[ "${NUM_GPUS}" -gt 1 ]]; then
@@ -330,6 +331,10 @@ run_merge() {
   if [[ -f "${EXCLUDE_LIST}" ]]; then
     excl_args+=(--exclude_list "${EXCLUDE_LIST}")
   fi
+  local dedup_args=()
+  if [[ "${HFR_CROSS_STRIDE_DEDUP}" == "1" ]]; then
+    dedup_args+=(--hfr_cross_stride_dedup)
+  fi
 
   echo "[Merge] Building stratified multi-source manifests -> '${MANIFEST_OUT_DIR}'..."
   python examples/wanvideo/vfi/data_curation/build_curated_manifest.py \
@@ -338,6 +343,7 @@ run_merge() {
     --preset all \
     --max_windows_per_video "${MAX_WINDOWS_PER_VIDEO}" \
     --max_windows_per_video_hfr "${MAX_WINDOWS_PER_VIDEO_HFR}" \
+    "${dedup_args[@]}" \
     "${excl_args[@]}"
 
   echo ""

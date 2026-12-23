@@ -61,6 +61,16 @@ DATASET_NUM_WORKERS="${DATASET_NUM_WORKERS:-4}"
 EXCLUDE_VIDEOS_TXT="${EXCLUDE_VIDEOS_TXT:-}"
 CACHED_PROMPT_EMB_PATH="${CACHED_PROMPT_EMB_PATH:-}"
 RESUME_FROM_CHECKPOINT="${RESUME_FROM_CHECKPOINT:-}"
+USE_MANIFEST_WEIGHTS="${USE_MANIFEST_WEIGHTS:-0}"
+MAIN_PROCESS_PORT="${MAIN_PROCESS_PORT:-}"
+
+# Stateful Pause/Resume (full DeepSpeed ZeRO-2 optimizer + scheduler + RNG + dataloader cursor) & Graceful Stop
+AUTO_RESUME="${AUTO_RESUME:-0}"
+RESUME_STATE_DIR="${RESUME_STATE_DIR:-}"
+SAVE_STATE_EVERY_UPDATES="${SAVE_STATE_EVERY_UPDATES:-}"
+STOP_FILE="${STOP_FILE:-}"
+ENABLE_GRACEFUL_STOP="${ENABLE_GRACEFUL_STOP:-0}"
+SAVE_WEIGHTS_ON_STOP="${SAVE_WEIGHTS_ON_STOP:-0}"
 
 # Stage-1 VFI Motion-Focused Loss & Optional Latent Temporal-Difference (all default off -> 100% native FlowMatchSFTLoss)
 VFI_LOSS_MODE="${VFI_LOSS_MODE:-standard}"                    # "standard" (default) or "vfi_motion"
@@ -125,6 +135,27 @@ fi
 if [[ -n "${RESUME_FROM_CHECKPOINT}" ]]; then
   VFI_EXTRA_ARGS+=(--resume_from_checkpoint "${RESUME_FROM_CHECKPOINT}")
 fi
+if [[ "${USE_MANIFEST_WEIGHTS}" == "1" || "${USE_MANIFEST_WEIGHTS,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--use_manifest_weights)
+fi
+if [[ "${AUTO_RESUME}" == "1" || "${AUTO_RESUME,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--auto_resume)
+fi
+if [[ -n "${RESUME_STATE_DIR}" ]]; then
+  VFI_EXTRA_ARGS+=(--resume_state_dir "${RESUME_STATE_DIR}")
+fi
+if [[ -n "${SAVE_STATE_EVERY_UPDATES}" ]]; then
+  VFI_EXTRA_ARGS+=(--save_state_every_updates "${SAVE_STATE_EVERY_UPDATES}")
+fi
+if [[ -n "${STOP_FILE}" ]]; then
+  VFI_EXTRA_ARGS+=(--stop_file "${STOP_FILE}")
+fi
+if [[ "${ENABLE_GRACEFUL_STOP}" == "1" || "${ENABLE_GRACEFUL_STOP,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--enable_graceful_stop)
+fi
+if [[ "${SAVE_WEIGHTS_ON_STOP}" == "1" || "${SAVE_WEIGHTS_ON_STOP,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--save_weights_on_stop)
+fi
 if [[ "${VFI_LOSS_MODE}" != "standard" ]]; then
   VFI_EXTRA_ARGS+=(
     --vfi_loss_mode "${VFI_LOSS_MODE}"
@@ -174,8 +205,14 @@ if [[ "${VFI_DISABLE_BELL_WEIGHT}" == "1" || "${VFI_DISABLE_BELL_WEIGHT,,}" == "
   VFI_EXTRA_ARGS+=(--vfi_disable_bell_weight)
 fi
 
+ACCEL_EXTRA_ARGS=()
+if [[ -n "${MAIN_PROCESS_PORT}" ]]; then
+  ACCEL_EXTRA_ARGS+=(--main_process_port "${MAIN_PROCESS_PORT}")
+fi
+
 accelerate launch --config_file "${ACCELERATE_CONFIG}" \
   --gradient_accumulation_steps "${GRADIENT_ACCUMULATION_STEPS}" \
+  "${ACCEL_EXTRA_ARGS[@]}" \
   examples/wanvideo/vfi/train_vfi.py \
   --dataset_base_path "${DATASET_BASE_PATH}" \
   --dataset_metadata_path "${DATASET_METADATA_PATH}" \
