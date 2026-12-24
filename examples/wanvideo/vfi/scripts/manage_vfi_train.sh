@@ -61,6 +61,8 @@ MANAGED_VARS=(
   ADOBE240_DIR
   BVI_HFR_DIR
   BVI_VFI_DIR
+  SYNTH_PARALLAX_DIR
+  SYNTH_BLENDER_DIR
   DATASET_BASE_PATH
   DATASET_METADATA_PATH
   EXCLUDE_VIDEOS_TXT
@@ -91,6 +93,8 @@ build_default_multi_base_path() {
   [[ -d "${ADOBE240_DIR}" ]] && spec="${spec},adobe240fps=${ADOBE240_DIR}"
   [[ -d "${BVI_HFR_DIR}" ]] && spec="${spec},bvi_hfr=${BVI_HFR_DIR}"
   [[ -d "${BVI_VFI_DIR}" ]] && spec="${spec},bvi_vfi=${BVI_VFI_DIR}"
+  [[ -d "${SYNTH_PARALLAX_DIR}" ]] && spec="${spec},synth_parallax=${SYNTH_PARALLAX_DIR}"
+  [[ -d "${SYNTH_BLENDER_DIR}" ]] && spec="${spec},synth_blender3d=${SYNTH_BLENDER_DIR}"
   echo "${spec}"
 }
 
@@ -128,16 +132,25 @@ load_and_merge_config() {
   VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-latent_first}"
 
   HFR_ROOT="${HFR_ROOT:-/DATA/cby/data/vfi_hfr}"
-  OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-./data/OpenVidHD/videos}"
+  OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-/ssd/ssd0/mnt_206/02_data/04_raw_aigc_data/video_interpolation/nkp37/OpenVid-1M/video_folder}"
   INTER4K_DIR="${INTER4K_DIR:-${HFR_ROOT}/inter4k_1080p_train}"
   XTRAIN_DIR="${XTRAIN_DIR:-${HFR_ROOT}/x4k1000fps_train}"
   SPORTSSLOMO_DIR="${SPORTSSLOMO_DIR:-${HFR_ROOT}/sportsslomo}"
   ADOBE240_DIR="${ADOBE240_DIR:-${HFR_ROOT}/adobe240fps}"
   BVI_HFR_DIR="${BVI_HFR_DIR:-${HFR_ROOT}/bvi_hfr}"
   BVI_VFI_DIR="${BVI_VFI_DIR:-${HFR_ROOT}/bvi_vfi}"
+  SYNTH_PARALLAX_DIR="${SYNTH_PARALLAX_DIR:-./outputs/vfi_curation/synth_parallax_v2}"
+  SYNTH_BLENDER_DIR="${SYNTH_BLENDER_DIR:-./outputs/vfi_curation/synth_blender3d_v1}"
 
-  # Rebuild DATASET_BASE_PATH if unset OR if caller overrode OPENVID_VIDEOS_DIR/HFR_ROOT without explicit DATASET_BASE_PATH
-  if [[ -z "${DATASET_BASE_PATH:-}" || ( -z "${CALLER_SET[DATASET_BASE_PATH]:-}" && ( -n "${CALLER_SET[OPENVID_VIDEOS_DIR]:-}" || -n "${CALLER_SET[HFR_ROOT]:-}" ) ) ]]; then
+  # Keep root `/` safe from cache growth
+  export CUDA_CACHE_PATH="${CUDA_CACHE_PATH:-/DATA/cby/cache/nv}"
+  export CUDA_CACHE_MAXSIZE="${CUDA_CACHE_MAXSIZE:-4294967296}"
+  export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/DATA/cby/cache/xdg}"
+  export HF_HOME="${HF_HOME:-/DATA/cby/cache/hf}"
+  mkdir -p "${CUDA_CACHE_PATH}" "${XDG_CACHE_HOME}" "${HF_HOME}"
+
+  # Rebuild DATASET_BASE_PATH if unset OR if caller overrode source roots without explicit DATASET_BASE_PATH
+  if [[ -z "${DATASET_BASE_PATH:-}" || ( -z "${CALLER_SET[DATASET_BASE_PATH]:-}" && ( -n "${CALLER_SET[OPENVID_VIDEOS_DIR]:-}" || -n "${CALLER_SET[HFR_ROOT]:-}" || -n "${CALLER_SET[SYNTH_PARALLAX_DIR]:-}" || -n "${CALLER_SET[SYNTH_BLENDER_DIR]:-}" ) ) ]]; then
     DATASET_BASE_PATH="$(build_default_multi_base_path)"
   fi
 

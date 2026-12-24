@@ -374,14 +374,23 @@ STAGE=compare bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 #   --max_windows_per_video 2 --max_windows_per_video_hfr 8 \
 #   --exclude_list ./outputs/vfi_manifests/openvidhd_val_exclude_filenames.txt
 
-# 2.5D 多层视差与薄遮挡合成（自动从已有 Inter4K / BVI-HFR / BVI-VFI 抽高锐度背景底图，输出短 GOP CRF14 MP4）
-# 1) 先跑 64 条小样预览 + 2x2 动态 MP4 + 与 main_100k 的 6D 指标对比报告（默认 STAGE=preview）
+# 2.5D 轻量合成（v2：8 类破对称轮廓 + 4x Nyquist 防混叠旋转 + 1 级铰接 + MP4 统一回读打分）
 STAGE=preview bash examples/wanvideo/vfi/scripts/synth_parallax_8xa100.sh
-# 2) 目检满意后跑全量 8 卡并行合成（支持 --resume 断点续跑），随后传入 SYNTH_SCORES/SYNTH_DIR 经 ingest_hfr_8xa100.sh 合流：
-STAGE=full SYNTH_CLIPS=6000 bash examples/wanvideo/vfi/scripts/synth_parallax_8xa100.sh
-SYNTH_SCORES=./outputs/vfi_curation/synth_parallax/synth_window_scores.jsonl \
-SYNTH_DIR=./outputs/vfi_curation/synth_parallax \
-STAGE=merge bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
+
+# Blender 4.2.23 LTS 无头 Cycles CUDA + GPU OIDN 真 3D 合成（6 类物理模板 + GSO OBJ + HF CC0 HDRI + 可选几何真值）
+# 1) 环境与光流符号标定自检 + GSO 资产/HDRI 质检入库（按需加 DOWNLOAD_HDRI_COUNT=40 拉取 HF CC0 HDRI）：
+STAGE=check_env bash examples/wanvideo/vfi/scripts/synth_blender_8xa100.sh
+STAGE=prep_assets bash examples/wanvideo/vfi/scripts/synth_blender_8xa100.sh
+# 2) 64 条 Stage-1 可控预览（16+16+16+16，关闭 DoF/MotionBlur + 几何真值 + Wan2.2 VAE 重建检查）与配对渲染对照：
+STAGE=preview bash examples/wanvideo/vfi/scripts/synth_blender_8xa100.sh
+STAGE=paired bash examples/wanvideo/vfi/scripts/synth_blender_8xa100.sh
+STAGE=bench bash examples/wanvideo/vfi/scripts/synth_blender_8xa100.sh
+# 3) 独立版本目录构建桶对齐四组消融清单 (A_real100 / B_real95_2d5 / C_real95_b3d5 / D_real95_mix5)：
+python examples/wanvideo/vfi/data_curation/build_curated_manifest.py \
+  --score_jsonl "./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl,./outputs/vfi_curation/external_scores/inter4k_scores.jsonl,./outputs/vfi_curation/external_scores/x4k1000fps_train_scores.jsonl,./outputs/vfi_curation/external_scores/sportsslomo_scores.jsonl,./outputs/vfi_curation/external_scores/adobe240fps_scores.jsonl,./outputs/vfi_curation/external_scores/bvi_hfr_scores.jsonl,./outputs/vfi_curation/synth_parallax_v2/synth_window_scores.jsonl,./outputs/vfi_curation/synth_blender3d_v1/synth_blender_window_scores.jsonl" \
+  --output_dir ./outputs/vfi_curation/manifests_synth_ablation_v1 \
+  --preset synth_ablation_4arm --synth_ablation_ratio 0.05 \
+  --exclude_list ./outputs/vfi_manifests/openvidhd_val_exclude_filenames.txt
 
 # 4) 启动 Wan2.2-TI2V-5B (100ch) 两阶段多源课程训练：Stage 1 (main_100k, lr=6e-5) -> Stage 2 (anneal_20k, lr=1e-5)
 MODE=curriculum \

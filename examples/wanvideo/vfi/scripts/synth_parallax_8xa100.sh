@@ -24,6 +24,11 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
+export CUDA_CACHE_PATH="${CUDA_CACHE_PATH:-/DATA/cby/cache/nv}"
+export CUDA_CACHE_MAXSIZE="${CUDA_CACHE_MAXSIZE:-4294967296}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/DATA/cby/cache/xdg}"
+export HF_HOME="${HF_HOME:-/DATA/cby/cache/hf}"
+mkdir -p "${CUDA_CACHE_PATH}" "${XDG_CACHE_HOME}" "${HF_HOME}"
 
 STAGE="${STAGE:-preview}"  # prep_bg | preview | full | viz | smoke
 NUM_GPUS="${NUM_GPUS:-8}"
@@ -52,11 +57,13 @@ SEA_RAFT_CFG="${SEA_RAFT_CFG:-config/eval/spring-M.json}"
 SEA_RAFT_CKPT="${SEA_RAFT_CKPT:-/DATA/cby/utils/downloader/DownloadTool-master/MemorySlices/Tartan-C-T-TSKH-spring540x960-M/model.safetensors}"
 SEA_RAFT_ITERS="${SEA_RAFT_ITERS:-4}"
 
-# Output directories & synthesis knobs
-PREVIEW_DIR="${PREVIEW_DIR:-./outputs/vfi_curation/synth_parallax_preview}"
+# Versioned output directories & synthesis knobs (avoid colliding with v1 outputs)
+PREVIEW_DIR="${PREVIEW_DIR:-./outputs/vfi_curation/synth_parallax_preview_v2}"
 PREVIEW_CLIPS="${PREVIEW_CLIPS:-64}"
-SYNTH_DIR="${SYNTH_DIR:-./outputs/vfi_curation/synth_parallax}"
+SYNTH_DIR="${SYNTH_DIR:-./outputs/vfi_curation/synth_parallax_v2}"
 SYNTH_CLIPS="${SYNTH_CLIPS:-6000}"
+BG_LIST_FILE="${BG_LIST_FILE:-${BG_POOL_DIR}/bg_train_list.txt}"
+ARTICULATION_PROB="${ARTICULATION_PROB:-0.40}"
 
 OUTPUT_FORMAT="${OUTPUT_FORMAT:-mp4}"  # mp4 | png
 CRF="${CRF:-14}"
@@ -165,6 +172,7 @@ run_synth() {
     --gop "${GOP}"
     --mp4_preset "${MP4_PRESET}"
     --occluder_prob "${OCCLUDER_PROB}"
+    --articulation_prob "${ARTICULATION_PROB}"
     --difficulty_profile "${DIFFICULTY_PROFILE}"
     --shutter_subframes "${SHUTTER_SUBFRAMES}"
     --shutter_blur_prob "${SHUTTER_BLUR_PROB}"
@@ -172,6 +180,9 @@ run_synth() {
     --flow_backend "${FLOW_BACKEND}"
     --run_id "${run_id}"
   )
+  if [[ -n "${BG_LIST_FILE}" && -f "${BG_LIST_FILE}" ]]; then
+    args+=(--bg_list_file "${BG_LIST_FILE}")
+  fi
   if [[ -n "${FG_RGBA_DIR}" && -d "${FG_RGBA_DIR}" ]]; then
     args+=(--fg_rgba_dir "${FG_RGBA_DIR}")
   fi

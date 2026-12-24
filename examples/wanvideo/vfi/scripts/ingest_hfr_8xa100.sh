@@ -31,6 +31,11 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
+export CUDA_CACHE_PATH="${CUDA_CACHE_PATH:-/DATA/cby/cache/nv}"
+export CUDA_CACHE_MAXSIZE="${CUDA_CACHE_MAXSIZE:-4294967296}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/DATA/cby/cache/xdg}"
+export HF_HOME="${HF_HOME:-/DATA/cby/cache/hf}"
+mkdir -p "${CUDA_CACHE_PATH}" "${XDG_CACHE_HOME}" "${HF_HOME}"
 
 STAGE="${STAGE:-all}"  # prep_inter4k | prep_bvi | ingest | compare | compare_samples | merge | smoke | all
 NUM_GPUS="${NUM_GPUS:-8}"
@@ -70,7 +75,10 @@ OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-/ssd/ssd0/mnt_206/02_data/04_raw_aigc_
 OPENVID_SCORES="${OPENVID_SCORES:-./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl}"
 MAIN_100K_JSONL="${MAIN_100K_JSONL:-./outputs/vfi_curation/manifests/curated_main_100k.jsonl}"
 SYNTH_SCORES="${SYNTH_SCORES:-}"
-SYNTH_DIR="${SYNTH_DIR:-./outputs/vfi_curation/synth_parallax}"
+SYNTH_DIR="${SYNTH_DIR:-./outputs/vfi_curation/synth_parallax_v2}"
+BLENDER_SCORES="${BLENDER_SCORES:-}"
+BLENDER_DIR="${BLENDER_DIR:-./outputs/vfi_curation/synth_blender3d_v1}"
+DATASET_SUBRATIOS="${DATASET_SUBRATIOS:-}"
 
 BENCHMARK_MANIFEST_DIR="${BENCHMARK_MANIFEST_DIR:-./outputs/vfi_manifests}"
 EXCLUDE_LIST="${EXCLUDE_LIST:-./outputs/vfi_manifests/openvidhd_val_exclude_filenames.txt}"
@@ -117,6 +125,9 @@ build_multi_base_path() {
   [[ -d "${BVI_VFI_DIR}" ]] && spec="${spec},bvi_vfi=${BVI_VFI_DIR}"
   if [[ -n "${SYNTH_SCORES}" && -f "${SYNTH_SCORES}" && -d "${SYNTH_DIR}" ]]; then
     spec="${spec},synth_parallax=${SYNTH_DIR}"
+  fi
+  if [[ -n "${BLENDER_SCORES}" && -f "${BLENDER_SCORES}" && -d "${BLENDER_DIR}" ]]; then
+    spec="${spec},synth_blender3d=${BLENDER_DIR}"
   fi
   echo "${spec}"
 }
@@ -322,6 +333,9 @@ run_merge() {
   if [[ -n "${SYNTH_SCORES}" && -f "${SYNTH_SCORES}" && -s "${SYNTH_SCORES}" ]]; then
     score_list="${score_list},${SYNTH_SCORES}"
   fi
+  if [[ -n "${BLENDER_SCORES}" && -f "${BLENDER_SCORES}" && -s "${BLENDER_SCORES}" ]]; then
+    score_list="${score_list},${BLENDER_SCORES}"
+  fi
   if [[ "${ext_found}" -eq 0 ]]; then
     echo "[Error] No non-empty external `*_scores.jsonl` found in '${EXT_SCORES_DIR}'. Run STAGE=ingest first." >&2
     exit 1
@@ -335,6 +349,10 @@ run_merge() {
   if [[ "${HFR_CROSS_STRIDE_DEDUP}" == "1" ]]; then
     dedup_args+=(--hfr_cross_stride_dedup)
   fi
+  local subratio_args=()
+  if [[ -n "${DATASET_SUBRATIOS}" ]]; then
+    subratio_args+=(--dataset_subratios "${DATASET_SUBRATIOS}")
+  fi
 
   echo "[Merge] Building stratified multi-source manifests -> '${MANIFEST_OUT_DIR}'..."
   python examples/wanvideo/vfi/data_curation/build_curated_manifest.py \
@@ -344,6 +362,7 @@ run_merge() {
     --max_windows_per_video "${MAX_WINDOWS_PER_VIDEO}" \
     --max_windows_per_video_hfr "${MAX_WINDOWS_PER_VIDEO_HFR}" \
     "${dedup_args[@]}" \
+    "${subratio_args[@]}" \
     "${excl_args[@]}"
 
   echo ""

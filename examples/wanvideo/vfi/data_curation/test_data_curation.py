@@ -79,12 +79,24 @@ from examples.wanvideo.vfi.data_curation.schema import (
 )
 from examples.wanvideo.vfi.data_curation.extract_hfr_backgrounds import (
     extract_hfr_background_pool,
+    write_background_train_val_split,
+)
+from examples.wanvideo.vfi.data_curation.prep_gso_assets import (
+    build_asset_catalog,
+    discover_3d_assets,
+)
+from examples.wanvideo.vfi.data_curation.score_synth_clips import (
+    SYNTH_DEFAULT_AESTHETIC_SCORE,
+    score_synth_directory,
 )
 from examples.wanvideo.vfi.data_curation.synthesize_parallax_vfi import (
     OCCLUDER_TYPES,
+    SPRITE_SHAPE_FAMILIES,
+    compute_nyquist_safe_max_4f_rot_deg,
     render_single_parallax_clip,
     synthesize_parallax_dataset,
 )
+from examples.wanvideo.vfi.data_curation import blender_scene_worker as b3d_worker
 from examples.wanvideo.vfi.video_io import count_video_frames_passthrough
 
 
@@ -2383,6 +2395,588 @@ def test_hfr_bg_extractor_and_upgraded_parallax_mp4_synth():
     print("  -> Passed!")
 
 
+def _write_mock_obj(path: str, include_uv: bool = True, n_rings: int = 8, n_segs: int = 10) -> None:
+    """Write a valid closed UV-sphere-like OBJ mesh (>=60 verts) for GSO audit tests."""
+    import math
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines = ["# mock gso mesh\n"]
+    for i in range(n_rings + 1):
+        phi = math.pi * float(i) / float(n_rings)
+        for j in range(n_segs):
+            th = 2.0 * math.pi * float(j) / float(n_segs)
+            x = 0.25 * math.sin(phi) * math.cos(th)
+            y = 0.20 * math.sin(phi) * math.sin(th)
+            z = 0.30 * math.cos(phi)
+            lines.append(f"v {x:.5f} {y:.5f} {z:.5f}\n")
+            if include_uv:
+                lines.append(f"vt {float(j) / n_segs:.4f} {float(i) / n_rings:.4f}\n")
+    for i in range(n_rings):
+        for j in range(n_segs):
+            jn = (j + 1) % n_segs
+            v00 = i * n_segs + j + 1
+            v01 = i * n_segs + jn + 1
+            v10 = (i + 1) * n_segs + j + 1
+            v11 = (i + 1) * n_segs + jn + 1
+            if include_uv:
+                lines.append(f"f {v00}/{v00} {v01}/{v01} {v11}/{v11}\n")
+                lines.append(f"f {v00}/{v00} {v11}/{v11} {v10}/{v10}\n")
+            else:
+                lines.append(f"f {v00} {v01} {v11}\n")
+                lines.append(f"f {v00} {v11} {v10}\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+def test_phase0_1_splits_gso_audit_scorer_and_fingerprint_guards():
+    print("[Test 14] Verifying bg/GSO train-val splits, collision-mesh filter, Track-1 Nyquist+articulation, unified MP4 scorer & fingerprint guards...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rng = np.random.default_rng(123)
+
+        # 1. Background pool video-ID disjoint train/val split
+        bg_dir = os.path.join(tmpdir, "bg_pool")
+        for src, vids in (("inter4k", ["v01", "v02", "v03", "v04", "v05"]), ("bvi_hfr", ["s01", "s02", "s03"])):
+            os.makedirs(os.path.join(bg_dir, src), exist_ok=True)
+            for v in vids:
+                for fi in (10, 40):
+                    img_arr = rng.integers(20, 235, size=(160, 272, 3), dtype=np.uint8)
+                    Image.fromarray(img_arr).save(os.path.join(bg_dir, src, f"{v}_f{fi:05d}.jpg"), quality=92)
+
+        split_info = write_background_train_val_split(bg_dir, val_video_ratio=0.25, seed=42)
+        assert split_info["num_train_images"] > 0 and split_info["num_val_images"] > 0
+        assert split_info["num_train_images"] + split_info["num_val_images"] == 16
+        assert os.path.isfile(os.path.join(bg_dir, "bg_train_list.txt"))
+        assert os.path.isfile(os.path.join(bg_dir, "bg_val_list.txt"))
+        assert os.path.isfile(os.path.join(bg_dir, "bg_split_manifest.json"))
+        with open(os.path.join(bg_dir, "bg_train_list.txt"), "r", encoding="utf-8") as f:
+            tr_bgs = [ln.strip() for ln in f if ln.strip()]
+        with open(os.path.join(bg_dir, "bg_val_list.txt"), "r", encoding="utf-8") as f:
+            va_bgs = [ln.strip() for ln in f if ln.strip()]
+        tr_vid_keys = {p.rsplit("_f", 1)[0] for p in tr_bgs}
+        va_vid_keys = {p.rsplit("_f", 1)[0] for p in va_bgs}
+        assert tr_vid_keys.isdisjoint(va_vid_keys), f"BG video-ID leak: {tr_vid_keys & va_vid_keys}"
+
+        # 2. GSO `mujoco_scanned_objects` discovery (ignore collision meshes), Python audit & disjoint asset_id split + HDRI split
+        gso_dir = os.path.join(tmpdir, "mujoco_scanned_objects")
+        for idx_o in range(4):
+            odir = os.path.join(gso_dir, f"Shoe_Obj_{idx_o:02d}")
+            _write_mock_obj(os.path.join(odir, "model.obj"), include_uv=True)
+            _write_mock_obj(os.path.join(odir, "model_collision_0.obj"), include_uv=False)
+            _write_mock_obj(os.path.join(odir, "model_collision_1.obj"), include_uv=False)
+            tex = rng.integers(10, 245, size=(64, 64, 3), dtype=np.uint8)
+            Image.fromarray(tex).save(os.path.join(odir, "texture.png"))
+
+        # Two intentionally broken assets: missing UV & flat texture
+        _write_mock_obj(os.path.join(gso_dir, "Broken_NoUV", "model.obj"), include_uv=False)
+        Image.fromarray(rng.integers(10, 245, size=(64, 64, 3), dtype=np.uint8)).save(
+            os.path.join(gso_dir, "Broken_NoUV", "texture.png")
+        )
+        _write_mock_obj(os.path.join(gso_dir, "Broken_FlatTex", "model.obj"), include_uv=True)
+        Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8)).save(
+            os.path.join(gso_dir, "Broken_FlatTex", "texture.png")
+        )
+
+        hdri_dir = os.path.join(tmpdir, "open_hdri_1k")
+        os.makedirs(hdri_dir, exist_ok=True)
+        for hi in range(4):
+            with open(os.path.join(hdri_dir, f"env_{hi:02d}.exr"), "wb") as hf:
+                hf.write(b"v/1\x01" + b"\x00" * 8192)
+        with open(os.path.join(hdri_dir, "too_small.exr"), "wb") as hf:
+            hf.write(b"tiny")
+
+        discovered = discover_3d_assets(gso_dir)
+        assert len(discovered) == 6, f"Expected 6 visual meshes (collision hulls ignored), got {len(discovered)}"
+        assert all("collision" not in d["mesh_rel_path"].lower() for d in discovered)
+
+        cat_path = os.path.join(gso_dir, "gso_asset_catalog.json")
+        cat = build_asset_catalog(
+            assets_dir=gso_dir,
+            output_catalog=cat_path,
+            hdri_dir=hdri_dir,
+            val_asset_ratio=0.25,
+            use_blender_audit=False,
+            seed=42,
+        )
+        assert cat["passed_count"] == 4 and cat["failed_count"] == 2
+        assert cat["reject_counts"].get("missing_uv", 0) == 1
+        assert any("flat_texture" in k for k in cat["reject_counts"].keys())
+        assert cat["num_train_assets"] == 3 and cat["num_val_assets"] == 1
+        assert {a["asset_id"] for a in cat["train_assets"]}.isdisjoint({a["asset_id"] for a in cat["val_assets"]})
+        assert cat["hdri"]["total"] == 4
+        assert {h["hdri_id"] for h in cat["hdri"]["train"]}.isdisjoint({h["hdri_id"] for h in cat["hdri"]["val"]})
+
+        # 3. Track 1 2.5D upgrades: 8 shape families, Nyquist cap, articulation, unified post-encode MP4 scoring & fingerprint guard
+        assert len(SPRITE_SHAPE_FAMILIES) == 8
+        assert abs(compute_nyquist_safe_max_4f_rot_deg(1) - 48.0) < 1e-6
+        assert abs(compute_nyquist_safe_max_4f_rot_deg(8) - 15.75) < 1e-6
+
+        bg_abs_list = [os.path.join(bg_dir, p) for p in tr_bgs]
+        seq_art, meta_art = render_single_parallax_clip(
+            img_pool=bg_abs_list,
+            height=160,
+            width=272,
+            num_frames=17,
+            num_fg_layers=2,
+            articulation_prob=1.0,
+            shutter_subframes=1,
+            seed=777,
+            device="cpu",
+            return_meta=True,
+        )
+        assert seq_art.shape == (17, 160, 272, 3)
+        assert meta_art["articulated_layers"] >= 1
+        assert meta_art["ambiguity_tier"] == "identifiable"
+        assert meta_art["geom_diag"]["peak_occ_phase_mod4"] in (0, 1, 2, 3)
+        assert len(meta_art["shape_families"]) >= 1
+
+        p2d_dir = os.path.join(tmpdir, "synth_parallax_v2")
+        scorer_cpu = VFIMotionComplexityScorer(backend="diff_proxy", device="cpu", proxy_size=(240, 416))
+        _, p2d_recs = synthesize_parallax_dataset(
+            output_dir=p2d_dir,
+            num_clips=2,
+            images_dir=bg_dir,
+            bg_list_file=os.path.join(bg_dir, "bg_train_list.txt"),
+            height=160,
+            width=272,
+            num_frames=65,
+            output_format="mp4",
+            crf=14,
+            gop=16,
+            shutter_subframes=1,
+            articulation_prob=0.5,
+            motion_scorer=scorer_cpu,
+            device="cpu",
+        )
+        assert len(p2d_recs) == 2
+        assert os.path.isfile(os.path.join(p2d_dir, "run_manifest.json"))
+        assert os.path.isfile(os.path.join(p2d_dir, "meta", "synth_00000.json"))
+        for rec in p2d_recs:
+            assert abs(rec.aesthetic_score - SYNTH_DEFAULT_AESTHETIC_SCORE) < 1e-6
+            assert (rec.extra or {}).get("scoring_mode") == "post_encode_mp4_cv2_area_240x416"
+            assert (rec.extra or {}).get("render_config_fingerprint")
+
+        # Fingerprint mismatch guard MUST block `--resume` when config changes (crf 14 -> 18)
+        fp_blocked = False
+        try:
+            synthesize_parallax_dataset(
+                output_dir=p2d_dir,
+                num_clips=3,
+                images_dir=bg_dir,
+                bg_list_file=os.path.join(bg_dir, "bg_train_list.txt"),
+                height=160,
+                width=272,
+                num_frames=65,
+                output_format="mp4",
+                crf=18,
+                gop=16,
+                shutter_subframes=1,
+                articulation_prob=0.5,
+                motion_scorer=scorer_cpu,
+                device="cpu",
+                resume=True,
+                allow_mixed_resume=False,
+            )
+        except ValueError as e:
+            assert "render_config_fingerprint" in str(e)
+            fp_blocked = True
+        assert fp_blocked, "Expected ValueError on mismatched `render_config_fingerprint` during resume!"
+
+        # 4. Unified `score_synth_clips.py` on mock `synth_blender3d` dir with `meta/*.json` + `aux/*.npz`
+        b3d_dir = os.path.join(tmpdir, "synth_blender3d_mock")
+        os.makedirs(os.path.join(b3d_dir, "clips"), exist_ok=True)
+        os.makedirs(os.path.join(b3d_dir, "meta"), exist_ok=True)
+        os.makedirs(os.path.join(b3d_dir, "aux"), exist_ok=True)
+        clip_m = _make_textured_moving_clip(65, h=160, w=272, mode="clean_fg_accel")
+        imageio.mimwrite(os.path.join(b3d_dir, "clips", "b3d_00000.mp4"), clip_m, fps=60)
+        imageio.mimwrite(os.path.join(b3d_dir, "clips", "b3d_00001.mp4"), clip_m[:, :, ::-1, :].copy(), fps=60)
+        with open(os.path.join(b3d_dir, "run_manifest.json"), "w", encoding="utf-8") as mf:
+            json.dump({"render_config_fingerprint": "b3dfp0123456789a"}, mf)
+        for ci, tpl in ((0, "occlusion_disocclusion"), (1, "rigid_physics")):
+            with open(os.path.join(b3d_dir, "meta", f"b3d_{ci:05d}.json"), "w", encoding="utf-8") as mf:
+                json.dump(
+                    {
+                        "clip_name": f"b3d_{ci:05d}",
+                        "template": tpl,
+                        "occluder_type": "3d_fence_rails" if ci == 0 else "none",
+                        "ambiguity_tier": "identifiable",
+                        "render_config_fingerprint": "b3dfp0123456789a",
+                        "motion_params": {"peak_occ_phase_mod4": ci % 4},
+                    },
+                    mf,
+                )
+
+        # Synthetic geometric aux buffers for clip 0
+        inst_m = np.zeros((65, 160, 272), dtype=np.uint8)
+        inst_m[:, 40:120, 70:170] = 1
+        flow_f = np.zeros((64, 160, 272, 2), dtype=np.float16)
+        flow_f[:, 40:120, 70:170, 0] = 4.0
+        occ_m = np.zeros((64, 160, 272), dtype=np.uint8)
+        occ_m[:, 40:60, 70:90] = 1
+        dis_m = np.zeros((64, 160, 272), dtype=np.uint8)
+        dis_m[:, 100:120, 150:170] = 1
+        np.savez_compressed(
+            os.path.join(b3d_dir, "aux", "b3d_00000.npz"),
+            instance_mask=inst_m,
+            depth=np.full((65, 160, 272), 5.0, dtype=np.float16),
+            flow_fwd=flow_f,
+            occlusion_mask=occ_m,
+            disocclusion_mask=dis_m,
+        )
+
+        out_b3d_jsonl, b3d_recs = score_synth_directory(
+            synth_dir=b3d_dir,
+            source_dataset="synth_blender3d",
+            num_frames=65,
+            vfi_stride=4,
+            motion_scorer=scorer_cpu,
+            device="cpu",
+        )
+        assert os.path.isfile(out_b3d_jsonl) and len(b3d_recs) == 2
+        assert b3d_recs[0].source_dataset == "synth_blender3d" and b3d_recs[0].source_group == "synthetic"
+        assert abs(b3d_recs[0].aesthetic_score - SYNTH_DEFAULT_AESTHETIC_SCORE) < 1e-6
+        gd0 = (b3d_recs[0].extra or {}).get("geom_diag") or {}
+        assert gd0.get("fg_flow_p95_480p", 0.0) > 10.0, f"Expected fg_flow_p95_480p > 10, got {gd0}"
+        assert gd0.get("boundary_flow_p95_480p", 0.0) > 10.0
+        assert gd0.get("true_occlusion_ratio", 0.0) > 0.0
+        assert gd0.get("true_disocclusion_ratio", 0.0) > 0.0
+        assert os.path.isfile(os.path.join(b3d_dir, "score_manifest.json"))
+        assert os.path.isfile(os.path.splitext(out_b3d_jsonl)[0] + "_summary.json")
+
+        # Resume with matching config passes; changing aesthetic_score triggers score_config_fingerprint guard
+        _, b3d_recs_res = score_synth_directory(
+            synth_dir=b3d_dir,
+            source_dataset="synth_blender3d",
+            num_frames=65,
+            vfi_stride=4,
+            motion_scorer=scorer_cpu,
+            device="cpu",
+            resume=True,
+        )
+        assert len(b3d_recs_res) == 2
+        score_fp_blocked = False
+        try:
+            score_synth_directory(
+                synth_dir=b3d_dir,
+                source_dataset="synth_blender3d",
+                num_frames=65,
+                vfi_stride=4,
+                aesthetic_score=5.0,
+                motion_scorer=scorer_cpu,
+                device="cpu",
+                resume=True,
+                allow_mixed_resume=False,
+            )
+        except ValueError as e:
+            assert "score_config_fingerprint" in str(e)
+            score_fp_blocked = True
+        assert score_fp_blocked, "Expected ValueError on mismatched `score_config_fingerprint`!"
+    print("  -> Passed!")
+
+
+def test_blender_worker_helpers_subquotas_ablation4arm_and_preview_verifier():
+    print("[Test 15] Verifying py_compile, Blender worker helpers, dataset sub-quotas, 4-arm ablation & Stage-1 preview verifier...")
+    import py_compile
+
+    dc_dir = os.path.dirname(__file__)
+    for fn in (
+        "blender_scene_worker.py",
+        "prep_gso_assets.py",
+        "score_synth_clips.py",
+        "verify_synth_preview.py",
+        "extract_hfr_backgrounds.py",
+        "synthesize_parallax_vfi.py",
+        "build_curated_manifest.py",
+    ):
+        py_compile.compile(os.path.join(dc_dir, fn), doraise=True)
+
+    # 1. Blender worker pure-Python helpers
+    tpl_counts: dict[str, int] = {}
+    grp_counts: dict[str, int] = {}
+    occ_phase_pairs: set[tuple[str, int]] = set()
+    for i in range(64):
+        tpl, ov = b3d_worker.preview64_template_schedule(i)
+        tpl_counts[tpl] = tpl_counts.get(tpl, 0) + 1
+        grp = ov["preview_group"]
+        grp_counts[grp] = grp_counts.get(grp, 0) + 1
+        if tpl == "occlusion_disocclusion":
+            occ_phase_pairs.add((ov["occluder_override"], int(ov["forced_phase_mod4"])))
+    assert grp_counts == {
+        "rigid_tumbling": 16,
+        "articulated_wheeled": 16,
+        "occlusion_disocclusion": 16,
+        "nonrigid_compound": 16,
+    }, f"Unexpected preview64 groups: {grp_counts}"
+    assert len(occ_phase_pairs) == 16, f"Expected all 4 occluders x 4 phases=16, got {len(occ_phase_pairs)}"
+
+    variants = b3d_worker.paired_ablation_variants()
+    v_tags = {v["tag"] for v in variants}
+    assert len(variants) == 8
+    assert {"base_32spp_oidn_clean", "spp64_no_oidn", "spp32_dof_on", "spp32_mblur_on", "spp32_standard_cm"}.issubset(v_tags)
+
+    tw = b3d_worker.parse_template_weights("rigid_physics=1,occlusion_disocclusion=3")
+    assert abs(tw["rigid_physics"] - 0.25) < 1e-6 and abs(tw["occlusion_disocclusion"] - 0.75) < 1e-6
+
+    pend = b3d_worker._rk4_double_pendulum(65, theta1_0=1.2, theta2_0=-0.8, omega1_0=0.5, omega2_0=-0.6)
+    assert len(pend) == 65 and all(np.isfinite(a) and np.isfinite(b) for a, b in pend)
+    assert abs(pend[-1][0] - pend[0][0]) > 1e-2
+
+    vec = np.zeros((8, 8, 4), dtype=np.float32)
+    vec[..., 0] = 20.0   # R = x_cur - x_prev
+    vec[..., 1] = -10.0  # G = y_cur_bl - y_prev_bl
+    vec[..., 2] = 20.0   # B = x_next - x_cur
+    vec[..., 3] = -10.0  # A = y_next_bl - y_cur_bl
+    fl_f, fl_b = b3d_worker._blender_vector_pass_to_cv_flow(vec)
+    assert np.allclose(fl_f[..., 0], 20.0) and np.allclose(fl_f[..., 1], 10.0)
+    assert np.allclose(fl_b[..., 0], -20.0) and np.allclose(fl_b[..., 1], -10.0)
+
+    fp_a = b3d_worker.compute_blender_render_fingerprint(
+        "train", 480, 832, 65, 4, 32, True, False, False, 0.2, 0.4, False, 0.1, "AgX",
+        b3d_worker.DEFAULT_TEMPLATE_WEIGHTS, "cat123", 100, 30, 14, 16, 42, "train"
+    )
+    fp_b = b3d_worker.compute_blender_render_fingerprint(
+        "train", 480, 832, 65, 4, 64, True, False, False, 0.2, 0.4, False, 0.1, "AgX",
+        b3d_worker.DEFAULT_TEMPLATE_WEIGHTS, "cat123", 100, 30, 14, 16, 42, "train"
+    )
+    assert fp_a != fp_b and len(fp_a) == 16
+
+    # 2. Manifest `dataset_subratios` (anti-starvation), `aliased_stress` exclusion & 4-arm bucket-matched ablation
+    buckets = ("easy", "medium", "hard", "extreme")
+    pool: list[CuratedWindowRecord] = []
+    # 120 openvidhd + 40 inter4k
+    for i in range(120):
+        b = buckets[i % 4]
+        pool.append(
+            CuratedWindowRecord(
+                clip_id=f"openvidhd/v{i:04d}_s00000_e00064_st1",
+                source_dataset="openvidhd",
+                path=f"v{i:04d}.mp4",
+                start_frame=0,
+                end_frame=64,
+                sharpness=60.0 + (i % 15),
+                blur_ratio=0.96,
+                vfi_quality_score=0.55 + 0.002 * i,
+                motion_bucket=b,
+            )
+        )
+    for i in range(40):
+        b = buckets[i % 4]
+        pool.append(
+            CuratedWindowRecord(
+                clip_id=f"inter4k/h{i:04d}_s00000_e00064_st2",
+                source_dataset="inter4k",
+                path=f"h{i:04d}.mp4",
+                start_frame=0,
+                end_frame=128,
+                sample_stride=2,
+                sharpness=70.0 + (i % 10),
+                blur_ratio=0.98,
+                vfi_quality_score=0.65 + 0.003 * i,
+                motion_bucket=b,
+            )
+        )
+    # 32 synth_parallax (higher sharpness & higher score) vs 32 synth_blender3d (lower sharpness & lower score)
+    for i in range(32):
+        b = buckets[i % 4]
+        pool.append(
+            CuratedWindowRecord(
+                clip_id=f"synth_parallax/sp_{i:04d}_s00000_e00064_st1",
+                source_dataset="synth_parallax",
+                path=f"clips/sp_{i:04d}.mp4",
+                start_frame=0,
+                end_frame=64,
+                sharpness=88.0 + (i % 8),
+                blur_ratio=0.98,
+                vfi_quality_score=0.88 + 0.002 * i,
+                motion_bucket=b,
+                extra={"ambiguity_tier": "identifiable"},
+            )
+        )
+        pool.append(
+            CuratedWindowRecord(
+                clip_id=f"synth_blender3d/b3d_{i:04d}_s00000_e00064_st1",
+                source_dataset="synth_blender3d",
+                path=f"clips/b3d_{i:04d}.mp4",
+                start_frame=0,
+                end_frame=64,
+                sharpness=45.0 + (i % 8),
+                blur_ratio=0.96,
+                vfi_quality_score=0.62 + 0.002 * i,
+                motion_bucket=b,
+                extra={"ambiguity_tier": "identifiable"},
+            )
+        )
+    # 8 high-scoring aliased_stress records that MUST be excluded from main training by default
+    for i in range(8):
+        b = buckets[i % 4]
+        pool.append(
+            CuratedWindowRecord(
+                clip_id=f"synth_blender3d/alias_{i:04d}_s00000_e00064_st1",
+                source_dataset="synth_blender3d",
+                path=f"clips/alias_{i:04d}.mp4",
+                start_frame=0,
+                end_frame=64,
+                sharpness=95.0,
+                blur_ratio=0.99,
+                vfi_quality_score=0.99,
+                motion_bucket=b,
+                extra={"ambiguity_tier": "aliased_stress"},
+            )
+        )
+
+    sel_sub = select_stratified_subset(
+        pool,
+        PRESET_SPECS["main_100k"],
+        target_size_override=100,
+        source_ratios_override={"openvidhd": 0.60, "hfr": 0.20, "synthetic": 0.20},
+        dataset_subratios={"synth_parallax": 0.5, "synth_blender3d": 0.5},
+        include_aliased_stress=False,
+    )
+    cnt_p2d = sum(1 for r in sel_sub if r.source_dataset == "synth_parallax")
+    cnt_b3d = sum(1 for r in sel_sub if r.source_dataset == "synth_blender3d")
+    cnt_alias = sum(1 for r in sel_sub if (r.extra or {}).get("ambiguity_tier") == "aliased_stress")
+    assert cnt_p2d == 10 and cnt_b3d == 10, f"Expected protected 10/10 split, got p2d={cnt_p2d}, b3d={cnt_b3d}"
+    assert cnt_alias == 0, f"Expected 0 aliased_stress records by default, got {cnt_alias}"
+
+    sel_with_alias = select_stratified_subset(
+        pool,
+        PRESET_SPECS["main_100k"],
+        target_size_override=100,
+        source_ratios_override={"openvidhd": 0.60, "hfr": 0.20, "synthetic": 0.20},
+        dataset_subratios={"synth_parallax": 0.5, "synth_blender3d": 0.5},
+        include_aliased_stress=True,
+    )
+    assert any((r.extra or {}).get("ambiguity_tier") == "aliased_stress" for r in sel_with_alias)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        scores_p = os.path.join(tmpdir, "all_scores.jsonl")
+        save_window_records_jsonl(pool, scores_p)
+        ab_out = os.path.join(tmpdir, "ablation_4arm")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(dc_dir, "build_curated_manifest.py"),
+                "--score_jsonl", scores_p,
+                "--output_dir", ab_out,
+                "--preset", "synth_ablation_4arm",
+                "--target_size", "100",
+                "--synth_ablation_ratio", "0.10",
+            ],
+            check=True,
+        )
+        arm_a = load_window_records_jsonl(os.path.join(ab_out, "curated_A_real100.jsonl"))
+        arm_b = load_window_records_jsonl(os.path.join(ab_out, "curated_B_real95_2d5.jsonl"))
+        arm_c = load_window_records_jsonl(os.path.join(ab_out, "curated_C_real95_b3d5.jsonl"))
+        arm_d = load_window_records_jsonl(os.path.join(ab_out, "curated_D_real95_mix5.jsonl"))
+        assert len(arm_a) == len(arm_b) == len(arm_c) == len(arm_d) == 100
+        assert sum(1 for r in arm_a if r.source_group == "synthetic") == 0
+        assert sum(1 for r in arm_b if r.source_dataset == "synth_parallax") == 10
+        assert sum(1 for r in arm_c if r.source_dataset == "synth_blender3d") == 10
+        assert sum(1 for r in arm_d if r.source_dataset == "synth_parallax") == 5
+        assert sum(1 for r in arm_d if r.source_dataset == "synth_blender3d") == 5
+        # Verify identical 90% real core shared across all 4 arms
+        real_b = {r.clip_id for r in arm_b if r.source_group != "synthetic"}
+        real_c = {r.clip_id for r in arm_c if r.source_group != "synthetic"}
+        real_d = {r.clip_id for r in arm_d if r.source_group != "synthetic"}
+        real_a = {r.clip_id for r in arm_a if r.source_group != "synthetic"}
+        assert real_b == real_c == real_d and len(real_b) == 90 and real_b.issubset(real_a)
+
+        # 3. Stage-1 Preview Verifier (`verify_synth_preview.py`) with known-motion aux flow warp & paired ablation
+        pv_synth = os.path.join(tmpdir, "pv_synth")
+        os.makedirs(os.path.join(pv_synth, "clips"), exist_ok=True)
+        os.makedirs(os.path.join(pv_synth, "aux"), exist_ok=True)
+
+        # Build a clean 17-frame clip with a high-contrast textured patch shifting exactly +4 px/frame in +X
+        t_pv, h_pv, w_pv = 17, 160, 272
+        rng_pv = np.random.default_rng(9)
+        bg_pv = np.full((h_pv, w_pv, 3), 30, dtype=np.uint8)
+        patch = rng_pv.integers(40, 245, size=(64, 64, 3), dtype=np.uint8)
+        seq_pv = np.repeat(bg_pv[None], t_pv, axis=0)
+        inst_pv = np.zeros((t_pv, h_pv, w_pv), dtype=np.uint8)
+        flow_pv = np.zeros((t_pv - 1, h_pv, w_pv, 2), dtype=np.float16)
+        for fi in range(t_pv):
+            x0 = 20 + fi * 4
+            y0 = 48
+            seq_pv[fi, y0 : y0 + 64, x0 : x0 + 64] = patch
+            inst_pv[fi, y0 : y0 + 64, x0 : x0 + 64] = 1
+            if fi < t_pv - 1:
+                flow_pv[fi, y0 : y0 + 64, x0 : x0 + 64, 0] = 4.0
+
+        mp4_pv = os.path.join(pv_synth, "clips", "b3d_00000.mp4")
+        imageio.mimwrite(mp4_pv, seq_pv, fps=60)
+        np.savez_compressed(
+            os.path.join(pv_synth, "aux", "b3d_00000.npz"),
+            instance_mask=inst_pv,
+            depth=np.full((t_pv, h_pv, w_pv), 4.0, dtype=np.float16),
+            flow_fwd=flow_pv,
+            occlusion_mask=np.zeros((t_pv - 1, h_pv, w_pv), dtype=np.uint8),
+            disocclusion_mask=np.zeros((t_pv - 1, h_pv, w_pv), dtype=np.uint8),
+        )
+        pv_jsonl = os.path.join(pv_synth, "pv_scores.jsonl")
+        save_window_records_jsonl(
+            [
+                CuratedWindowRecord(
+                    clip_id="synth_blender3d/b3d_00000_s00000_e00016_st1",
+                    source_dataset="synth_blender3d",
+                    path="clips/b3d_00000.mp4",
+                    start_frame=0,
+                    end_frame=16,
+                    num_frames=17,
+                    sharpness=65.0,
+                    blur_ratio=0.98,
+                    occlusion_ratio=0.05,
+                    flow_residual_p95=16.0,
+                    vfi_quality_score=0.75,
+                    motion_bucket="hard",
+                    extra={
+                        "template": "rigid_physics",
+                        "aux_npz_rel_path": "aux/b3d_00000.npz",
+                        "geom_diag": {
+                            "true_occlusion_ratio": 0.04,
+                            "fg_flow_p95_480p": 48.0,
+                            "boundary_flow_p95_480p": 46.0,
+                            "observed_peak_occ_phase_mod4": 2,
+                            "effective_occlusion_verified": True,
+                        },
+                    },
+                )
+            ],
+            pv_jsonl,
+        )
+
+        # Mock paired ablation directory (simulate low-SPP OIDN temporal boiling via alternating +/-10 luma flicker)
+        paired_dir = os.path.join(tmpdir, "paired_mock")
+        os.makedirs(os.path.join(paired_dir, "clips"), exist_ok=True)
+        imageio.mimwrite(os.path.join(paired_dir, "clips", "paired_s00_base_32spp_oidn_clean.mp4"), seq_pv, fps=60, quality=9)
+        flicker_bias = np.array([10 if (fi % 2 == 0) else -10 for fi in range(t_pv)], dtype=np.int16)[:, None, None, None]
+        noisy_pv = np.clip(seq_pv.astype(np.int16) + flicker_bias, 0, 255).astype(np.uint8)
+        imageio.mimwrite(os.path.join(paired_dir, "clips", "paired_s00_spp16_oidn.mp4"), noisy_pv, fps=60, quality=9)
+
+        pv_out = os.path.join(tmpdir, "pv_report")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(dc_dir, "verify_synth_preview.py"),
+                "--synth_dir", pv_synth,
+                "--score_jsonl", pv_jsonl,
+                "--paired_dir", paired_dir,
+                "--output_dir", pv_out,
+                "--clips_per_template", "1",
+            ],
+            check=True,
+        )
+        diag_p = os.path.join(pv_out, "preview_diagnostics.json")
+        assert os.path.isfile(diag_p) and os.path.isfile(os.path.join(pv_out, "preview_report.md"))
+        with open(diag_p, "r", encoding="utf-8") as df:
+            diag = json.load(df)
+        assert len(diag["exported_inspect_mp4s"]) == 1 and os.path.isfile(diag["exported_inspect_mp4s"][0])
+        assert len(diag["exported_aux_strips"]) == 1 and os.path.isfile(diag["exported_aux_strips"][0])
+        assert len(diag["flow_warp_verification"]) == 1 and diag["flow_warp_verification"][0]["verified"] is True
+        pa = diag["paired_rendering_ablation"]
+        assert "base_32spp_oidn_clean" in pa and "spp16_oidn" in pa
+        assert pa["spp16_oidn"]["static_flicker_mae_mean"] > pa["base_32spp_oidn_clean"]["static_flicker_mae_mean"]
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
@@ -2397,4 +2991,6 @@ if __name__ == "__main__":
     test_compare_datasets_viz()
     test_hfr_same_stride_dedup_and_cross_stride_flag()
     test_hfr_bg_extractor_and_upgraded_parallax_mp4_synth()
+    test_phase0_1_splits_gso_audit_scorer_and_fingerprint_guards()
+    test_blender_worker_helpers_subquotas_ablation4arm_and_preview_verifier()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

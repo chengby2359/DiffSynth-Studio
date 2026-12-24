@@ -452,6 +452,106 @@ def _extract_worker(task: dict) -> dict:
     }
 
 
+def _extract_source_video_key_from_img_rel(rel_path: str) -> tuple[str, str]:
+    """
+    Recover `(source_label, canonical_video_key)` from `<source_label>/<video_stem>_f00012.jpg`
+    so all frames extracted from the same source video stay strictly in the same train/val split.
+    """
+    norm = rel_path.replace("\\", "/")
+    parts = norm.split("/", 1)
+    src_lbl = parts[0] if len(parts) == 2 else "default"
+    fname = os.path.basename(norm)
+    stem = os.path.splitext(fname)[0]
+    vid_stem = re.sub(r"_f\d+$", "", stem)
+    return src_lbl, f"{src_lbl}::{vid_stem}"
+
+
+def write_background_train_val_split(
+    output_dir: str,
+    val_video_ratio: float = 0.10,
+    seed: int = 42,
+) -> dict:
+    """
+    Scan all extracted images under `output_dir`, group strictly by source video ID, and write
+    disjoint `bg_train_list.txt`, `bg_val_list.txt` (relative paths), and `bg_split_manifest.json`.
+    """
+    abs_out = os.path.abspath(output_dir)
+    by_src_vid: dict[str, dict[str, list[str]]] = {}
+    for root, dirs, files in os.walk(abs_out):
+        dirs.sort()
+        for fn in sorted(files):
+            if os.path.splitext(fn)[1].lower() not in IMAGE_EXTS:
+                continue
+            abs_p = os.path.join(root, fn)
+            rel_p = os.path.relpath(abs_p, abs_out).replace("\\", "/")
+            src_lbl, vid_key = _extract_source_video_key_from_img_rel(rel_p)
+            by_src_vid.setdefault(src_lbl, {}).setdefault(vid_key, []).append(rel_p)
+
+    rng = random.Random(seed)
+    train_imgs: list[str] = []
+    val_imgs: list[str] = []
+    train_vids: list[str] = []
+    val_vids: list[str] = []
+    per_source_split: dict[str, dict[str, int]] = {}
+
+    ratio = min(0.5, max(0.0, float(val_video_ratio)))
+    for src_lbl in sorted(by_src_vid.keys()):
+        vid_map = by_src_vid[src_lbl]
+        vids = sorted(vid_map.keys())
+        rng.shuffle(vids)
+        if ratio <= 0.0 or len(vids) < 2:
+            n_val = 0
+        else:
+            n_val = max(1, min(len(vids) - 1, int(round(len(vids) * ratio))))
+        src_val_vids = sorted(vids[:n_val])
+        src_train_vids = sorted(vids[n_val:])
+
+        src_val_imgs = sorted(p for vk in src_val_vids for p in vid_map[vk])
+        src_train_imgs = sorted(p for vk in src_train_vids for p in vid_map[vk])
+        val_vids.extend(src_val_vids)
+        train_vids.extend(src_train_vids)
+        val_imgs.extend(src_val_imgs)
+        train_imgs.extend(src_train_imgs)
+        per_source_split[src_lbl] = {
+            "train_videos": len(src_train_vids),
+            "val_videos": len(src_val_vids),
+            "train_images": len(src_train_imgs),
+            "val_images": len(src_val_imgs),
+        }
+
+    assert set(train_vids).isdisjoint(set(val_vids)), "Source video leakage between bg train & val splits!"
+
+    train_txt = os.path.join(abs_out, "bg_train_list.txt")
+    val_txt = os.path.join(abs_out, "bg_val_list.txt")
+    for target_p, lines in ((train_txt, train_imgs), (val_txt, val_imgs)):
+        tmp_p = f"{target_p}.tmp.{os.getpid()}"
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            for ln in lines:
+                f.write(ln + "\n")
+        os.replace(tmp_p, target_p)
+
+    split_manifest = {
+        "output_dir": abs_out,
+        "val_video_ratio": ratio,
+        "seed": int(seed),
+        "train_list_path": train_txt,
+        "val_list_path": val_txt,
+        "num_train_videos": len(train_vids),
+        "num_val_videos": len(val_vids),
+        "num_train_images": len(train_imgs),
+        "num_val_images": len(val_imgs),
+        "per_source": per_source_split,
+        "train_video_ids": train_vids,
+        "val_video_ids": val_vids,
+    }
+    split_json = os.path.join(abs_out, "bg_split_manifest.json")
+    tmp_j = f"{split_json}.tmp.{os.getpid()}"
+    with open(tmp_j, "w", encoding="utf-8") as f:
+        json.dump(split_manifest, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_j, split_json)
+    return split_manifest
+
+
 def extract_hfr_background_pool(
     video_dirs_spec: str,
     output_dir: str,
@@ -470,6 +570,7 @@ def extract_hfr_background_pool(
     jobs: int = 16,
     resume: bool = False,
     seed: int = 42,
+    val_video_ratio: float = 0.10,
 ) -> dict:
     """
     Extract clean, sharp, diverse high-resolution background photos from one or more HFR video folders.
@@ -613,6 +714,12 @@ def extract_hfr_background_pool(
         else {}
     )
 
+    split_manifest = write_background_train_val_split(
+        output_dir=abs_out,
+        val_video_ratio=val_video_ratio,
+        seed=seed,
+    )
+
     summary = {
         "output_dir": abs_out,
         "video_dirs_spec": video_dirs_spec,
@@ -626,6 +733,16 @@ def extract_hfr_background_pool(
         "decode_error_count": len(decode_errors),
         "decode_errors_sample": decode_errors[:10],
         "sharpness_240x416": sharp_stats,
+        "train_val_split": {
+            "val_video_ratio": split_manifest["val_video_ratio"],
+            "num_train_videos": split_manifest["num_train_videos"],
+            "num_val_videos": split_manifest["num_val_videos"],
+            "num_train_images": split_manifest["num_train_images"],
+            "num_val_images": split_manifest["num_val_images"],
+            "per_source": split_manifest["per_source"],
+            "train_list_path": split_manifest["train_list_path"],
+            "val_list_path": split_manifest["val_list_path"],
+        },
         "config": {
             "frames_per_video": frames_per_video,
             "max_images": max_images,
@@ -638,6 +755,7 @@ def extract_hfr_background_pool(
             "image_format": image_format,
             "jpeg_quality": jpeg_quality,
             "include_all_splits": include_all_splits,
+            "val_video_ratio": val_video_ratio,
             "seed": seed,
         },
         "elapsed_sec": round(time.time() - t0, 2),
@@ -683,6 +801,12 @@ def parse_args():
     p.add_argument("--include_all_splits", action="store_true", help="Disable Inter4K 1..800 train-split guard.")
     p.add_argument("--jobs", type=int, default=16)
     p.add_argument("--resume", action="store_true")
+    p.add_argument(
+        "--val_video_ratio",
+        type=float,
+        default=0.10,
+        help="Fraction of source videos held out into `bg_val_list.txt` (strict source-video isolation; default: 0.10).",
+    )
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -707,6 +831,7 @@ def main():
         jobs=args.jobs,
         resume=args.resume,
         seed=args.seed,
+        val_video_ratio=args.val_video_ratio,
     )
 
 

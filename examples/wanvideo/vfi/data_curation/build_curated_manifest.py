@@ -158,32 +158,46 @@ def select_stratified_subset(
     same_stride_dedup_groups: Optional[set[str] | frozenset[str]] = None,
     target_size_override: Optional[int] = None,
     source_ratios_override: Optional[dict[str, float]] = None,
+    dataset_subratios: Optional[dict[str, float]] = None,
+    include_aliased_stress: bool = False,
 ) -> list[CuratedWindowRecord]:
     """
     Select a stratified high-quality subset according to `PresetSpec`:
-      1) Filter by `allowed_buckets` (excluding zero-quota buckets like `easy` in `anneal_20k`)
-         and `min_blur_ratio` FIRST so ineligible windows cannot crowd out qualified windows
-         from the same source video;
-      2) Filter by `min_sharpness_quantile` within each `source_group`;
+      1) Filter by `allowed_buckets` (excluding zero-quota buckets like `easy` in `anneal_20k`),
+         `min_blur_ratio`, and non-aliased ambiguity tier FIRST so ineligible windows cannot
+         crowd out qualified windows from the same source video;
+      2) Filter by `min_sharpness_quantile` within each `source_group` (or independently within
+         each `source_dataset` for groups configured in `dataset_subratios`, preventing one
+         synthetic generator's sharpness distribution from starving another);
       3) Enforce per-source-group `max_windows_per_video` non-overlapping deduplication ONLY
-         among preset-eligible candidates (by default, `hfr` deduplicates overlaps within the
-         same `sample_stride` so multi-stride HFR windows can coexist up to the per-video cap);
+         among preset-eligible candidates;
       4) Allocate across `source_group` (`openvidhd`, `hfr`, `synthetic`) with automatic fallback;
-      5) Within each `source_group`, allocate across `motion_bucket` taking the top `vfi_quality_score`.
+      5) Within each `source_group` (and optional `source_dataset` sub-quotas), allocate across
+         `motion_bucket` taking the top `vfi_quality_score`.
     """
     target_total = int(target_size_override) if target_size_override is not None else spec.target_size
     if not clean_pool or target_total <= 0:
         return []
 
-    # Step 1: Preset-level bucket & blur eligibility BEFORE per-video overlap deduplication
+    sub_map = {k.strip().lower(): float(v) for k, v in (dataset_subratios or {}).items()}
+
+    # Step 1: Preset-level bucket, blur & ambiguity eligibility BEFORE per-video overlap deduplication
     allowed_buckets = {b for b, ratio in spec.bucket_ratios.items() if ratio > 0.0}
     by_src_raw: dict[str, list[CuratedWindowRecord]] = defaultdict(list)
     for r in clean_pool:
+        if not include_aliased_stress:
+            amb = str((r.extra or {}).get("ambiguity_tier", "")).strip().lower()
+            if amb == "aliased_stress":
+                continue
         if r.blur_ratio >= spec.min_blur_ratio and r.motion_bucket in allowed_buckets:
+            ds_low = (r.source_dataset or "").strip().lower()
+            if ds_low in sub_map and sub_map[ds_low] <= 0.0:
+                continue
             by_src_raw[r.source_group].append(r)
 
-    # Step 2 & 3: Per-source sharpness quantile gate, followed by non-overlapping video cap
+    # Step 2 & 3: Sharpness quantile gate + non-overlapping per-video cap
     filtered_by_src: dict[str, list[CuratedWindowRecord]] = {}
+    filtered_by_src_ds: dict[str, dict[str, list[CuratedWindowRecord]]] = {}
     group_caps = max_windows_per_video_by_group or {}
     same_stride_groups = (
         DEFAULT_SAME_STRIDE_DEDUP_GROUPS
@@ -193,19 +207,45 @@ def select_stratified_subset(
     for sg, recs in by_src_raw.items():
         if not recs:
             continue
-        if spec.min_sharpness_quantile > 0.0 and len(recs) >= 10:
-            q_val = float(np.quantile([x.sharpness for x in recs], spec.min_sharpness_quantile))
-            eligible_sg = [x for x in recs if x.sharpness >= q_val]
-        else:
-            eligible_sg = list(recs)
         sg_cap = max(1, int(group_caps.get(sg, max_windows_per_video)))
-        deduped_sg = _deduplicate_per_source_video(
-            eligible_sg,
-            max_windows_per_video=sg_cap,
-            same_stride_only=(sg in same_stride_groups),
-        )
-        if deduped_sg:
-            filtered_by_src[sg] = deduped_sg
+        ds_groups_in_sg: dict[str, list[CuratedWindowRecord]] = defaultdict(list)
+        for r in recs:
+            ds_groups_in_sg[(r.source_dataset or "").strip().lower()].append(r)
+
+        use_per_ds = bool(sub_map) and any(ds_k in sub_map for ds_k in ds_groups_in_sg.keys())
+        if use_per_ds:
+            ds_filtered: dict[str, list[CuratedWindowRecord]] = {}
+            sg_merged: list[CuratedWindowRecord] = []
+            for ds_k, ds_recs in sorted(ds_groups_in_sg.items()):
+                if spec.min_sharpness_quantile > 0.0 and len(ds_recs) >= 10:
+                    q_val = float(np.quantile([x.sharpness for x in ds_recs], spec.min_sharpness_quantile))
+                    elig = [x for x in ds_recs if x.sharpness >= q_val]
+                else:
+                    elig = list(ds_recs)
+                ded = _deduplicate_per_source_video(
+                    elig,
+                    max_windows_per_video=sg_cap,
+                    same_stride_only=(sg in same_stride_groups),
+                )
+                if ded:
+                    ds_filtered[ds_k] = ded
+                    sg_merged.extend(ded)
+            if sg_merged:
+                filtered_by_src[sg] = sg_merged
+                filtered_by_src_ds[sg] = ds_filtered
+        else:
+            if spec.min_sharpness_quantile > 0.0 and len(recs) >= 10:
+                q_val = float(np.quantile([x.sharpness for x in recs], spec.min_sharpness_quantile))
+                eligible_sg = [x for x in recs if x.sharpness >= q_val]
+            else:
+                eligible_sg = list(recs)
+            deduped_sg = _deduplicate_per_source_video(
+                eligible_sg,
+                max_windows_per_video=sg_cap,
+                same_stride_only=(sg in same_stride_groups),
+            )
+            if deduped_sg:
+                filtered_by_src[sg] = deduped_sg
 
     if not filtered_by_src:
         return []
@@ -220,33 +260,149 @@ def select_stratified_subset(
         priority_order=("hfr", "synthetic", "openvidhd"),
     )
 
+    def _select_by_bucket(pool: list[CuratedWindowRecord], goal: int) -> list[CuratedWindowRecord]:
+        if goal <= 0 or not pool:
+            return []
+        by_bkt: dict[str, list[CuratedWindowRecord]] = defaultdict(list)
+        for r in pool:
+            by_bkt[r.motion_bucket].append(r)
+        for b in by_bkt:
+            by_bkt[b].sort(key=lambda r: (r.vfi_quality_score, r.flow_residual_p95, r.clip_id), reverse=True)
+        bkt_avail = {b: len(by_bkt.get(b, [])) for b in MOTION_BUCKETS}
+        bkt_quotas = _allocate_quotas_with_redistribution(
+            target_total=goal,
+            desired_ratios=spec.bucket_ratios,
+            available_counts=bkt_avail,
+            priority_order=bucket_priority,
+        )
+        out_recs: list[CuratedWindowRecord] = []
+        for b in MOTION_BUCKETS:
+            q = bkt_quotas.get(b, 0)
+            if q > 0:
+                out_recs.extend(by_bkt[b][:q])
+        return out_recs
+
     selected: list[CuratedWindowRecord] = []
     bucket_priority = tuple(b for b in ("hard", "extreme", "medium", "easy") if b in allowed_buckets)
     for sg in ("openvidhd", "hfr", "synthetic"):
         sg_goal = src_quotas.get(sg, 0)
         if sg_goal <= 0:
             continue
-        sg_pool = filtered_by_src.get(sg, [])
-        by_bkt: dict[str, list[CuratedWindowRecord]] = defaultdict(list)
-        for r in sg_pool:
-            by_bkt[r.motion_bucket].append(r)
-        for b in by_bkt:
-            by_bkt[b].sort(key=lambda r: (r.vfi_quality_score, r.flow_residual_p95, r.clip_id), reverse=True)
-
-        bkt_avail = {b: len(by_bkt.get(b, [])) for b in MOTION_BUCKETS}
-        bkt_quotas = _allocate_quotas_with_redistribution(
-            target_total=sg_goal,
-            desired_ratios=spec.bucket_ratios,
-            available_counts=bkt_avail,
-            priority_order=bucket_priority,
-        )
-        for b in MOTION_BUCKETS:
-            q = bkt_quotas.get(b, 0)
-            if q > 0:
-                selected.extend(by_bkt[b][:q])
+        if sg in filtered_by_src_ds:
+            ds_map = filtered_by_src_ds[sg]
+            ds_keys = tuple(sorted(ds_map.keys()))
+            ds_avail = {k: len(ds_map[k]) for k in ds_keys}
+            ds_desired = {k: max(0.0, sub_map.get(k, 0.0)) for k in ds_keys}
+            ds_quotas = _allocate_quotas_with_redistribution(
+                target_total=sg_goal,
+                desired_ratios=ds_desired,
+                available_counts=ds_avail,
+                priority_order=ds_keys,
+            )
+            for ds_k in ds_keys:
+                selected.extend(_select_by_bucket(ds_map[ds_k], ds_quotas.get(ds_k, 0)))
+        else:
+            selected.extend(_select_by_bucket(filtered_by_src.get(sg, []), sg_goal))
 
     selected.sort(key=lambda r: r.clip_id)
     return selected
+
+
+def build_bucket_matched_ablation_suite(
+    clean_pool: list[CuratedWindowRecord],
+    output_dir: str,
+    total_size: int = 100_000,
+    synth_ratio: float = 0.05,
+    max_windows_per_video: int = 2,
+    max_windows_per_video_hfr: int = 8,
+    same_stride_dedup_groups: Optional[set[str] | frozenset[str]] = None,
+) -> dict[str, dict]:
+    """
+    Build the 4-arm equal-budget controlled ablation manifests inside an isolated directory:
+      - `A_real100`        : fixed `R_95%` real core + `5%` bucket-matched extra real windows
+      - `B_real95_2d5`     : fixed `R_95%` real core + `5%` bucket-matched `synth_parallax`
+      - `C_real95_b3d5`    : fixed `R_95%` real core + `5%` bucket-matched `synth_blender3d`
+      - `D_real95_mix5`    : fixed `R_95%` real core + `2.5%` `synth_parallax` + `2.5%` `synth_blender3d`
+    Guarantees identical 95% real samples and matched motion-bucket ratios across all 4 arms.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    main_spec = PRESET_SPECS["main_100k"]
+    group_caps = {"openvidhd": max(1, max_windows_per_video), "hfr": max(1, max_windows_per_video_hfr)}
+    real_pool = [r for r in clean_pool if r.source_group in ("openvidhd", "hfr")]
+    synth_2d5_pool = [
+        r for r in clean_pool
+        if (r.source_dataset or "").strip().lower() == "synth_parallax"
+        and str((r.extra or {}).get("ambiguity_tier", "")).strip().lower() != "aliased_stress"
+    ]
+    synth_b3d_pool = [
+        r for r in clean_pool
+        if (r.source_dataset or "").strip().lower() == "synth_blender3d"
+        and str((r.extra or {}).get("ambiguity_tier", "")).strip().lower() != "aliased_stress"
+    ]
+
+    delta_n = max(1, int(round(total_size * float(synth_ratio))))
+    core_n = max(1, int(total_size) - delta_n)
+
+    real_core = select_stratified_subset(
+        real_pool,
+        main_spec,
+        max_windows_per_video=max_windows_per_video,
+        max_windows_per_video_by_group=group_caps,
+        same_stride_dedup_groups=same_stride_dedup_groups,
+        target_size_override=core_n,
+        source_ratios_override={"openvidhd": 0.80 / 0.95, "hfr": 0.15 / 0.95, "synthetic": 0.0},
+    )
+    core_ids = {r.clip_id for r in real_core}
+    extra_real_pool = [r for r in real_pool if r.clip_id not in core_ids]
+
+    def _pick_delta(pool: list[CuratedWindowRecord], n: int, ds_sub: Optional[dict[str, float]] = None) -> list[CuratedWindowRecord]:
+        if not pool or n <= 0:
+            return []
+        return select_stratified_subset(
+            pool,
+            main_spec,
+            max_windows_per_video=max_windows_per_video,
+            max_windows_per_video_by_group=group_caps,
+            same_stride_dedup_groups=same_stride_dedup_groups,
+            target_size_override=n,
+            source_ratios_override={"openvidhd": 0.80 / 0.95, "hfr": 0.15 / 0.95, "synthetic": 1.0} if not ds_sub else {"openvidhd": 0.0, "hfr": 0.0, "synthetic": 1.0},
+            dataset_subratios=ds_sub,
+        )
+
+    delta_real = select_stratified_subset(
+        extra_real_pool,
+        main_spec,
+        max_windows_per_video=max_windows_per_video,
+        max_windows_per_video_by_group=group_caps,
+        same_stride_dedup_groups=same_stride_dedup_groups,
+        target_size_override=delta_n,
+        source_ratios_override={"openvidhd": 0.80 / 0.95, "hfr": 0.15 / 0.95, "synthetic": 0.0},
+    )
+    delta_2d5 = _pick_delta(synth_2d5_pool, delta_n, ds_sub={"synth_parallax": 1.0})
+    delta_b3d = _pick_delta(synth_b3d_pool, delta_n, ds_sub={"synth_blender3d": 1.0})
+    delta_mix = _pick_delta(
+        synth_2d5_pool + synth_b3d_pool,
+        delta_n,
+        ds_sub={"synth_parallax": 0.5, "synth_blender3d": 0.5},
+    )
+
+    arms = {
+        "A_real100": sorted(real_core + delta_real, key=lambda r: r.clip_id),
+        "B_real95_2d5": sorted(real_core + delta_2d5, key=lambda r: r.clip_id),
+        "C_real95_b3d5": sorted(real_core + delta_b3d, key=lambda r: r.clip_id),
+        "D_real95_mix5": sorted(real_core + delta_mix, key=lambda r: r.clip_id),
+    }
+
+    suite_audits: dict[str, dict] = {}
+    for arm_name, arm_recs in arms.items():
+        if not arm_recs:
+            continue
+        p_arm = os.path.join(output_dir, f"curated_{arm_name}.jsonl")
+        save_window_records_jsonl(arm_recs, p_arm)
+        rep = summarize_corpus_quality(arm_recs, arm_name)
+        rep["manifest_path"] = p_arm
+        suite_audits[arm_name] = rep
+    return suite_audits
 
 
 def subsample_nested_half(
@@ -411,7 +567,7 @@ def _render_markdown_summary(audits: dict[str, dict]) -> str:
         }
     )
     if all_datasets:
-        lines.append("## Per-`source_dataset` Selected Window Counts")
+        lines.append("## Per-`source_dataset` Selected Window Counts & Actual Training Exposure Ratios")
         lines.append("")
         header = "| Split / Preset | Total | " + " | ".join(f"`{d}`" for d in all_datasets) + " |"
         sep = "| :--- | ---: | " + " | ".join("---:" for _ in all_datasets) + " |"
@@ -420,8 +576,9 @@ def _render_markdown_summary(audits: dict[str, dict]) -> str:
         for name, rep in audits.items():
             if rep.get("num_windows", 0) == 0:
                 continue
+            tot_w = max(int(rep["num_windows"]), 1)
             ds_counts = rep.get("source_dataset_counts") or {}
-            cols = " | ".join(f"{int(ds_counts.get(d, 0)):,}" for d in all_datasets)
+            cols = " | ".join(f"{int(ds_counts.get(d, 0)):,} ({int(ds_counts.get(d, 0)) / tot_w * 100:.2f}%)" for d in all_datasets)
             lines.append(f"| `{name}` | {rep['num_windows']:,} | {cols} |")
         lines.append("")
     return "\n".join(lines)
@@ -429,14 +586,35 @@ def _render_markdown_summary(audits: dict[str, dict]) -> str:
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Build stratified VFI training manifests (`ablation_50k`, `main_100k`, `anneal_20k`, or custom Pilot)."
+        description="Build stratified VFI training manifests (`ablation_50k`, `main_100k`, `anneal_20k`, `synth_ablation_4arm`, or custom Pilot)."
     )
     p.add_argument("--score_jsonl", type=str, required=True, help="Comma-separated path(s) to `window_scores.jsonl`.")
     p.add_argument("--output_dir", type=str, required=True)
-    p.add_argument("--preset", choices=["ablation_50k", "main_100k", "anneal_20k", "all", "custom"], default="all")
+    p.add_argument(
+        "--preset",
+        choices=["ablation_50k", "main_100k", "anneal_20k", "all", "custom", "synth_ablation_4arm"],
+        default="all",
+    )
     p.add_argument("--target_size", type=int, default=None, help="Override target window count (e.g. `--target_size 2000` for Pilot).")
     p.add_argument("--bucket_ratios", type=str, default=None, help="Optional custom `easy,medium,hard,extreme` ratios, e.g. `0.1,0.3,0.4,0.2`.")
     p.add_argument("--source_ratios", type=str, default=None, help="Optional custom source group ratios, e.g. `openvidhd=0.80,hfr=0.15,synthetic=0.05`.")
+    p.add_argument(
+        "--dataset_subratios",
+        type=str,
+        default=None,
+        help="Optional per-`source_dataset` internal sub-quotas within a group, e.g. `synth_parallax=0.5,synth_blender3d=0.5`.",
+    )
+    p.add_argument(
+        "--synth_ablation_ratio",
+        type=float,
+        default=0.05,
+        help="Synthetic fraction for `--preset synth_ablation_4arm` (default: 0.05 -> 95% fixed real core + 5% delta).",
+    )
+    p.add_argument(
+        "--include_aliased_stress",
+        action="store_true",
+        help="Include `ambiguity_tier=aliased_stress` synthetic samples (excluded from main training by default).",
+    )
     p.add_argument("--max_windows_per_video", type=int, default=2, help="Default max non-overlapping windows per source video (used for OpenVidHD).")
     p.add_argument(
         "--max_windows_per_video_hfr",
@@ -506,6 +684,7 @@ def main():
         print(f"[Manifest Builder] Deduplicated {exact_dup_cids} exact duplicate `clip_id` entries across input JSONLs.")
 
     source_ratios_override = _parse_source_ratios_arg(args.source_ratios)
+    dataset_subratios = _parse_source_ratios_arg(args.dataset_subratios)
     group_caps = {
         "openvidhd": max(1, int(args.max_windows_per_video)),
         "hfr": max(1, int(args.max_windows_per_video_hfr)) if args.max_windows_per_video_hfr else max(1, int(args.max_windows_per_video)),
@@ -560,6 +739,8 @@ def main():
             same_stride_dedup_groups=same_stride_groups,
             target_size_override=main_target,
             source_ratios_override=source_ratios_override,
+            dataset_subratios=dataset_subratios,
+            include_aliased_stress=args.include_aliased_stress,
         )
         if args.preset in ("all", "main_100k"):
             p_main = os.path.join(args.output_dir, "curated_main_100k.jsonl")
@@ -587,6 +768,8 @@ def main():
             same_stride_dedup_groups=same_stride_groups,
             target_size_override=ann_target,
             source_ratios_override=source_ratios_override,
+            dataset_subratios=dataset_subratios,
+            include_aliased_stress=args.include_aliased_stress,
         )
         p_ann = os.path.join(args.output_dir, "curated_anneal_20k.jsonl")
         save_window_records_jsonl(ann_recs, p_ann)
@@ -617,11 +800,28 @@ def main():
             max_windows_per_video_by_group=group_caps,
             same_stride_dedup_groups=same_stride_groups,
             source_ratios_override=source_ratios_override,
+            dataset_subratios=dataset_subratios,
+            include_aliased_stress=args.include_aliased_stress,
         )
         p_cust = os.path.join(args.output_dir, f"curated_{custom_spec.name}.jsonl")
         save_window_records_jsonl(c_recs, p_cust)
         exported_files[custom_spec.name] = p_cust
         audits[custom_spec.name] = summarize_corpus_quality(c_recs, custom_spec.name)
+
+    if args.preset == "synth_ablation_4arm":
+        ab_total = int(args.target_size) if args.target_size else PRESET_SPECS["main_100k"].target_size
+        suite_audits = build_bucket_matched_ablation_suite(
+            clean_pool=clean_pool,
+            output_dir=args.output_dir,
+            total_size=ab_total,
+            synth_ratio=float(args.synth_ablation_ratio),
+            max_windows_per_video=args.max_windows_per_video,
+            max_windows_per_video_hfr=args.max_windows_per_video_hfr,
+            same_stride_dedup_groups=same_stride_groups,
+        )
+        for arm_name, rep in suite_audits.items():
+            exported_files[arm_name] = rep["manifest_path"]
+            audits[arm_name] = rep
 
     if args.export_random_baseline:
         ref_size = args.target_size or next((audits[k]["num_windows"] for k in exported_files if k in audits), 2000)
