@@ -82,6 +82,7 @@ from examples.wanvideo.vfi.data_curation.extract_hfr_backgrounds import (
     write_background_train_val_split,
 )
 from examples.wanvideo.vfi.data_curation.prep_gso_assets import (
+    _compute_2d_rgb_grid_std_255,
     build_asset_catalog,
     discover_3d_assets,
 )
@@ -2504,6 +2505,13 @@ def test_phase0_1_splits_gso_audit_scorer_and_fingerprint_guards():
         assert {a["asset_id"] for a in cat["train_assets"]}.isdisjoint({a["asset_id"] for a in cat["val_assets"]})
         assert cat["hdri"]["total"] == 4
         assert {h["hdri_id"] for h in cat["hdri"]["train"]}.isdisjoint({h["hdri_id"] for h in cat["hdri"]["val"]})
+
+        # Regression guard: 1024x1024 UV atlas with solid white border (col x=0) & textured interior MUST NOT alias to std=0
+        atlas_1024 = np.ones((1024, 1024, 4), dtype=np.float32)
+        atlas_1024[128:896, 128:896, :3] = rng.uniform(0.05, 0.95, size=(768, 768, 3)).astype(np.float32)
+        assert _compute_2d_rgb_grid_std_255(atlas_1024.ravel(), h=1024, w=1024, ch=4) > 20.0
+        flat_1024 = np.full((1024, 1024, 4), 0.5, dtype=np.float32)
+        assert _compute_2d_rgb_grid_std_255(flat_1024.ravel(), h=1024, w=1024, ch=4) < 0.1
 
         # 3. Track 1 2.5D upgrades: 8 shape families, Nyquist cap, articulation, unified post-encode MP4 scoring & fingerprint guard
         assert len(SPRITE_SHAPE_FAMILIES) == 8

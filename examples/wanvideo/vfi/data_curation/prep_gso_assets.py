@@ -274,6 +274,25 @@ def _audit_single_asset_python(
     return res
 
 
+def _compute_2d_rgb_grid_std_255(buf_flat, h: int, w: int, ch: int = 4) -> float:
+    """
+    Compute 2D strided RGB standard deviation (scaled to 0..255) from a flat `[0, 1]` float image buffer.
+    Uses explicit 2D `[::step_y, ::step_x, :3]` sampling to avoid power-of-two 1D stride aliasing
+    (e.g., `stride=4096` on `1024x1024` RGBA hitting only column `x=0` UV atlas border padding!).
+    """
+    import numpy as np
+
+    arr = np.asarray(buf_flat, dtype=np.float32)
+    if arr.size < h * w * max(ch, 1) or h <= 0 or w <= 0:
+        return 0.0
+    grid = arr[: h * w * ch].reshape(h, w, ch)
+    step_y = max(1, h // 64)
+    step_x = max(1, w // 64)
+    c_use = min(3, ch)
+    sample = grid[::step_y, ::step_x, :c_use]
+    return float(sample.std()) * 255.0
+
+
 def _audit_assets_inside_blender(
     discovered: list[dict],
     min_verts: int = 50,
@@ -286,6 +305,7 @@ def _audit_assets_inside_blender(
     """
     import bpy
     import mathutils
+    import numpy as np
 
     def _clear_scene():
         bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -376,7 +396,7 @@ def _audit_assets_inside_blender(
 
         if img_loaded is None and tex_path and os.path.isfile(tex_path):
             try:
-                img_loaded = bpy.data.images.load(tex_path, check_existing=True)
+                img_loaded = bpy.data.images.load(tex_path, check_existing=False)
             except Exception as e:
                 rec["reject_reason"] = f"texture_load_error:{e}"
                 results.append(rec)
@@ -387,17 +407,18 @@ def _audit_assets_inside_blender(
             results.append(rec)
             continue
 
-        # Check non-degenerate texture variance (fast stride sample across pixel buffer)
-        px = img_loaded.pixels[:]
-        if not px:
+        # Check non-degenerate texture variance via fast C-level foreach_get + 2D grid sampling
+        # (avoids 1D stride=4096 row-aliasing onto UV gutter col x=0 on 1024x1024 RGBA textures!)
+        w_img, h_img = int(img_loaded.size[0]), int(img_loaded.size[1])
+        ch_img = int(getattr(img_loaded, "channels", 4)) or 4
+        n_floats = w_img * h_img * ch_img
+        if n_floats <= 0 or len(img_loaded.pixels) < n_floats:
             rec["reject_reason"] = "empty_texture_pixels"
             results.append(rec)
             continue
-        stride = max(4, (len(px) // 4096) * 4)
-        sample_vals = [px[i] for i in range(0, len(px), stride)]
-        mean_v = sum(sample_vals) / max(len(sample_vals), 1)
-        var_v = sum((v - mean_v) ** 2 for v in sample_vals) / max(len(sample_vals), 1)
-        tex_std = math.sqrt(max(var_v, 0.0)) * 255.0
+        buf = np.empty(n_floats, dtype=np.float32)
+        img_loaded.pixels.foreach_get(buf)
+        tex_std = _compute_2d_rgb_grid_std_255(buf, h=h_img, w=w_img, ch=ch_img)
         if tex_std < 1.5:
             rec["reject_reason"] = f"flat_texture(std={tex_std:.2f})"
             results.append(rec)
@@ -611,9 +632,10 @@ def build_asset_catalog(
     }
 
     _atomic_write_json(output_catalog, catalog)
+    rej_str = f" | rejects={dict(sorted(reject_counts.items()))}" if failed else ""
     print(
         f"[Asset Catalog] Audited {len(discovered)} assets -> passed={len(passed)} "
-        f"(train={len(train_assets)}, val={len(val_assets)}), failed={len(failed)}, "
+        f"(train={len(train_assets)}, val={len(val_assets)}), failed={len(failed)}{rej_str}, "
         f"mean_import={mean_import_ms:.2f}ms | HDRIs={hdri_info['total']} "
         f"(train={len(hdri_info['train'])}, val={len(hdri_info['val'])}) -> `{output_catalog}`",
         flush=True,
