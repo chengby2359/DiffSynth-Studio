@@ -38,11 +38,13 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Optional
+import zlib
 
 BLENDER_WORKER_VERSION = "v1_cycles_cuda_6tpl"
 
@@ -373,17 +375,20 @@ def _rk4_double_pendulum(
 
 def _blender_vector_pass_to_cv_flow(vec_rgba: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
     """
-    Convert Blender Cycles 4-channel Vector Pass `(H, W, 4)` (stored in top-down image array order
-    after EXR/pixel vertical flip, with Blender pixel displacement values) into standard OpenCV
-    top-left optical flow `(dx_right, dy_down)` in pixels:
-      - Cycles channels: `(R, G) = P_prev - P_cur`, `(B, A) = P_next - P_cur` in bottom-left coords;
-      - In Blender's bottom-left pixel coordinates, `+X` is rightward and `+Y` is upward; however
-        Cycles stores `R = x_cur - x_prev` (so `x_prev - x_cur = -R`), `G = y_cur - y_prev`,
-        `B = x_next - x_cur`, `A = y_next - y_cur` — Wait: exact sign is verified empirically by
-        `--mode flow_calib` on the target Blender 4.2 binary before trusting any exported flow!
-    Here we implement the standard Cycles convention verified by `flow_calib`:
-      - `fwd_cv = (B, -A)` (`t -> t+1`: `+X` right, `+Y` down)
-      - `bwd_cv = (-R, G)` (`t -> t-1`: `+X` right, `+Y` down)
+    Convert Blender Cycles 4-channel Vector Pass `(H, W, 4)` (in top-down image row order, with
+    raw Cycles channels `(X, Y, Z, W)` / `(R, G, B, A)`) into standard OpenCV top-left optical
+    flow `(dx_right, dy_down)` in pixels.
+
+    Verified empirically on Blender 4.2.23 LTS via `--mode flow_calib`:
+      - Cycles writes `(X/R, Y/G) = P_prev_bl - P_cur_bl` and `(Z/B, W/A) = P_cur_bl - P_next_bl`
+        in Blender's bottom-left pixel coordinates (`+X` right, `+Y` up):
+        - `R = x_prev - x_cur = -dx_fwd`
+        - `G = y_prev_bl - y_cur_bl = -(y_prev_cv - y_cur_cv) = +dy_fwd`
+        - `B = x_cur - x_next = -dx_fwd`
+        - `A = y_cur_bl - y_next_bl = +(y_next_cv - y_cur_cv) = +dy_fwd`
+      - Converting to OpenCV top-down `(dx_right, dy_down)`:
+        - `flow_fwd (t -> t+1) = (-B, +A)`
+        - `flow_bwd (t -> t-1) = (+R, -G)`
     """
     import numpy as np
 
@@ -391,9 +396,197 @@ def _blender_vector_pass_to_cv_flow(vec_rgba: "np.ndarray") -> tuple["np.ndarray
     g = vec_rgba[..., 1].astype(np.float32)
     b = vec_rgba[..., 2].astype(np.float32)
     a = vec_rgba[..., 3].astype(np.float32)
-    flow_fwd = np.stack([b, -a], axis=-1)
-    flow_bwd = np.stack([-r, g], axis=-1)
+    flow_fwd = np.stack([-b, a], axis=-1)
+    flow_bwd = np.stack([r, -g], axis=-1)
     return flow_fwd, flow_bwd
+
+
+def _exr_undo_zip_predictor(raw_bytes: bytes) -> bytes:
+    """Undo OpenEXR ZIP/ZIPS byte-interleaving + horizontal delta predictor."""
+    import numpy as np
+
+    src = np.frombuffer(raw_bytes, dtype=np.uint8)
+    n = src.size
+    if n == 0:
+        return b""
+    delta = src.astype(np.int32)
+    if n > 1:
+        delta[1:] -= 128
+    pred = np.cumsum(delta, dtype=np.int32).astype(np.uint8)
+    half = (n + 1) // 2
+    out = np.empty(n, dtype=np.uint8)
+    out[0::2] = pred[:half]
+    out[1::2] = pred[half:]
+    return out.tobytes()
+
+
+def _read_multilayer_exr_channels(exr_path: str) -> dict[str, "np.ndarray"]:
+    """
+    Zero-dependency pure-Python + NumPy scanline OpenEXR reader for Blender `OPEN_EXR_MULTILAYER`
+    outputs (`exr_codec='NONE'` uncompressed, plus `ZIPS`/`ZIP` fallback; single-part & multi-part).
+    Avoids Blender 4.2 Compositor `Vector -> Color` 3-channel truncation (which clobbers the 4th
+    Vector channel `W` to `1.0`) and is ~100x faster than `bpy.data.images.load().pixels[:]`.
+    Returns `{channel_name: float32_array(H, W)}` in standard OpenEXR top-down row order.
+    """
+    import numpy as np
+
+    with open(exr_path, "rb") as f:
+        buf = f.read()
+
+    if len(buf) < 8 or buf[:4] != b"\x76\x2f\x31\x01":
+        raise ValueError(f"Not a valid OpenEXR file: `{exr_path}`")
+
+    ver_flags = struct.unpack_from("<I", buf, 4)[0]
+    if ver_flags & 0x200:
+        raise ValueError(f"Tiled OpenEXR is not supported by fast scanline reader: `{exr_path}`")
+    is_multipart = bool(ver_flags & 0x1000)
+
+    def _read_cstr(pos: int) -> tuple[str, int]:
+        end = buf.index(b"\x00", pos)
+        return buf[pos:end].decode("latin1"), end + 1
+
+    def _parse_header(pos: int) -> tuple[dict, int]:
+        attrs: dict = {}
+        while pos < len(buf) and buf[pos] != 0:
+            name, pos = _read_cstr(pos)
+            atype, pos = _read_cstr(pos)
+            asize = struct.unpack_from("<i", buf, pos)[0]
+            pos += 4
+            aval = buf[pos : pos + asize]
+            pos += asize
+            attrs[name] = (atype, aval)
+        pos += 1  # consume terminating null byte
+        return attrs, pos
+
+    pos = 8
+    headers: list[dict] = []
+    if is_multipart:
+        while pos < len(buf) and buf[pos] != 0:
+            h_attrs, pos = _parse_header(pos)
+            headers.append(h_attrs)
+        pos += 1  # consume end-of-headers null byte
+    else:
+        h_attrs, pos = _parse_header(pos)
+        headers.append(h_attrs)
+
+    part_infos: list[dict] = []
+    for h_attrs in headers:
+        if "channels" not in h_attrs or "dataWindow" not in h_attrs:
+            continue
+        ch_raw = h_attrs["channels"][1]
+        channels_spec: list[tuple[str, int]] = []
+        cp = 0
+        while cp < len(ch_raw) and ch_raw[cp] != 0:
+            cend = ch_raw.index(b"\x00", cp)
+            cname = ch_raw[cp:cend].decode("latin1")
+            cp = cend + 1
+            ptype = struct.unpack_from("<i", ch_raw, cp)[0]
+            cp += 16  # pixel_type(4) + pLinear(1) + reserved(3) + xSampling(4) + ySampling(4)
+            channels_spec.append((cname, ptype))
+
+        xmin, ymin, xmax, ymax = struct.unpack_from("<iiii", h_attrs["dataWindow"][1], 0)
+        w = xmax - xmin + 1
+        h = ymax - ymin + 1
+        comp = h_attrs["compression"][1][0] if "compression" in h_attrs else 0
+        if comp not in (0, 2, 3):
+            raise ValueError(f"Unsupported OpenEXR compression={comp} in `{exr_path}` (set exr_codec='NONE').")
+        lines_per_block = 16 if comp == 3 else 1
+        n_chunks = (h + lines_per_block - 1) // lines_per_block
+        offsets = struct.unpack_from(f"<{n_chunks}Q", buf, pos)
+        pos += 8 * n_chunks
+        part_infos.append(
+            {
+                "channels": channels_spec,
+                "w": w,
+                "h": h,
+                "ymin": ymin,
+                "comp": comp,
+                "lines_per_block": lines_per_block,
+                "offsets": offsets,
+            }
+        )
+
+    dtype_map = {0: (np.uint32, 4), 1: (np.float16, 2), 2: (np.float32, 4)}
+    out: dict[str, np.ndarray] = {}
+    for pinfo in part_infos:
+        w, h, ymin, comp = pinfo["w"], pinfo["h"], pinfo["ymin"], pinfo["comp"]
+        ch_spec = pinfo["channels"]
+        lpb = pinfo["lines_per_block"]
+        for cname, _ in ch_spec:
+            out[cname] = np.empty((h, w), dtype=np.float32)
+
+        for off in pinfo["offsets"]:
+            cpos = off + (4 if is_multipart else 0)
+            y_coord, packed_sz = struct.unpack_from("<ii", buf, cpos)
+            cpos += 8
+            payload = buf[cpos : cpos + packed_sz]
+            row0 = y_coord - ymin
+            n_lines = min(lpb, h - row0)
+            if comp == 0:
+                raw_chunk = payload
+            else:
+                expected_sz = n_lines * w * sum(dtype_map[pt][1] for _, pt in ch_spec)
+                if len(payload) == expected_sz:
+                    raw_chunk = payload
+                else:
+                    raw_chunk = _exr_undo_zip_predictor(zlib.decompress(payload))
+
+            rc = 0
+            for dy in range(n_lines):
+                r_idx = row0 + dy
+                for cname, ptype in ch_spec:
+                    dt, bpp = dtype_map[ptype]
+                    nbytes = w * bpp
+                    arr = np.frombuffer(raw_chunk, dtype=dt, count=w, offset=rc)
+                    out[cname][r_idx] = arr.astype(np.float32, copy=False)
+                    rc += nbytes
+    return out
+
+
+def _extract_aux_passes_from_exr_dict(
+    ch_map: dict[str, "np.ndarray"],
+    want_flow: bool,
+) -> tuple["np.ndarray", "np.ndarray", Optional["np.ndarray"]]:
+    """
+    Locate `IndexOB`, `Depth`, and optional 4-channel `Vector` `(X, Y, Z, W)` passes from
+    Blender `OPEN_EXR_MULTILAYER` channel dictionary regardless of ViewLayer name.
+    """
+    import numpy as np
+
+    keys = sorted(ch_map.keys())
+
+    def _find_scalar(pass_tokens: tuple[str, ...]) -> Optional[np.ndarray]:
+        for tok in pass_tokens:
+            for k in keys:
+                if k == tok or k.endswith(f".{tok}") or f".{tok}." in k:
+                    return ch_map[k]
+        return None
+
+    idx_arr = _find_scalar(("IndexOB.X", "IndexOB.V", "IndexOB.R", "IndexOB"))
+    dep_arr = _find_scalar(("Depth.Z", "Depth.X", "Depth.V", "Depth.R", "Depth"))
+    if idx_arr is None or dep_arr is None:
+        raise RuntimeError(f"Missing IndexOB/Depth passes in MultiLayer EXR; available channels: {keys}")
+
+    vec_rgba = None
+    if want_flow:
+        comp_aliases = (
+            ("X", "R"),
+            ("Y", "G"),
+            ("Z", "B"),
+            ("W", "A"),
+        )
+        comps: list[Optional[np.ndarray]] = [None, None, None, None]
+        for ci, aliases in enumerate(comp_aliases):
+            for k in keys:
+                parts = k.split(".")
+                if len(parts) >= 2 and parts[-2] == "Vector" and parts[-1] in aliases:
+                    comps[ci] = ch_map[k]
+                    break
+        if any(c is None for c in comps):
+            raise RuntimeError(f"Missing one or more Vector.(X,Y,Z,W) channels in MultiLayer EXR; available channels: {keys}")
+        vec_rgba = np.stack(comps, axis=-1)  # type: ignore[arg-type]
+
+    return idx_arr, dep_arr, vec_rgba
 
 
 def _encode_rgb_frames_to_mp4(
@@ -2061,24 +2254,19 @@ def _render_aux_geometry_passes(
     want_flow = export_flow_mode in ("adjacent", "vfi_4x")
     vl.use_pass_vector = bool(want_flow)
 
-    # Wire Blender Compositor to dump 32-bit float OpenEXR passes cleanly
-    scene.use_nodes = True
-    nt = scene.node_tree
-    nt.nodes.clear()
-    rl = nt.nodes.new("CompositorNodeRLayers")
-    out_node = nt.nodes.new("CompositorNodeOutputFile")
-    out_node.base_path = tmp_dir
-    out_node.format.file_format = "OPEN_EXR"
-    out_node.format.color_depth = "32"
-    out_node.file_slots.clear()
+    # Render Pass 2 directly to uncompressed 32-bit `OPEN_EXR_MULTILAYER` (bypasses Compositor
+    # `Vector -> Color` 3-channel truncation so all 4 Vector.(X,Y,Z,W) channels stay intact!).
+    prev_use_nodes = bool(scene.use_nodes)
+    prev_use_comp = bool(scene.render.use_compositing)
+    prev_fmt = str(scene.render.image_settings.file_format)
+    prev_depth = str(scene.render.image_settings.color_depth)
+    prev_codec = str(scene.render.image_settings.exr_codec)
 
-    out_node.file_slots.new("idx_")
-    out_node.file_slots.new("depth_")
-    nt.links.new(rl.outputs["IndexOB"], out_node.inputs[0])
-    nt.links.new(rl.outputs["Depth"], out_node.inputs[1])
-    if want_flow:
-        out_node.file_slots.new("vec_")
-        nt.links.new(rl.outputs["Vector"], out_node.inputs[2])
+    scene.use_nodes = False
+    scene.render.use_compositing = False
+    scene.render.image_settings.file_format = "OPEN_EXR_MULTILAYER"
+    scene.render.image_settings.color_depth = "32"
+    scene.render.image_settings.exr_codec = "NONE"
 
     h = int(scene.render.resolution_y)
     w = int(scene.render.resolution_x)
@@ -2087,38 +2275,35 @@ def _render_aux_geometry_passes(
     flows_fwd = np.zeros((max(0, num_frames - 1), h, w, 2), dtype=np.float16) if want_flow else None
     flows_bwd = np.zeros((max(0, num_frames - 1), h, w, 2), dtype=np.float16) if want_flow else None
 
-    for f in range(1, num_frames + 1):
-        scene.frame_set(f)
-        scene.render.filepath = os.path.join(tmp_dir, f"aux_dummy_{f:04d}.png")
-        bpy.ops.render.render(write_still=False)
-
-        idx_exr = os.path.join(tmp_dir, f"idx_{f:04d}.exr")
-        dep_exr = os.path.join(tmp_dir, f"depth_{f:04d}.exr")
-        vec_exr = os.path.join(tmp_dir, f"vec_{f:04d}.exr")
-
-        for fp_exr, kind in ((idx_exr, "idx"), (dep_exr, "dep"), (vec_exr, "vec")):
-            if not os.path.isfile(fp_exr):
-                continue
-            im = bpy.data.images.load(fp_exr, check_existing=False)
+    try:
+        for f in range(1, num_frames + 1):
+            scene.frame_set(f)
+            exr_path = os.path.join(tmp_dir, f"aux_ml_{f:04d}.exr")
+            scene.render.filepath = exr_path
+            bpy.ops.render.render(write_still=True)
             try:
-                arr = np.asarray(im.pixels[:], dtype=np.float32).reshape(h, w, 4)[::-1]
-                if kind == "idx":
-                    inst_masks[f - 1] = np.clip(np.rint(arr[:, :, 0]), 0.0, 255.0).astype(np.uint8)
-                elif kind == "dep":
-                    d = np.where(arr[:, :, 0] > 1e5, 0.0, arr[:, :, 0])
-                    depths[f - 1] = np.clip(d, 0.0, 65000.0).astype(np.float16)
-                elif kind == "vec" and want_flow:
-                    fl_f, fl_b = _blender_vector_pass_to_cv_flow(arr)
+                ch_map = _read_multilayer_exr_channels(exr_path)
+                idx_arr, dep_arr, vec_rgba = _extract_aux_passes_from_exr_dict(ch_map, want_flow=want_flow)
+                inst_masks[f - 1] = np.clip(np.rint(idx_arr), 0.0, 255.0).astype(np.uint8)
+                d = np.where(dep_arr > 1e5, 0.0, dep_arr)
+                depths[f - 1] = np.clip(d, 0.0, 65000.0).astype(np.float16)
+                if want_flow and vec_rgba is not None:
+                    fl_f, fl_b = _blender_vector_pass_to_cv_flow(vec_rgba)
                     if f < num_frames and flows_fwd is not None:
                         flows_fwd[f - 1] = fl_f.astype(np.float16)
                     if f > 1 and flows_bwd is not None:
                         flows_bwd[f - 2] = fl_b.astype(np.float16)
             finally:
-                bpy.data.images.remove(im)
                 try:
-                    os.remove(fp_exr)
+                    os.remove(exr_path)
                 except OSError:
                     pass
+    finally:
+        scene.use_nodes = prev_use_nodes
+        scene.render.use_compositing = prev_use_comp
+        scene.render.image_settings.file_format = prev_fmt
+        scene.render.image_settings.color_depth = prev_depth
+        scene.render.image_settings.exr_codec = prev_codec
 
     # Compute geometric visibility, occlusion & disocclusion statistics from instance masks + flow consistency
     aux_payload: dict = {"instance_mask": inst_masks, "depth": depths}
@@ -2250,7 +2435,20 @@ def run_flow_calibration_test(output_dir: str, tmp_root: str) -> dict:
         expected_dx, expected_dy = 20.0, 10.0
         err_fwd = math.hypot(mean_fwd_dx - expected_dx, mean_fwd_dy - expected_dy)
         err_bwd = math.hypot(mean_bwd_dx + expected_dx, mean_bwd_dy + expected_dy)
-        passed = (err_fwd < 0.5) and (err_bwd < 0.5)
+
+        # Photometric backward-warp consistency check (simultaneously verifies flow signs + top-down row alignment!)
+        h_c, w_c = mask1.shape
+        yy, xx = np.meshgrid(np.arange(h_c, dtype=np.float32), np.arange(w_c, dtype=np.float32), indexing="ij")
+        tx = np.clip(np.rint(xx + fwd[..., 0]).astype(np.int32), 0, w_c - 1)
+        ty = np.clip(np.rint(yy + fwd[..., 1]).astype(np.int32), 0, h_c - 1)
+        warped_rgb = rgb[2][ty, tx].astype(np.float32)
+        cur_rgb = rgb[1].astype(np.float32)
+        nxt_rgb = rgb[2].astype(np.float32)
+        warp_mae = float(np.abs(warped_rgb[mask1] - cur_rgb[mask1]).mean())
+        unwarped_mae = float(np.abs(nxt_rgb[mask1] - cur_rgb[mask1]).mean())
+        warp_ok = (warp_mae < 10.0) and (warp_mae < unwarped_mae * 0.35)
+
+        passed = (err_fwd < 0.5) and (err_bwd < 0.5) and warp_ok
         report = {
             "passed": bool(passed),
             "expected_fwd_px": [expected_dx, expected_dy],
@@ -2258,11 +2456,19 @@ def run_flow_calibration_test(output_dir: str, tmp_root: str) -> dict:
             "measured_bwd_px": [round(mean_bwd_dx, 4), round(mean_bwd_dy, 4)],
             "err_fwd_px": round(err_fwd, 4),
             "err_bwd_px": round(err_bwd, 4),
+            "photometric_warp_mae_255": round(warp_mae, 3),
+            "photometric_unwarped_mae_255": round(unwarped_mae, 3),
+            "warp_ok": bool(warp_ok),
             "device_info": dev_info,
             "rgb_shape": list(rgb.shape),
         }
         _atomic_write_json(os.path.join(output_dir, "flow_calibration_report.json"), report)
-        print(f"[Flow Calib] passed={passed} | expected=(+20,+10) | fwd=({mean_fwd_dx:+.2f},{mean_fwd_dy:+.2f}) | bwd=({mean_bwd_dx:+.2f},{mean_bwd_dy:+.2f})", flush=True)
+        print(
+            f"[Flow Calib] passed={passed} | expected=(+20,+10) | "
+            f"fwd=({mean_fwd_dx:+.2f},{mean_fwd_dy:+.2f}) | bwd=({mean_bwd_dx:+.2f},{mean_bwd_dy:+.2f}) | "
+            f"warp_mae={warp_mae:.2f} vs unwarped={unwarped_mae:.2f}",
+            flush=True,
+        )
         if not passed:
             raise RuntimeError(f"Flow sign/magnitude calibration failed! Report: {report}")
         return report

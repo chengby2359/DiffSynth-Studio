@@ -2721,13 +2721,65 @@ def test_blender_worker_helpers_subquotas_ablation4arm_and_preview_verifier():
     assert abs(pend[-1][0] - pend[0][0]) > 1e-2
 
     vec = np.zeros((8, 8, 4), dtype=np.float32)
-    vec[..., 0] = 20.0   # R = x_cur - x_prev
-    vec[..., 1] = -10.0  # G = y_cur_bl - y_prev_bl
-    vec[..., 2] = 20.0   # B = x_next - x_cur
-    vec[..., 3] = -10.0  # A = y_next_bl - y_cur_bl
+    # Verified Cycles 4.2.23 LTS Vector Pass channels for (+20 right, +10 down CV motion):
+    # R = x_prev - x_cur = -20, G = y_prev_bl - y_cur_bl = +10, B = x_cur - x_next = -20, A = y_cur_bl - y_next_bl = +10
+    vec[..., 0] = -20.0
+    vec[..., 1] = 10.0
+    vec[..., 2] = -20.0
+    vec[..., 3] = 10.0
     fl_f, fl_b = b3d_worker._blender_vector_pass_to_cv_flow(vec)
     assert np.allclose(fl_f[..., 0], 20.0) and np.allclose(fl_f[..., 1], 10.0)
     assert np.allclose(fl_b[..., 0], -20.0) and np.allclose(fl_b[..., 1], -10.0)
+
+    # Verify zero-dependency pure-Python MultiLayer OpenEXR reader (`NONE` uncompressed) round-trip
+    with tempfile.TemporaryDirectory() as exr_tmp:
+        exr_h, exr_w = 6, 8
+        mock_ch = {
+            "ViewLayer.Depth.Z": np.linspace(1.0, 10.0, exr_h * exr_w, dtype=np.float32).reshape(exr_h, exr_w),
+            "ViewLayer.IndexOB.X": np.full((exr_h, exr_w), 2.0, dtype=np.float32),
+            "ViewLayer.Vector.W": np.full((exr_h, exr_w), 10.0, dtype=np.float32),
+            "ViewLayer.Vector.X": np.full((exr_h, exr_w), -20.0, dtype=np.float32),
+            "ViewLayer.Vector.Y": np.full((exr_h, exr_w), 10.0, dtype=np.float32),
+            "ViewLayer.Vector.Z": np.full((exr_h, exr_w), -20.0, dtype=np.float32),
+        }
+        sorted_names = sorted(mock_ch.keys())
+        chlist_buf = bytearray()
+        for cn in sorted_names:
+            chlist_buf += cn.encode("ascii") + b"\x00" + struct.pack("<iB3sii", 2, 0, b"\x00\x00\x00", 1, 1)
+        chlist_buf += b"\x00"
+
+        def _attr(nm: str, tp: str, val: bytes) -> bytes:
+            return nm.encode("ascii") + b"\x00" + tp.encode("ascii") + b"\x00" + struct.pack("<i", len(val)) + val
+
+        hdr = bytearray(b"\x76\x2f\x31\x01" + struct.pack("<I", 2))
+        hdr += _attr("channels", "chlist", bytes(chlist_buf))
+        hdr += _attr("compression", "compression", bytes([0]))
+        hdr += _attr("dataWindow", "box2i", struct.pack("<iiii", 0, 0, exr_w - 1, exr_h - 1))
+        hdr += _attr("lineOrder", "lineOrder", bytes([0]))
+        hdr += b"\x00"
+
+        row_bytes = len(sorted_names) * exr_w * 4
+        chunk_bytes = 8 + row_bytes
+        first_chunk_off = len(hdr) + 8 * exr_h
+        offsets = [first_chunk_off + y * chunk_bytes for y in range(exr_h)]
+        exr_raw = bytearray(hdr)
+        for off in offsets:
+            exr_raw += struct.pack("<Q", off)
+        for y in range(exr_h):
+            exr_raw += struct.pack("<ii", y, row_bytes)
+            for cn in sorted_names:
+                exr_raw += mock_ch[cn][y].astype("<f4").tobytes()
+
+        exr_p = os.path.join(exr_tmp, "test_ml.exr")
+        with open(exr_p, "wb") as ef:
+            ef.write(exr_raw)
+        parsed = b3d_worker._read_multilayer_exr_channels(exr_p)
+        idx_a, dep_a, vec_a = b3d_worker._extract_aux_passes_from_exr_dict(parsed, want_flow=True)
+        assert np.allclose(idx_a, 2.0) and np.allclose(dep_a, mock_ch["ViewLayer.Depth.Z"])
+        assert vec_a is not None and vec_a.shape == (exr_h, exr_w, 4)
+        pf_f, pf_b = b3d_worker._blender_vector_pass_to_cv_flow(vec_a)
+        assert np.allclose(pf_f[..., 0], 20.0) and np.allclose(pf_f[..., 1], 10.0)
+        assert np.allclose(pf_b[..., 0], -20.0) and np.allclose(pf_b[..., 1], -10.0)
 
     fp_a = b3d_worker.compute_blender_render_fingerprint(
         "train", 480, 832, 65, 4, 32, True, False, False, 0.2, 0.4, False, 0.1, "AgX",
