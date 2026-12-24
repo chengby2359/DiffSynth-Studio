@@ -66,7 +66,7 @@ BVI_GOP="${BVI_GOP:-16}"
 BVI_PREP_JOBS="${BVI_PREP_JOBS:-8}"
 BVI_FFMPEG_THREADS="${BVI_FFMPEG_THREADS:-4}"
 
-OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-./data/OpenVidHD/videos}"
+OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-/ssd/ssd0/mnt_206/02_data/04_raw_aigc_data/video_interpolation/nkp37/OpenVid-1M/video_folder}"
 OPENVID_SCORES="${OPENVID_SCORES:-./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl}"
 MAIN_100K_JSONL="${MAIN_100K_JSONL:-./outputs/vfi_curation/manifests/curated_main_100k.jsonl}"
 SYNTH_SCORES="${SYNTH_SCORES:-}"

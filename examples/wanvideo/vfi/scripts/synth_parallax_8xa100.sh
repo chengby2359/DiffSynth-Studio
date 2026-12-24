@@ -70,7 +70,7 @@ SEED="${SEED:-42}"
 
 # Visualization / comparison against main_100k
 MAIN_100K_JSONL="${MAIN_100K_JSONL:-./outputs/vfi_curation/manifests/curated_main_100k.jsonl}"
-OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-./data/OpenVidHD/videos}"
+OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-/ssd/ssd0/mnt_206/02_data/04_raw_aigc_data/video_interpolation/nkp37/OpenVid-1M/video_folder}"
 OPENVID_SCORES="${OPENVID_SCORES:-./outputs/vfi_curation/openvidhd_full_scores/window_scores.jsonl}"
 PREVIEW_GRIDS="${PREVIEW_GRIDS:-3}"
 PREVIEW_TILE_SIZE="${PREVIEW_TILE_SIZE:-416x240}"
