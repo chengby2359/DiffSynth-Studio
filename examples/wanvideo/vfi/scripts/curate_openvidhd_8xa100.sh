@@ -142,15 +142,27 @@ elif [[ "${MODE}" == "full" ]]; then
   fi
 
 elif [[ "${MODE}" == "synth" ]]; then
-  SYNTH_DIR="${CURATION_OUT_DIR}/synth_parallax"
-  SYNTH_CLIPS="${SYNTH_CLIPS:-5000}"
+  SYNTH_DIR="${SYNTH_DIR:-${CURATION_OUT_DIR}/synth_parallax}"
+  SYNTH_CLIPS="${SYNTH_CLIPS:-6000}"
+  SYNTH_FORMAT="${SYNTH_FORMAT:-mp4}"
+  SYNTH_CRF="${SYNTH_CRF:-14}"
+  SYNTH_GOP="${SYNTH_GOP:-16}"
   IMAGES_DIR_ARG=()
   if [[ -n "${IMAGES_DIR:-}" ]]; then
     IMAGES_DIR_ARG+=(--images_dir "${IMAGES_DIR}")
   fi
-  python examples/wanvideo/vfi/data_curation/synthesize_parallax_vfi.py \
+  if [[ -n "${FG_RGBA_DIR:-}" ]]; then
+    IMAGES_DIR_ARG+=(--fg_rgba_dir "${FG_RGBA_DIR}")
+  fi
+  SYNTH_RUN_ID="${CURATION_RUN_ID}" "${DIST_LAUNCHER[@]}" \
+    examples/wanvideo/vfi/data_curation/synthesize_parallax_vfi.py \
     --output_dir "${SYNTH_DIR}" \
     --num_clips "${SYNTH_CLIPS}" \
+    --output_format "${SYNTH_FORMAT}" \
+    --crf "${SYNTH_CRF}" \
+    --gop "${SYNTH_GOP}" \
+    --run_id "${CURATION_RUN_ID}" \
+    --resume \
     "${IMAGES_DIR_ARG[@]}" \
     "${FLOW_ARGS[@]}"
 

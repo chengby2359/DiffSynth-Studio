@@ -77,10 +77,15 @@ from examples.wanvideo.vfi.data_curation.schema import (
     load_window_records_jsonl,
     save_window_records_jsonl,
 )
+from examples.wanvideo.vfi.data_curation.extract_hfr_backgrounds import (
+    extract_hfr_background_pool,
+)
 from examples.wanvideo.vfi.data_curation.synthesize_parallax_vfi import (
+    OCCLUDER_TYPES,
     render_single_parallax_clip,
     synthesize_parallax_dataset,
 )
+from examples.wanvideo.vfi.video_io import count_video_frames_passthrough
 
 
 def _make_textured_moving_clip(
@@ -2194,6 +2199,190 @@ def test_hfr_same_stride_dedup_and_cross_stride_flag():
     print("  -> Passed!")
 
 
+def test_hfr_bg_extractor_and_upgraded_parallax_mp4_synth():
+    print("[Test 13] Verifying HFR background extractor, real-photo 2.5D parallax (4 occluders + RGBA), short-GOP MP4 CLI, resume & CompareViz...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1. Build mock Inter4K (train + holdout >800 + dark flat reject) & BVI-HFR source dirs
+        i4k_dir = os.path.join(tmpdir, "inter4k_1080p_train")
+        bvi_dir = os.path.join(tmpdir, "bvi_hfr")
+        os.makedirs(i4k_dir, exist_ok=True)
+        os.makedirs(bvi_dir, exist_ok=True)
+
+        clip_good = _make_textured_moving_clip(30, h=240, w=416, mode="clean_fg_accel")
+        clip_good2 = _make_textured_moving_clip(30, h=240, w=416, mode="clean_fg_accel")[:, :, ::-1, :].copy()
+        clip_dark = np.zeros((30, 240, 416, 3), dtype=np.uint8)
+
+        imageio.mimwrite(os.path.join(i4k_dir, "1.mp4"), clip_good, fps=60)
+        imageio.mimwrite(os.path.join(i4k_dir, "850.mp4"), clip_good, fps=60)  # Holdout > 800 -> MUST be blocked
+        imageio.mimwrite(os.path.join(i4k_dir, "2.mp4"), clip_dark, fps=60)   # Flat black -> MUST be rejected
+        imageio.mimwrite(os.path.join(bvi_dir, "scene_a.mp4"), clip_good2, fps=60)
+
+        bg_pool_dir = os.path.join(tmpdir, "bg_pool")
+        bg_sum = extract_hfr_background_pool(
+            video_dirs_spec=f"inter4k={i4k_dir},bvi_hfr={bvi_dir}",
+            output_dir=bg_pool_dir,
+            frames_per_video=3,
+            max_images=20,
+            min_sharpness=8.0,
+            min_frame_diff=1.0,
+            min_width=160,
+            min_height=96,
+            jobs=1,
+        )
+        assert bg_sum["total_images"] >= 2, f"Expected >=2 extracted backgrounds, got {bg_sum}"
+        assert bg_sum["discovery"]["inter4k"]["skipped"].get("inter4k_holdout_split", 0) == 1
+        assert bg_sum["per_source_images"].get("inter4k", 0) >= 1
+        assert bg_sum["per_source_images"].get("bvi_hfr", 0) >= 1
+        assert os.path.isfile(os.path.join(bg_pool_dir, "bg_pool_summary.json"))
+
+        # Verify resume skips already-extracted videos cleanly
+        bg_sum_res = extract_hfr_background_pool(
+            video_dirs_spec=f"inter4k={i4k_dir},bvi_hfr={bvi_dir}",
+            output_dir=bg_pool_dir,
+            frames_per_video=3,
+            max_images=20,
+            min_sharpness=8.0,
+            min_frame_diff=1.0,
+            min_width=160,
+            min_height=96,
+            jobs=1,
+            resume=True,
+        )
+        assert bg_sum_res["per_source_videos_resumed"].get("inter4k", 0) >= 1
+        assert bg_sum_res["per_source_videos_resumed"].get("bvi_hfr", 0) >= 1
+
+        # 2. Create a mock RGBA foreground cutout sprite & test all 4 occluder types with real photo pool
+        rgba_dir = os.path.join(tmpdir, "fg_rgba")
+        os.makedirs(rgba_dir, exist_ok=True)
+        rgba_arr = np.zeros((120, 140, 4), dtype=np.uint8)
+        rgba_arr[20:100, 25:115, :3] = clip_good[0, 40:120, 40:130, :]
+        rgba_arr[20:100, 25:115, 3] = 255
+        Image.fromarray(rgba_arr, mode="RGBA").save(os.path.join(rgba_dir, "sprite_01.png"))
+
+        bg_files = []
+        for r, _, fs in os.walk(bg_pool_dir):
+            for fn in sorted(fs):
+                if fn.lower().endswith(".jpg"):
+                    bg_files.append(os.path.join(r, fn))
+        assert len(bg_files) >= 2
+
+        for idx_occ, occ_type in enumerate(OCCLUDER_TYPES):
+            seq, meta = render_single_parallax_clip(
+                img_pool=bg_files,
+                fg_rgba_pool=[os.path.join(rgba_dir, "sprite_01.png")],
+                height=160,
+                width=272,
+                num_frames=17,
+                num_fg_layers=2,
+                include_thin_occluder=True,
+                occluder_type=occ_type,
+                shutter_subframes=1,
+                seed=100 + idx_occ,
+                device="cpu",
+                return_meta=True,
+            )
+            assert seq.shape == (17, 160, 272, 3) and seq.dtype == np.uint8
+            assert meta["occluder_type"] == occ_type
+            assert meta["bg_source"] != "procedural"
+            assert float(seq.std()) > 5.0
+
+        # 3. End-to-end CLI test: short-GOP MP4 + `--sea_raft_iters` + `--shutter_subframes 1` + `--resume`
+        synth_out = os.path.join(tmpdir, "synth_mp4_out")
+        cmd_synth = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "synthesize_parallax_vfi.py"),
+            "--output_dir", synth_out,
+            "--num_clips", "3",
+            "--images_dir", bg_pool_dir,
+            "--fg_rgba_dir", rgba_dir,
+            "--height", "160",
+            "--width", "272",
+            "--num_frames", "65",
+            "--output_format", "mp4",
+            "--crf", "15",
+            "--gop", "16",
+            "--shutter_subframes", "1",
+            "--flow_backend", "diff_proxy",
+            "--sea_raft_iters", "4",
+            "--device", "cpu",
+        ]
+        subprocess.run(cmd_synth, check=True)
+
+        synth_jsonl = os.path.join(synth_out, "synth_window_scores.jsonl")
+        recs3 = load_window_records_jsonl(synth_jsonl)
+        assert len(recs3) == 3
+        for rec in recs3:
+            assert rec.media_type == "video" and rec.path.endswith(".mp4")
+            mp4_abs = os.path.join(synth_out, rec.path)
+            assert os.path.isfile(mp4_abs) and os.path.getsize(mp4_abs) > 1024
+            assert count_video_frames_passthrough(mp4_abs) == 65
+        with open(os.path.join(synth_out, "synth_summary.json"), "r", encoding="utf-8") as sf:
+            s_meta = json.load(sf)
+        assert s_meta["shutter_subframes_counts"] == {"1": 3}, f"Expected zero-blur subframes=1, got {s_meta['shutter_subframes_counts']}"
+
+        # Resume expanding 3 -> 4 clips (clip 0..2 untouched, clip 3 generated)
+        mtime_clip0 = os.path.getmtime(os.path.join(synth_out, "clips", "synth_00000.mp4"))
+        cmd_resume = list(cmd_synth)
+        cmd_resume[cmd_resume.index("3")] = "4"
+        cmd_resume.append("--resume")
+        subprocess.run(cmd_resume, check=True)
+        recs4 = load_window_records_jsonl(synth_jsonl)
+        assert len(recs4) == 4
+        assert os.path.getmtime(os.path.join(synth_out, "clips", "synth_00000.mp4")) == mtime_clip0
+
+        # 4. Verify PNG frame_dir output mode remains supported
+        synth_png_out = os.path.join(tmpdir, "synth_png_out")
+        scorer = VFIMotionComplexityScorer(backend="diff_proxy", device="cpu", proxy_size=(120, 208))
+        _, png_recs = synthesize_parallax_dataset(
+            output_dir=synth_png_out,
+            num_clips=1,
+            images_dir=bg_pool_dir,
+            height=160,
+            width=272,
+            num_frames=65,
+            output_format="png",
+            motion_scorer=scorer,
+            device="cpu",
+        )
+        assert len(png_recs) == 1 and png_recs[0].media_type == "frame_dir"
+        assert os.path.isfile(os.path.join(synth_png_out, png_recs[0].path, "00064.png"))
+
+        # 5. Verify Wan2.2 5B OpenVidHDVFIDataset decode & CompareViz sample preview on MP4 synth clips
+        ds = OpenVidHDVFIDataset(
+            base_path=f"synth_parallax={synth_out}",
+            metadata_path=synth_jsonl,
+            num_frames=65,
+            vfi_stride=4,
+            height=480,
+            width=832,
+            spatial_divisor=32,
+            random_temporal_crop=False,
+        )
+        assert len(ds) == 4
+        sample0 = ds[0]
+        assert len(sample0["video"]) == 65 and len(sample0["vfi_video"]) == 17
+        assert sample0["video"][0].size == (832, 480)
+
+        viz_dir = os.path.join(tmpdir, "synth_viz")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(os.path.dirname(__file__), "compare_datasets_viz.py"),
+                "--datasets", f"synth_parallax={synth_jsonl}",
+                "--videos_dir", f"synth_parallax={synth_out}",
+                "--output_dir", viz_dir,
+                "--samples_only",
+                "--samples_per_dataset", "4",
+                "--preview_video_grids", "1",
+                "--preview_tile_size", "208x120",
+            ],
+            check=True,
+        )
+        assert os.path.isfile(os.path.join(viz_dir, "samples", "synth_parallax_samples.png"))
+        assert os.path.isfile(os.path.join(viz_dir, "samples", "synth_parallax_preview_2x2.mp4"))
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_hard_defect_gates_and_shot_segmentation()
     test_camera_decoupling_and_nonlinearity()
@@ -2207,4 +2396,5 @@ if __name__ == "__main__":
     test_bvi_hfr_and_bvi_vfi_prep_dedup_and_ingest()
     test_compare_datasets_viz()
     test_hfr_same_stride_dedup_and_cross_stride_flag()
+    test_hfr_bg_extractor_and_upgraded_parallax_mp4_synth()
     print("\nAll VFI Data Curation & Multi-Source Pipeline tests passed successfully!")

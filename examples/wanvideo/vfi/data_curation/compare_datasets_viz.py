@@ -75,6 +75,7 @@ KNOWN_DATASET_COLORS: dict[str, str] = {
     "sportsslomo": "#7c3aed",
     "x4k1000fps_train": "#e11d48",
     "bvi_vfi": "#0891b2",
+    "synth_parallax": "#db2777",
     "openvidhd": "#334155",
 }
 FALLBACK_DATASET_COLORS: tuple[str, ...] = (

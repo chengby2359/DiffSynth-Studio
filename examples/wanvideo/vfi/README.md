@@ -374,8 +374,14 @@ STAGE=compare bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 #   --max_windows_per_video 2 --max_windows_per_video_hfr 8 \
 #   --exclude_list ./outputs/vfi_manifests/openvidhd_val_exclude_filenames.txt
 
-MODE=synth SYNTH_CLIPS=5000 IMAGES_DIR=/path/to/clean_4k_photos \
-bash examples/wanvideo/vfi/scripts/curate_openvidhd_8xa100.sh
+# 2.5D 多层视差与薄遮挡合成（自动从已有 Inter4K / BVI-HFR / BVI-VFI 抽高锐度背景底图，输出短 GOP CRF14 MP4）
+# 1) 先跑 64 条小样预览 + 2x2 动态 MP4 + 与 main_100k 的 6D 指标对比报告（默认 STAGE=preview）
+STAGE=preview bash examples/wanvideo/vfi/scripts/synth_parallax_8xa100.sh
+# 2) 目检满意后跑全量 8 卡并行合成（支持 --resume 断点续跑），随后传入 SYNTH_SCORES/SYNTH_DIR 经 ingest_hfr_8xa100.sh 合流：
+STAGE=full SYNTH_CLIPS=6000 bash examples/wanvideo/vfi/scripts/synth_parallax_8xa100.sh
+SYNTH_SCORES=./outputs/vfi_curation/synth_parallax/synth_window_scores.jsonl \
+SYNTH_DIR=./outputs/vfi_curation/synth_parallax \
+STAGE=merge bash examples/wanvideo/vfi/scripts/ingest_hfr_8xa100.sh
 
 # 4) 启动 Wan2.2-TI2V-5B (100ch) 两阶段多源课程训练：Stage 1 (main_100k, lr=6e-5) -> Stage 2 (anneal_20k, lr=1e-5)
 MODE=curriculum \

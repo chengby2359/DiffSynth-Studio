@@ -199,12 +199,12 @@ flowchart TD
   1. **划分与路径硬拦截**：内置 `test01_`–`test15_`、`/x-test/`、`/snu-film/test` 等路径黑名单，支持 `--include_list` / `--exclude_list`，对 `inter4k` 默认仅放行官方 Train `1..800` 且自动屏蔽多分辨率派生目录重复；
   2. **全 GT 帧向量化 64-bit dHash**：对 `--benchmark_manifest_dir` 下所有评测清单的**全部 GT 帧**建 `uint64` 哈希库（毫秒级 popcount 查表），并对候选窗口覆盖的**整个连续原帧区间 `[w_start, w_start + span)`** 执行拦截（彻底消除步长 2 奇偶相位漏检）；单个评测 clip 缺图/解码失败时默认跳过并输出详细告警与审计报告（可加 `--strict_benchmark_index` 严格中断）。
 
-### 4.2 2.5D 多层视差与薄遮挡合成（[`synthesize_parallax_vfi.py`](synthesize_parallax_vfi.py)）
-针对真实视频极度稀缺的“复杂多层遮挡 + 非线性加速 + 细长前景遮挡物”场景，合成无损 PNG 帧目录：
-- **背景层**：高分辨率照片或程序化多频几何纹理画布，做亚像素相机平移。
-- **2–4 个前景层**：基于随机多瓣超椭圆 SDF 构造羽化 Alpha 遮罩，叠加独立二阶加速度 $\frac{1}{2}\mathbf{a}\tau^2$、正弦谐波振荡、旋转与尺度缩放，形成相互深度遮挡。
-- **薄遮挡物层**（默认 50% 概率 `occluder_prob=0.5`）：横向匀速穿过画面的多根 $4\text{--}11\text{ px}$ 细长栅栏/树枝条，专门训练去遮挡重建锐度。
-- **快门积分控制**：默认 `shutter_subframes=1` 输出零模糊锐利真值；支持 `shutter_subframes > 1` 在线性光空间（$I^{2.2}$）做 180° 快门子帧积分。
+### 4.2 2.5D 多层视差与薄遮挡合成（[`extract_hfr_backgrounds.py`](extract_hfr_backgrounds.py) + [`synthesize_parallax_vfi.py`](synthesize_parallax_vfi.py) + [`../scripts/synth_parallax_8xa100.sh`](../scripts/synth_parallax_8xa100.sh)）
+针对真实视频稀缺的“复杂多层互遮挡 + 非线性加速 + 细长前景遮挡物”场景，支持直接从已有 HFR 库（`Inter4K` Train 1..800 / `BVI-HFR` / `BVI-VFI`）抽取高锐度真实背景图，并输出短 GOP 高画质 MP4（默认 `libx264 -crf 14 -g 16 -pix_fmt yuv420p -an`，保留 `--output_format png` 选项）：
+- **背景底图与相机运动**：由 `extract_hfr_backgrounds.py` 按 `240×416` Sobel 锐度、无黑边与帧间差异自动抽图；按最大位移反推安全画布尺寸，实现零撞边刹停的 2.5D 仿射平移、平滑缩放与微滚转。
+- **2–4 个深度有序前景层**：支持真实 RGBA 前景目录（`--fg_rgba_dir`）或四类抗锯齿轮廓（平滑多瓣有机体、圆角多边形、带内部去遮挡镂空孔的环形、弯曲弧带），结合柔和色调协同、方向性软投影与预乘 Alpha 双线性合成消除边缘暗圈与振铃；轨迹覆盖抛物加速弧线、Lissajous 折返曲线与缩放加速，并保证前两层在片段中段发生交叉互遮挡。
+- **四类全亚像素薄遮挡层**（默认 `occluder_prob=0.65`）：`bars_tilted`（斜向栅栏与横杆）、`mesh_lattice`（交叉铁丝网）、`branches_wires`（弯曲树枝/电线）与 `parallax_posts`（高速近景立柱，可选近景散焦虚化），纹理随结构锁定且无限跨度无触边抖动。
+- **快门积分与 8 卡同口径打分**：默认 75% 零模糊锐利真值 + 25% 线性光（$I^{2.2}$）180° 快门子帧积分；支持无 NCCL `torchrun` 8 卡分片与 `--resume`，并在 GPU `240×416` 代理尺度上完成与 `OpenVidHD`/`HFR` 同口径的六维打分。
 
 ---
 
