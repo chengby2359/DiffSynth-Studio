@@ -7,6 +7,7 @@ and 2.5D parallax occlusion synthesis pipeline.
 import csv
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -2788,6 +2789,53 @@ def test_blender_worker_helpers_subquotas_ablation4arm_and_preview_verifier():
         pf_f, pf_b = b3d_worker._blender_vector_pass_to_cv_flow(vec_a)
         assert np.allclose(pf_f[..., 0], 20.0) and np.allclose(pf_f[..., 1], 10.0)
         assert np.allclose(pf_b[..., 0], -20.0) and np.allclose(pf_b[..., 1], -10.0)
+
+        # Verify persistent-data CLI default, `_finalize_aux_payload_and_summary`, and fast PNG sequence reader
+        pa_def = b3d_worker.parse_args(["--output_dir", exr_tmp])
+        assert pa_def.no_persistent_data is False
+        pa_off = b3d_worker.parse_args(["--output_dir", exr_tmp, "--no_persistent_data"])
+        assert pa_off.no_persistent_data is True
+
+        im_syn = np.zeros((17, 32, 48), dtype=np.uint8)
+        im_syn[:, 4:24, 8:28] = 1
+        im_syn[6, 4:24, 8:20] = 10  # occluder covers 60% of subject at frame 6 (phase mod 4 == 2)
+        dp_syn = np.full((17, 32, 48), 5.0, dtype=np.float16)
+        ff_syn = np.zeros((16, 32, 48, 2), dtype=np.float16)
+        fb_syn = np.zeros((16, 32, 48, 2), dtype=np.float16)
+        ff_syn[:, 4:24, 8:28, 0] = 2.0
+        fb_syn[:, 4:24, 8:28, 0] = -2.0
+        aux_p, aux_s = b3d_worker._finalize_aux_payload_and_summary(
+            scene=None,
+            inst_masks=im_syn,
+            depths=dp_syn,
+            flows_fwd=ff_syn,
+            flows_bwd=fb_syn,
+            num_frames=17,
+            vfi_stride=4,
+            want_flow=True,
+            export_flow_mode="adjacent",
+        )
+        assert aux_s["effective_occlusion_verified"] is True
+        assert aux_s["observed_peak_occ_frame"] == 6 and aux_s["observed_peak_occ_phase_mod4"] == 2
+        assert "occlusion_mask" in aux_p and "disocclusion_mask" in aux_p
+
+        if shutil.which("ffmpeg"):
+            png_dir = os.path.join(exr_tmp, "pngs")
+            os.makedirs(png_dir, exist_ok=True)
+            expected_rgba = np.zeros((3, 16, 24, 4), dtype=np.uint8)
+            for fi in range(3):
+                expected_rgba[fi, :, :, 0] = 40 + fi * 50
+                expected_rgba[fi, :, :, 1] = 120
+                expected_rgba[fi, :, :, 2] = 200
+                expected_rgba[fi, :, :, 3] = 255 if fi != 1 else 128
+                Image.fromarray(expected_rgba[fi], mode="RGBA").save(
+                    os.path.join(png_dir, f"beauty_{fi + 1:04d}.png")
+                )
+            got_rgba = b3d_worker._read_png_sequence_fast(
+                os.path.join(png_dir, "beauty_%04d.png"), num_frames=3, h=16, w=24, ch=4, cleanup=True
+            )
+            assert np.array_equal(got_rgba, expected_rgba)
+            assert not os.path.exists(os.path.join(png_dir, "beauty_0001.png"))
 
     fp_a = b3d_worker.compute_blender_render_fingerprint(
         "train", 480, 832, 65, 4, 32, True, False, False, 0.2, 0.4, False, 0.1, "AgX",

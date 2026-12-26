@@ -710,6 +710,7 @@ def setup_cycles_a100(
     shutter: float = 0.5,
     view_transform: str = "AgX",
     film_transparent: bool = False,
+    use_persistent_data: bool = True,
     require_cuda: bool = True,
 ) -> dict:
     import bpy
@@ -724,6 +725,9 @@ def setup_cycles_a100(
     scene.render.image_settings.color_depth = "8"
     scene.render.image_settings.compression = 15
     scene.render.film_transparent = bool(film_transparent)
+    # Keep Cycles CUDA session, compiled kernels, textures, HDRI importance map & static BVH
+    # resident in VRAM across all frames of a clip (eliminates ~2.7s/frame re-init overhead!).
+    scene.render.use_persistent_data = bool(use_persistent_data)
 
     scene.render.use_motion_blur = bool(use_motion_blur)
     scene.render.motion_blur_shutter = float(shutter)
@@ -792,6 +796,7 @@ def setup_cycles_a100(
         "cpu_disabled_count": len(cpu_devs),
         "denoiser": str(cyc.denoiser) if use_denoising else "NONE",
         "denoising_use_gpu": bool(getattr(cyc, "denoising_use_gpu", False)) if use_denoising else False,
+        "use_persistent_data": bool(scene.render.use_persistent_data),
     }
 
 
@@ -1269,6 +1274,49 @@ def _create_procedural_3d_subject(
     return obj
 
 
+def _merge_mesh_objects_bmesh(scene, objs: list, name: str, mat, pass_index: int, parent=None):
+    """
+    Merge multiple rigid primitive mesh objects sharing one material & pass_index into a single
+    Mesh Object via `bmesh` (zero `bpy.ops` selection state dependency, minimizes per-frame
+    depsgraph & Cycles object sync overhead).
+    """
+    import bmesh
+    import bpy
+    import mathutils
+
+    bm = bmesh.new()
+    try:
+        for o in objs:
+            if o is None or o.type != "MESH" or o.data is None:
+                continue
+            mat_local = mathutils.Matrix.LocRotScale(o.location, o.rotation_euler, o.scale)
+            me_tmp = o.data.copy()
+            try:
+                me_tmp.transform(mat_local)
+                bm.from_mesh(me_tmp)
+            finally:
+                bpy.data.meshes.remove(me_tmp)
+            old_mesh = o.data
+            bpy.data.objects.remove(o, do_unlink=True)
+            if old_mesh.users == 0:
+                bpy.data.meshes.remove(old_mesh)
+
+        merged_me = bpy.data.meshes.new(f"{name}_Mesh")
+        bm.to_mesh(merged_me)
+        merged_me.update()
+    finally:
+        bm.free()
+
+    merged_obj = bpy.data.objects.new(name, merged_me)
+    scene.collection.objects.link(merged_obj)
+    if mat is not None:
+        merged_obj.data.materials.append(mat)
+    merged_obj.pass_index = int(pass_index)
+    if parent is not None:
+        merged_obj.parent = parent
+    return merged_obj
+
+
 def _create_3d_thin_occluder(
     scene,
     occ_type: str,
@@ -1280,6 +1328,7 @@ def _create_3d_thin_occluder(
     """
     Create a true 3D thin foreground occluder at camera-front depth `y_depth` (Y-axis points from
     camera at Y=-7 toward origin at Y=0). Supports 4 real-world thin structures with realistic thickness.
+    Multi-cylinder structures are merged into a single Mesh via `bmesh` for minimal Cycles sync cost.
     """
     import bpy
 
@@ -1299,6 +1348,7 @@ def _create_3d_thin_occluder(
         tilt = math.radians(rng.uniform(-16.0, 16.0))
         pitch = rng.uniform(0.42, 0.72)
         post_r = rng.uniform(0.022, 0.042)
+        parts = []
         for i in range(-4, 5):
             bpy.ops.mesh.primitive_cylinder_add(
                 vertices=12,
@@ -1307,10 +1357,7 @@ def _create_3d_thin_occluder(
                 location=(i * pitch, 0.0, 1.2),
                 rotation=(0.0, tilt, 0.0),
             )
-            p = bpy.context.active_object
-            p.data.materials.append(occ_mat)
-            p.pass_index = pass_index
-            p.parent = root
+            parts.append(bpy.context.active_object)
         for rz in (0.45, 1.55):
             bpy.ops.mesh.primitive_cylinder_add(
                 vertices=10,
@@ -1319,13 +1366,12 @@ def _create_3d_thin_occluder(
                 location=(0.0, 0.04, rz),
                 rotation=(0.0, math.pi * 0.5 + tilt * 0.3, 0.0),
             )
-            rail = bpy.context.active_object
-            rail.data.materials.append(occ_mat)
-            rail.pass_index = pass_index
-            rail.parent = root
+            parts.append(bpy.context.active_object)
+        _merge_mesh_objects_bmesh(scene, parts, "ThinOccFenceMesh", occ_mat, pass_index, parent=root)
     elif occ_type == "3d_wire_mesh":
         wire_r = rng.uniform(0.011, 0.020)
         pitch = rng.uniform(0.26, 0.42)
+        parts = []
         for sign in (-1.0, 1.0):
             ang = sign * math.radians(rng.uniform(32.0, 50.0))
             for i in range(-6, 7):
@@ -1336,10 +1382,8 @@ def _create_3d_thin_occluder(
                     location=(i * pitch, 0.01 * sign, 1.2),
                     rotation=(0.0, ang, 0.0),
                 )
-                w = bpy.context.active_object
-                w.data.materials.append(occ_mat)
-                w.pass_index = pass_index
-                w.parent = root
+                parts.append(bpy.context.active_object)
+        _merge_mesh_objects_bmesh(scene, parts, "ThinOccWireMesh", occ_mat, pass_index, parent=root)
     elif occ_type == "3d_branches_cables":
         num_branches = rng.randint(3, 5)
         for b_i in range(num_branches):
@@ -1365,6 +1409,7 @@ def _create_3d_thin_occluder(
     else:  # 3d_spinning_spokes
         num_blades = rng.randint(4, 6)
         blade_r = rng.uniform(0.018, 0.036)
+        parts = []
         for k in range(num_blades):
             ang = 2.0 * math.pi * float(k) / float(num_blades)
             bpy.ops.mesh.primitive_cylinder_add(
@@ -1374,10 +1419,8 @@ def _create_3d_thin_occluder(
                 location=(1.35 * math.sin(ang), 0.0, 1.35 * math.cos(ang)),
                 rotation=(0.0, ang, 0.0),
             )
-            bl = bpy.context.active_object
-            bl.data.materials.append(occ_mat)
-            bl.pass_index = pass_index
-            bl.parent = root
+            parts.append(bpy.context.active_object)
+        _merge_mesh_objects_bmesh(scene, parts, "ThinOccSpokesMesh", occ_mat, pass_index, parent=root)
 
     # Animate smooth slow/moderate sweep across the camera foreground
     x_shift = rng.choice([-1.0, 1.0]) * rng.uniform(0.55, 1.65)
@@ -1942,6 +1985,81 @@ def _build_scene_for_template(
     return tracked_objs, meta
 
 
+def _load_bpy_image_topdown_float32(img) -> "np.ndarray":
+    """Read a Blender `Image` into a top-down `(H, W, C)` float32 NumPy array via C-level `foreach_get`."""
+    import numpy as np
+
+    bw, bh = int(img.size[0]), int(img.size[1])
+    ch = int(getattr(img, "channels", 4)) or 4
+    buf = np.empty(bw * bh * ch, dtype=np.float32)
+    img.pixels.foreach_get(buf)
+    return buf.reshape(bh, bw, ch)[::-1]
+
+
+def _read_png_sequence_fast(
+    png_pattern: str,
+    num_frames: int,
+    h: int,
+    w: int,
+    ch: int = 4,
+    cleanup: bool = True,
+) -> "np.ndarray":
+    """
+    Decode a `beauty_%04d.png` sequence into `(num_frames, h, w, ch)` uint8 in one vectorized C/SIMD
+    FFmpeg call (avoiding 65x `bpy.data.images.load` + `im.pixels[:]` Python tuple overhead), with a
+    `foreach_get` fallback if FFmpeg is unavailable.
+    """
+    import numpy as np
+
+    pix_fmt = "rgba" if int(ch) == 4 else "rgb24"
+    ffmpeg_exe = shutil.which("ffmpeg")
+    frames: Optional[np.ndarray] = None
+    if ffmpeg_exe:
+        cmd = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-start_number",
+            "1",
+            "-i",
+            png_pattern,
+            "-frames:v",
+            str(int(num_frames)),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_fmt,
+            "-",
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        expected_bytes = int(num_frames) * int(h) * int(w) * int(ch)
+        if proc.returncode == 0 and len(proc.stdout) == expected_bytes:
+            frames = np.frombuffer(proc.stdout, dtype=np.uint8).reshape(int(num_frames), int(h), int(w), int(ch)).copy()
+
+    if frames is None:
+        import bpy
+
+        frames = np.empty((int(num_frames), int(h), int(w), int(ch)), dtype=np.uint8)
+        for f in range(1, int(num_frames) + 1):
+            p = png_pattern % f
+            im = bpy.data.images.load(p, check_existing=False)
+            try:
+                arr = _load_bpy_image_topdown_float32(im)
+                arr_u8 = np.clip(np.rint(arr * 255.0), 0.0, 255.0).astype(np.uint8)
+                frames[f - 1] = arr_u8[:, :, : int(ch)]
+            finally:
+                bpy.data.images.remove(im)
+
+    if cleanup:
+        for f in range(1, int(num_frames) + 1):
+            try:
+                os.remove(png_pattern % f)
+            except OSError:
+                pass
+    return frames
+
+
 def _composite_rgba_over_bg_plate(
     rgba_frames_u8: "np.ndarray",
     bg_img_path: str,
@@ -1955,9 +2073,12 @@ def _composite_rgba_over_bg_plate(
     import numpy as np
 
     t_len, h, w, _ = rgba_frames_u8.shape
-    img = bpy.data.images.load(bg_img_path, check_existing=True)
-    bw, bh = int(img.size[0]), int(img.size[1])
-    px = np.asarray(img.pixels[:], dtype=np.float32).reshape(bh, bw, 4)[::-1, :, :3]  # top-down RGB [0,1]
+    img = bpy.data.images.load(bg_img_path, check_existing=False)
+    try:
+        bw, bh = int(img.size[0]), int(img.size[1])
+        px = _load_bpy_image_topdown_float32(img)[:, :, :3]  # top-down RGB [0,1]
+    finally:
+        bpy.data.images.remove(img)
 
     # Crop/resize via simple nearest/bilinear NumPy sampling to `(h + 24, w + 40)`
     margin_x, margin_y = 32, 18
@@ -2056,12 +2177,20 @@ def _render_beauty_to_pngs(
     num_frames: int,
     tmp_dir: str,
 ) -> str:
+    """
+    Render all `1..num_frames` Beauty frames in a SINGLE native `render(animation=True)` call so
+    Cycles `use_persistent_data=True` keeps CUDA session, kernels, textures, HDRI importance map &
+    static BVH resident across frames `2..num_frames`.
+    """
     import bpy
 
-    for f in range(1, num_frames + 1):
-        scene.frame_set(f)
-        scene.render.filepath = os.path.join(tmp_dir, f"beauty_{f:04d}.png")
-        bpy.ops.render.render(write_still=True)
+    scene.frame_start = 1
+    scene.frame_end = int(num_frames)
+    scene.use_nodes = False
+    scene.render.use_compositing = False
+    scene.render.use_file_extension = True
+    scene.render.filepath = os.path.join(tmp_dir, "beauty_####.png")
+    bpy.ops.render.render(animation=True)
     return os.path.join(tmp_dir, "beauty_%04d.png")
 
 
@@ -2194,118 +2323,31 @@ def _render_beauty_frames(
     tmp_dir: str,
     film_transparent: bool,
 ) -> "np.ndarray":
-    import bpy
-    import numpy as np
-
     h = int(scene.render.resolution_y)
     w = int(scene.render.resolution_x)
     ch = 4 if film_transparent else 3
-    frames = np.empty((num_frames, h, w, ch), dtype=np.uint8)
-
-    for f in range(1, num_frames + 1):
-        scene.frame_set(f)
-        out_png = os.path.join(tmp_dir, f"beauty_{f:04d}.png")
-        scene.render.filepath = out_png
-        bpy.ops.render.render(write_still=True)
-
-        im = bpy.data.images.load(out_png, check_existing=False)
-        try:
-            arr = np.asarray(im.pixels[:], dtype=np.float32).reshape(h, w, 4)[::-1]
-            arr_u8 = np.clip(np.rint(arr * 255.0), 0.0, 255.0).astype(np.uint8)
-            frames[f - 1] = arr_u8 if ch == 4 else arr_u8[:, :, :3]
-        finally:
-            bpy.data.images.remove(im)
-            try:
-                os.remove(out_png)
-            except OSError:
-                pass
-    return frames
+    png_pat = _render_beauty_to_pngs(scene=scene, num_frames=num_frames, tmp_dir=tmp_dir)
+    return _read_png_sequence_fast(png_pat, num_frames=num_frames, h=h, w=w, ch=ch, cleanup=True)
 
 
-def _render_aux_geometry_passes(
+def _finalize_aux_payload_and_summary(
     scene,
+    inst_masks: "np.ndarray",
+    depths: "np.ndarray",
+    flows_fwd: Optional["np.ndarray"],
+    flows_bwd: Optional["np.ndarray"],
     num_frames: int,
     vfi_stride: int,
-    tmp_dir: str,
-    export_flow_mode: str = "none",
+    want_flow: bool,
+    export_flow_mode: str,
 ) -> tuple[dict, dict]:
     """
-    Pass 2 (Clean, Unblurred Geometric Aux Render):
-      Disables Motion Blur, DoF, and OIDN; sets `samples=1, max_bounces=0` so Cycles outputs crisp
-      non-antialiased `Object Index`, `Depth (Z)`, and (optionally) `Vector Pass` without any
-      motion-blur conflict. Computes real geometric visibility / occlusion / disocclusion masks.
+    Compute geometric visibility, forward/backward flow consistency occlusion & disocclusion masks,
+    per-instance area drop verification, and optional BVH 4x VFI flows from parsed aux buffers.
     """
-    import bpy
     import numpy as np
 
-    # Save Beauty settings and switch to clean Pass 2
-    scene.render.use_motion_blur = False
-    scene.cycles.samples = 1
-    scene.cycles.use_adaptive_sampling = False
-    scene.cycles.use_denoising = False
-    scene.cycles.max_bounces = 0
-    scene.render.film_transparent = False
-    if scene.camera and scene.camera.data:
-        scene.camera.data.dof.use_dof = False
-
-    vl = scene.view_layers[0]
-    vl.use_pass_object_index = True
-    vl.use_pass_z = True
-    want_flow = export_flow_mode in ("adjacent", "vfi_4x")
-    vl.use_pass_vector = bool(want_flow)
-
-    # Render Pass 2 directly to uncompressed 32-bit `OPEN_EXR_MULTILAYER` (bypasses Compositor
-    # `Vector -> Color` 3-channel truncation so all 4 Vector.(X,Y,Z,W) channels stay intact!).
-    prev_use_nodes = bool(scene.use_nodes)
-    prev_use_comp = bool(scene.render.use_compositing)
-    prev_fmt = str(scene.render.image_settings.file_format)
-    prev_depth = str(scene.render.image_settings.color_depth)
-    prev_codec = str(scene.render.image_settings.exr_codec)
-
-    scene.use_nodes = False
-    scene.render.use_compositing = False
-    scene.render.image_settings.file_format = "OPEN_EXR_MULTILAYER"
-    scene.render.image_settings.color_depth = "32"
-    scene.render.image_settings.exr_codec = "NONE"
-
-    h = int(scene.render.resolution_y)
-    w = int(scene.render.resolution_x)
-    inst_masks = np.zeros((num_frames, h, w), dtype=np.uint8)
-    depths = np.zeros((num_frames, h, w), dtype=np.float16)
-    flows_fwd = np.zeros((max(0, num_frames - 1), h, w, 2), dtype=np.float16) if want_flow else None
-    flows_bwd = np.zeros((max(0, num_frames - 1), h, w, 2), dtype=np.float16) if want_flow else None
-
-    try:
-        for f in range(1, num_frames + 1):
-            scene.frame_set(f)
-            exr_path = os.path.join(tmp_dir, f"aux_ml_{f:04d}.exr")
-            scene.render.filepath = exr_path
-            bpy.ops.render.render(write_still=True)
-            try:
-                ch_map = _read_multilayer_exr_channels(exr_path)
-                idx_arr, dep_arr, vec_rgba = _extract_aux_passes_from_exr_dict(ch_map, want_flow=want_flow)
-                inst_masks[f - 1] = np.clip(np.rint(idx_arr), 0.0, 255.0).astype(np.uint8)
-                d = np.where(dep_arr > 1e5, 0.0, dep_arr)
-                depths[f - 1] = np.clip(d, 0.0, 65000.0).astype(np.float16)
-                if want_flow and vec_rgba is not None:
-                    fl_f, fl_b = _blender_vector_pass_to_cv_flow(vec_rgba)
-                    if f < num_frames and flows_fwd is not None:
-                        flows_fwd[f - 1] = fl_f.astype(np.float16)
-                    if f > 1 and flows_bwd is not None:
-                        flows_bwd[f - 2] = fl_b.astype(np.float16)
-            finally:
-                try:
-                    os.remove(exr_path)
-                except OSError:
-                    pass
-    finally:
-        scene.use_nodes = prev_use_nodes
-        scene.render.use_compositing = prev_use_comp
-        scene.render.image_settings.file_format = prev_fmt
-        scene.render.image_settings.color_depth = prev_depth
-        scene.render.image_settings.exr_codec = prev_codec
-
-    # Compute geometric visibility, occlusion & disocclusion statistics from instance masks + flow consistency
+    h, w = int(inst_masks.shape[1]), int(inst_masks.shape[2])
     aux_payload: dict = {"instance_mask": inst_masks, "depth": depths}
     occ_masks = np.zeros((max(0, num_frames - 1), h, w), dtype=np.uint8)
     dis_masks = np.zeros((max(0, num_frames - 1), h, w), dtype=np.uint8)
@@ -2373,11 +2415,254 @@ def _render_aux_geometry_passes(
     if want_flow:
         geom_summary["true_occlusion_ratio"] = round(float(occ_masks.mean()), 5)
         geom_summary["true_disocclusion_ratio"] = round(float(dis_masks.mean()), 5)
-    if export_flow_mode == "vfi_4x":
+    if export_flow_mode == "vfi_4x" and scene is not None:
         bvh_flows = _compute_bvh_4x_vfi_flows(scene, num_frames=num_frames, vfi_stride=vfi_stride, proxy_scale=2)
         aux_payload.update(bvh_flows)
         geom_summary["vfi_4x_bvh_flow_exported"] = True
     return aux_payload, geom_summary
+
+
+def _run_streaming_multilayer_exr_anim(
+    scene,
+    num_frames: int,
+    tmp_dir: str,
+    want_flow: bool,
+) -> tuple["np.ndarray", "np.ndarray", Optional["np.ndarray"], Optional["np.ndarray"]]:
+    """
+    Execute a single native `bpy.ops.render.render(animation=True)` outputting uncompressed 32-bit
+    `OPEN_EXR_MULTILAYER` while streaming-parsing & immediately deleting each frame's EXR inside
+    `bpy.app.handlers.render_write` (keeps `/dev/shm` peak at 1 frame even at 1080p x 129f!).
+    """
+    import bpy
+    import numpy as np
+
+    h = int(scene.render.resolution_y)
+    w = int(scene.render.resolution_x)
+    inst_masks = np.zeros((num_frames, h, w), dtype=np.uint8)
+    depths = np.zeros((num_frames, h, w), dtype=np.float16)
+    flows_fwd = np.zeros((max(0, num_frames - 1), h, w, 2), dtype=np.float16) if want_flow else None
+    flows_bwd = np.zeros((max(0, num_frames - 1), h, w, 2), dtype=np.float16) if want_flow else None
+    consumed: set[int] = set()
+    cb_errors: list[Exception] = []
+
+    def _consume_frame(f_idx: int, exr_path: str) -> None:
+        if f_idx in consumed or not os.path.isfile(exr_path):
+            return
+        try:
+            ch_map = _read_multilayer_exr_channels(exr_path)
+            idx_arr, dep_arr, vec_rgba = _extract_aux_passes_from_exr_dict(ch_map, want_flow=want_flow)
+            inst_masks[f_idx - 1] = np.clip(np.rint(idx_arr), 0.0, 255.0).astype(np.uint8)
+            d = np.where(dep_arr > 1e5, 0.0, dep_arr)
+            depths[f_idx - 1] = np.clip(d, 0.0, 65000.0).astype(np.float16)
+            if want_flow and vec_rgba is not None:
+                fl_f, fl_b = _blender_vector_pass_to_cv_flow(vec_rgba)
+                if f_idx < num_frames and flows_fwd is not None:
+                    flows_fwd[f_idx - 1] = fl_f.astype(np.float16)
+                if f_idx > 1 and flows_bwd is not None:
+                    flows_bwd[f_idx - 2] = fl_b.astype(np.float16)
+            consumed.add(f_idx)
+        finally:
+            try:
+                os.remove(exr_path)
+            except OSError:
+                pass
+
+    def _on_frame_written(scn, *_args) -> None:
+        f_cur = int(scn.frame_current)
+        if not (1 <= f_cur <= num_frames):
+            return
+        cand_paths = []
+        try:
+            cand_paths.append(scn.render.frame_path(frame=f_cur))
+        except Exception:
+            pass
+        cand_paths.append(os.path.join(tmp_dir, f"aux_ml_{f_cur:04d}.exr"))
+        for p in cand_paths:
+            if p and os.path.isfile(p):
+                try:
+                    _consume_frame(f_cur, p)
+                except Exception as exc:
+                    cb_errors.append(exc)
+                break
+
+    scene.frame_start = 1
+    scene.frame_end = int(num_frames)
+    scene.render.use_file_extension = True
+    scene.render.filepath = os.path.join(tmp_dir, "aux_ml_####.exr")
+
+    bpy.app.handlers.render_write.append(_on_frame_written)
+    try:
+        bpy.ops.render.render(animation=True)
+    finally:
+        if _on_frame_written in bpy.app.handlers.render_write:
+            bpy.app.handlers.render_write.remove(_on_frame_written)
+
+    if cb_errors:
+        raise cb_errors[0]
+
+    # Post-sweep fallback for any frame not already consumed in `render_write`
+    for f in range(1, num_frames + 1):
+        if f not in consumed:
+            p_def = os.path.join(tmp_dir, f"aux_ml_{f:04d}.exr")
+            p_fp = ""
+            try:
+                p_fp = scene.render.frame_path(frame=f)
+            except Exception:
+                pass
+            for p in (p_fp, p_def):
+                if p and os.path.isfile(p):
+                    _consume_frame(f, p)
+                    break
+
+    if len(consumed) != num_frames:
+        raise RuntimeError(
+            f"Streaming MultiLayer EXR render parsed {len(consumed)}/{num_frames} frames in `{tmp_dir}`."
+        )
+    return inst_masks, depths, flows_fwd, flows_bwd
+
+
+def _render_beauty_and_aux_single_pass(
+    scene,
+    num_frames: int,
+    vfi_stride: int,
+    tmp_dir: str,
+    film_transparent: bool,
+    export_flow_mode: str = "none",
+) -> tuple[str, dict, dict]:
+    """
+    Single-Pass Beauty + Geometric Aux Renderer (valid when `use_motion_blur=False` and `use_dof=False`):
+      - Main render output writes raw 32-bit uncompressed `OPEN_EXR_MULTILAYER` (`IndexOB`, `Depth`,
+        and full 4-channel `Vector.{X,Y,Z,W}` without Compositor vector truncation) streamed frame-by-frame;
+      - Minimal Compositor `File Output` node simultaneously saves the scene view-transformed (`AgX` /
+        `Standard`) 8-bit `beauty_####.png` sequence in the EXACT same Cycles `animation=True` pass!
+    Eliminates Pass 2 entirely (~2x fewer frames rendered + full `use_persistent_data=True` reuse).
+    """
+    import bpy
+
+    vl = scene.view_layers[0]
+    vl.use_pass_object_index = True
+    vl.use_pass_z = True
+    want_flow = export_flow_mode in ("adjacent", "vfi_4x")
+    vl.use_pass_vector = bool(want_flow)
+
+    prev_use_nodes = bool(scene.use_nodes)
+    prev_use_comp = bool(scene.render.use_compositing)
+    prev_fmt = str(scene.render.image_settings.file_format)
+    prev_depth = str(scene.render.image_settings.color_depth)
+    prev_codec = str(scene.render.image_settings.exr_codec)
+
+    scene.use_nodes = True
+    scene.render.use_compositing = True
+    nt = scene.node_tree
+    nt.nodes.clear()
+    rl = nt.nodes.new("CompositorNodeRLayers")
+    comp = nt.nodes.new("CompositorNodeComposite")
+    nt.links.new(rl.outputs["Image"], comp.inputs["Image"])
+
+    out_node = nt.nodes.new("CompositorNodeOutputFile")
+    out_node.base_path = tmp_dir
+    out_node.format.file_format = "PNG"
+    out_node.format.color_mode = "RGBA" if film_transparent else "RGB"
+    out_node.format.color_depth = "8"
+    out_node.format.compression = 15
+    if hasattr(out_node.format, "color_management"):
+        out_node.format.color_management = "FOLLOW_SCENE"
+    out_node.file_slots.clear()
+    slot = out_node.file_slots.new("beauty_")
+    if hasattr(slot, "use_node_format"):
+        slot.use_node_format = True
+    nt.links.new(rl.outputs["Image"], out_node.inputs[0])
+
+    scene.render.image_settings.file_format = "OPEN_EXR_MULTILAYER"
+    scene.render.image_settings.color_depth = "32"
+    scene.render.image_settings.exr_codec = "NONE"
+
+    try:
+        inst_masks, depths, flows_fwd, flows_bwd = _run_streaming_multilayer_exr_anim(
+            scene=scene, num_frames=num_frames, tmp_dir=tmp_dir, want_flow=want_flow
+        )
+    finally:
+        scene.use_nodes = prev_use_nodes
+        scene.render.use_compositing = prev_use_comp
+        scene.render.image_settings.file_format = prev_fmt
+        scene.render.image_settings.color_depth = prev_depth
+        scene.render.image_settings.exr_codec = prev_codec
+
+    aux_payload, geom_summary = _finalize_aux_payload_and_summary(
+        scene=scene,
+        inst_masks=inst_masks,
+        depths=depths,
+        flows_fwd=flows_fwd,
+        flows_bwd=flows_bwd,
+        num_frames=num_frames,
+        vfi_stride=vfi_stride,
+        want_flow=want_flow,
+        export_flow_mode=export_flow_mode,
+    )
+    return os.path.join(tmp_dir, "beauty_%04d.png"), aux_payload, geom_summary
+
+
+def _render_aux_geometry_passes(
+    scene,
+    num_frames: int,
+    vfi_stride: int,
+    tmp_dir: str,
+    export_flow_mode: str = "none",
+) -> tuple[dict, dict]:
+    """
+    Pass 2 (Clean, Unblurred Geometric Aux Render — used when Pass 1 enabled Motion Blur or DoF):
+      Disables Motion Blur, DoF, and OIDN; sets `samples=1, max_bounces=0` and runs ONE native
+      `animation=True` pass with `use_persistent_data=True` outputting streaming `OPEN_EXR_MULTILAYER`.
+    """
+    scene.render.use_motion_blur = False
+    scene.cycles.samples = 1
+    scene.cycles.use_adaptive_sampling = False
+    scene.cycles.use_denoising = False
+    scene.cycles.max_bounces = 0
+    scene.render.film_transparent = False
+    if scene.camera and scene.camera.data:
+        scene.camera.data.dof.use_dof = False
+
+    vl = scene.view_layers[0]
+    vl.use_pass_object_index = True
+    vl.use_pass_z = True
+    want_flow = export_flow_mode in ("adjacent", "vfi_4x")
+    vl.use_pass_vector = bool(want_flow)
+
+    prev_use_nodes = bool(scene.use_nodes)
+    prev_use_comp = bool(scene.render.use_compositing)
+    prev_fmt = str(scene.render.image_settings.file_format)
+    prev_depth = str(scene.render.image_settings.color_depth)
+    prev_codec = str(scene.render.image_settings.exr_codec)
+
+    scene.use_nodes = False
+    scene.render.use_compositing = False
+    scene.render.image_settings.file_format = "OPEN_EXR_MULTILAYER"
+    scene.render.image_settings.color_depth = "32"
+    scene.render.image_settings.exr_codec = "NONE"
+
+    try:
+        inst_masks, depths, flows_fwd, flows_bwd = _run_streaming_multilayer_exr_anim(
+            scene=scene, num_frames=num_frames, tmp_dir=tmp_dir, want_flow=want_flow
+        )
+    finally:
+        scene.use_nodes = prev_use_nodes
+        scene.render.use_compositing = prev_use_comp
+        scene.render.image_settings.file_format = prev_fmt
+        scene.render.image_settings.color_depth = prev_depth
+        scene.render.image_settings.exr_codec = prev_codec
+
+    return _finalize_aux_payload_and_summary(
+        scene=scene,
+        inst_masks=inst_masks,
+        depths=depths,
+        flows_fwd=flows_fwd,
+        flows_bwd=flows_bwd,
+        num_frames=num_frames,
+        vfi_stride=vfi_stride,
+        want_flow=want_flow,
+        export_flow_mode=export_flow_mode,
+    )
 
 
 def run_flow_calibration_test(output_dir: str, tmp_root: str) -> dict:
@@ -2422,8 +2707,17 @@ def run_flow_calibration_test(output_dir: str, tmp_root: str) -> dict:
     tmp_dir = os.path.join(tmp_root, f"flow_calib_{os.getpid()}")
     os.makedirs(tmp_dir, exist_ok=True)
     try:
-        rgb = _render_beauty_frames(scene, num_frames=3, tmp_dir=tmp_dir, film_transparent=False)
-        aux, _ = _render_aux_geometry_passes(scene, num_frames=3, vfi_stride=1, tmp_dir=tmp_dir, export_flow_mode="adjacent")
+        # Exercise the exact Single-Pass (`use_persistent_data=True` + `animation=True` + Beauty PNG +
+        # streaming MultiLayer EXR) code path so `STAGE=check_env` validates both speed & correctness!
+        png_pat, aux, _ = _render_beauty_and_aux_single_pass(
+            scene=scene,
+            num_frames=3,
+            vfi_stride=1,
+            tmp_dir=tmp_dir,
+            film_transparent=False,
+            export_flow_mode="adjacent",
+        )
+        rgb = _read_png_sequence_fast(png_pat, num_frames=3, h=160, w=256, ch=3, cleanup=True)
         mask1 = aux["instance_mask"][1] == 1  # middle frame 2
         fwd = aux["flow_fwd"][1].astype(np.float32)  # frame 2 -> 3
         bwd = aux["flow_bwd"][0].astype(np.float32)  # frame 2 -> 1
@@ -2580,6 +2874,7 @@ def render_clip_job(
         overrides=overrides,
     )
     use_plate_comp = bool(scene_meta.get("use_shadow_catcher_plate") and scene_meta.get("bg_img_abs_path"))
+    use_persistent = not bool(getattr(args, "no_persistent_data", False))
     dev_info = setup_cycles_a100(
         scene=scene,
         width=args.width,
@@ -2591,21 +2886,55 @@ def render_clip_job(
         shutter=args.shutter,
         view_transform=view_tf,
         film_transparent=use_plate_comp,
+        use_persistent_data=use_persistent,
         require_cuda=not args.allow_cpu_fallback,
     )
     scene_init_s = time.perf_counter() - t_init
 
+    want_aux = bool(args.export_aux_passes) or (float(args.aux_save_prob) > 0.0 and rng.random() < float(args.aux_save_prob))
+    can_single_pass_aux = want_aux and (not use_mblur) and (not use_dof)
+
     clip_tmp = os.path.join(tmp_root, f"p{os.getpid()}_{clip_name}")
     os.makedirs(clip_tmp, exist_ok=True)
     try:
+        aux_payload: Optional[dict] = None
+        aux_geom: Optional[dict] = None
+        aux_pass_s = 0.0
+        aux_render_mode = "none"
+
         t_ren = time.perf_counter()
-        if use_plate_comp:
+        if can_single_pass_aux:
+            aux_render_mode = "single_pass"
+            png_pat, aux_payload, aux_geom = _render_beauty_and_aux_single_pass(
+                scene=scene,
+                num_frames=args.num_frames,
+                vfi_stride=args.vfi_stride,
+                tmp_dir=clip_tmp,
+                film_transparent=use_plate_comp,
+                export_flow_mode=args.export_flow_mode,
+            )
+            cycles_render_s = time.perf_counter() - t_ren
+            t_enc = time.perf_counter()
+            if use_plate_comp:
+                raw_frames = _read_png_sequence_fast(
+                    png_pat, num_frames=args.num_frames, h=args.height, w=args.width, ch=4, cleanup=True
+                )
+                rgb_u8 = _composite_rgba_over_bg_plate(raw_frames, scene_meta["bg_img_abs_path"], rng)
+                _encode_rgb_frames_to_mp4(
+                    rgb_u8, out_mp4=mp4_path, fps=args.fps, crf=args.crf, gop=args.gop, preset=args.mp4_preset
+                )
+            else:
+                _encode_png_pattern_to_mp4(
+                    png_pat, out_mp4=mp4_path, fps=args.fps, crf=args.crf, gop=args.gop, preset=args.mp4_preset
+                )
+            mp4_encode_s = time.perf_counter() - t_enc
+        elif use_plate_comp:
             raw_frames = _render_beauty_frames(
                 scene=scene, num_frames=args.num_frames, tmp_dir=clip_tmp, film_transparent=True
             )
             cycles_render_s = time.perf_counter() - t_ren
-            rgb_u8 = _composite_rgba_over_bg_plate(raw_frames, scene_meta["bg_img_abs_path"], rng)
             t_enc = time.perf_counter()
+            rgb_u8 = _composite_rgba_over_bg_plate(raw_frames, scene_meta["bg_img_abs_path"], rng)
             _encode_rgb_frames_to_mp4(
                 rgb_u8, out_mp4=mp4_path, fps=args.fps, crf=args.crf, gop=args.gop, preset=args.mp4_preset
             )
@@ -2619,17 +2948,17 @@ def render_clip_job(
             )
             mp4_encode_s = time.perf_counter() - t_enc
 
-        aux_pass_s = 0.0
-        want_aux = bool(args.export_aux_passes) or (float(args.aux_save_prob) > 0.0 and rng.random() < float(args.aux_save_prob))
         if want_aux:
             t_aux = time.perf_counter()
-            aux_payload, aux_geom = _render_aux_geometry_passes(
-                scene=scene,
-                num_frames=args.num_frames,
-                vfi_stride=args.vfi_stride,
-                tmp_dir=clip_tmp,
-                export_flow_mode=args.export_flow_mode,
-            )
+            if aux_payload is None or aux_geom is None:
+                aux_render_mode = "pass2_clean"
+                aux_payload, aux_geom = _render_aux_geometry_passes(
+                    scene=scene,
+                    num_frames=args.num_frames,
+                    vfi_stride=args.vfi_stride,
+                    tmp_dir=clip_tmp,
+                    export_flow_mode=args.export_flow_mode,
+                )
             os.makedirs(os.path.dirname(aux_path), exist_ok=True)
             tmp_npz = f"{aux_path}.tmp.{os.getpid()}.npz"
             np.savez_compressed(tmp_npz, **aux_payload)
@@ -2654,6 +2983,8 @@ def render_clip_job(
                 "samples": samples,
                 "denoiser": dev_info["denoiser"],
                 "denoising_use_gpu": dev_info["denoising_use_gpu"],
+                "use_persistent_data": dev_info["use_persistent_data"],
+                "aux_render_mode": aux_render_mode,
                 "use_animated_seed": use_anim_seed,
                 "use_motion_blur": use_mblur,
                 "shutter": float(args.shutter) if use_mblur else 0.0,
@@ -2676,8 +3007,12 @@ def render_clip_job(
         )
         scene_meta.pop("timings_build", None)
         _atomic_write_json(meta_path, scene_meta)
-        return {"clip_name": clip_name, "resumed": False, "ok": True, "timings": scene_meta["timings"]}
+        return {"clip_name": clip_name, "resumed": False, "ok": True, "aux_render_mode": aux_render_mode, "timings": scene_meta["timings"]}
     finally:
+        try:
+            scene.render.use_persistent_data = False
+        except Exception:
+            pass
         shutil.rmtree(clip_tmp, ignore_errors=True)
 
 
@@ -2717,6 +3052,7 @@ def parse_args(raw_argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--use_dof", action="store_true")
     p.add_argument("--dof_prob", type=float, default=0.0, help="Per-clip prob of DoF when `--use_dof` is off (0.0 for clean Stage-1 preview; 0.35 for full train).")
     p.add_argument("--view_transform", choices=["AgX", "Standard"], default="AgX")
+    p.add_argument("--no_persistent_data", action="store_true", help="Disable Cycles `use_persistent_data` (slower; debugging only).")
     p.add_argument("--allow_cpu_fallback", action="store_true", help="Allow CPU fallback ONLY for local unit tests without CUDA.")
 
     # Assets, backgrounds, HDRIs & template mix
@@ -2864,8 +3200,9 @@ def main():
             results.append(res)
             if not res.get("resumed"):
                 tm = res.get("timings") or {}
+                amode = res.get("aux_render_mode", "none")
                 print(
-                    f"[Blender W{args.start_idx}/{args.stride}] {clip_name} ({tpl}) | "
+                    f"[Blender W{args.start_idx}/{args.stride}] {clip_name} ({tpl}, aux={amode}) | "
                     f"e2e={tm.get('e2e_s', 0):.2f}s (ren={tm.get('cycles_render_s', 0):.2f}s, "
                     f"aux={tm.get('aux_pass_s', 0):.2f}s, enc={tm.get('mp4_encode_s', 0):.2f}s)",
                     flush=True,

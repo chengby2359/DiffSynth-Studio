@@ -27,7 +27,9 @@ set -euo pipefail
 # ======================================================================================
 
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-/DATA/dgg/models}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+# Keep PyTorch torchrun at OMP_NUM_THREADS=1, while letting each Blender worker use BLENDER_THREADS
+# CPU cores for Cycles scene sync, BVH update, EXR/PNG I/O and FFmpeg libx264 encoding.
+BLENDER_THREADS="${BLENDER_THREADS:-8}"
 if [[ -n "${CONDA_PREFIX:-}" ]]; then
   export CUDA_HOME="${CONDA_PREFIX}"
 fi
@@ -82,10 +84,15 @@ BLENDER_VAL_DIR="${BLENDER_VAL_DIR:-./outputs/vfi_curation/synth_blender3d_val_v
 PREVIEW_CLIPS="${PREVIEW_CLIPS:-64}"
 BLENDER_CLIPS="${BLENDER_CLIPS:-6000}"
 VAL_CLIPS="${VAL_CLIPS:-64}"
+WIDTH="${WIDTH:-832}"
+HEIGHT="${HEIGHT:-480}"
+NUM_FRAMES="${NUM_FRAMES:-65}"
+FPS="${FPS:-60}"
 SAMPLES="${SAMPLES:-32}"
 CRF="${CRF:-14}"
 GOP="${GOP:-16}"
 SEED="${SEED:-42}"
+BENCH_CONFIGS="${BENCH_CONFIGS:-}"
 TEMPLATE_WEIGHTS="${TEMPLATE_WEIGHTS:-}"
 EXPORT_AUX_PASSES="${EXPORT_AUX_PASSES:-0}"
 AUX_SAVE_PROB="${AUX_SAVE_PROB:-0.0}"
@@ -121,15 +128,15 @@ run_check_env() {
   check_blender_bin
   mkdir -p "${BLENDER_PREVIEW_DIR}"
   echo "[Blender Check] Testing Cycles CUDA + GPU OIDN & checking --debug-cycles device logs..."
-  CUDA_VISIBLE_DEVICES=0 "${BLENDER_BIN}" -b --factory-startup --debug-cycles \
+  OMP_NUM_THREADS="${BLENDER_THREADS}" CUDA_VISIBLE_DEVICES=0 "${BLENDER_BIN}" -b -t "${BLENDER_THREADS}" --factory-startup --debug-cycles \
     --python examples/wanvideo/vfi/data_curation/blender_scene_worker.py -- \
     --mode check_env \
     --output_dir "${BLENDER_PREVIEW_DIR}" \
     --tmp_root "${SYNTH_TMP_ROOT}" \
     2>&1 | tee "${BLENDER_PREVIEW_DIR}/debug_cycles_probe.log" | grep -E "Blender Env Check|CUDA|OpenImageDenoise|Device" || true
 
-  echo "[Blender Check] Running known-motion flow sign & magnitude calibration test..."
-  CUDA_VISIBLE_DEVICES=0 "${BLENDER_BIN}" -b --factory-startup \
+  echo "[Blender Check] Running known-motion single-pass persistent-data flow calibration test..."
+  OMP_NUM_THREADS="${BLENDER_THREADS}" CUDA_VISIBLE_DEVICES=0 "${BLENDER_BIN}" -b -t "${BLENDER_THREADS}" --factory-startup \
     --python examples/wanvideo/vfi/data_curation/blender_scene_worker.py -- \
     --mode flow_calib \
     --output_dir "${BLENDER_PREVIEW_DIR}" \
@@ -199,20 +206,24 @@ launch_blender_parallel() {
   local pids=()
   local w_idx=0
 
-  echo "[Blender Launch] mode=${mode} | clips=${num_clips} | GPUs=${gpus} x ${w_per_gpu}w = ${total_workers} workers -> '${out_dir}'"
+  echo "[Blender Launch] mode=${mode} | clips=${num_clips} | ${WIDTH}x${HEIGHT}x${NUM_FRAMES}f@${FPS}fps | GPUs=${gpus} x ${w_per_gpu}w = ${total_workers} workers (threads/w=${BLENDER_THREADS}) -> '${out_dir}'"
   local t_start
   t_start="$(date +%s)"
 
   for ((g = 0; g < gpus; g++)); do
     for ((k = 0; k < w_per_gpu; k++)); do
       local cmd=(
-        "${BLENDER_BIN}" -b --factory-startup
+        "${BLENDER_BIN}" -b -t "${BLENDER_THREADS}" --factory-startup
         --python examples/wanvideo/vfi/data_curation/blender_scene_worker.py --
         --mode "${mode}"
         --output_dir "${out_dir}"
         --num_clips "${num_clips}"
         --start_idx "${w_idx}"
         --stride "${total_workers}"
+        --width "${WIDTH}"
+        --height "${HEIGHT}"
+        --num_frames "${NUM_FRAMES}"
+        --fps "${FPS}"
         --samples "${SAMPLES}"
         --crf "${CRF}"
         --gop "${GOP}"
@@ -230,7 +241,7 @@ launch_blender_parallel() {
         cmd+=("${extra_flags[@]}")
       fi
 
-      CUDA_VISIBLE_DEVICES="${g}" "${cmd[@]}" > "${out_dir}/logs/worker_${w_idx}.log" 2>&1 &
+      OMP_NUM_THREADS="${BLENDER_THREADS}" CUDA_VISIBLE_DEVICES="${g}" "${cmd[@]}" > "${out_dir}/logs/worker_${w_idx}.log" 2>&1 &
       pids+=($!)
       w_idx=$((w_idx + 1))
     done
@@ -259,6 +270,7 @@ run_score() {
     --synth_dir "${target_dir}"
     --source_dataset synth_blender3d
     --output_jsonl "${score_jsonl}"
+    --num_frames "${NUM_FRAMES}"
     --flow_backend "${FLOW_BACKEND}"
     --run_id "${run_id}"
   )
@@ -273,7 +285,7 @@ run_score() {
   [[ "${RESUME}" == "1" ]] && args+=(--resume)
 
   echo "[Score] Running unified post-encode MP4 240x416 SEA-RAFT scorer (GPUs=${NUM_GPUS}) -> '${score_jsonl}'..."
-  SCORE_RUN_ID="${run_id}" "${DIST_LAUNCHER[@]}" \
+  OMP_NUM_THREADS=1 SCORE_RUN_ID="${run_id}" "${DIST_LAUNCHER[@]}" \
     examples/wanvideo/vfi/data_curation/score_synth_clips.py "${args[@]}"
 }
 
@@ -321,29 +333,53 @@ run_viz_and_verify() {
 
 run_bench() {
   ensure_bg_pool
-  echo "[Bench] Running 1-GPU & 8-GPU throughput micro-benchmark (16 clips across all 6 templates)..."
-  for cfg in "1:1" "1:2" "${NUM_GPUS}:1" "${NUM_GPUS}:2"; do
+  local cfgs_str="${BENCH_CONFIGS:-1:1 1:2 ${NUM_GPUS}:1 ${NUM_GPUS}:2}"
+  local extra_bench=()
+  if [[ "${EXPORT_AUX_PASSES}" == "1" ]]; then
+    extra_bench+=(--export_aux_passes --export_flow_mode "${EXPORT_FLOW_MODE}")
+  fi
+  echo "[Bench] Running throughput micro-benchmark (${WIDTH}x${HEIGHT}x${NUM_FRAMES}f, spp=${SAMPLES}, aux=${EXPORT_AUX_PASSES}, cfgs='${cfgs_str}')..."
+  for cfg in ${cfgs_str}; do
     IFS=':' read -r g w <<< "${cfg}"
-    local bdir="${BLENDER_BENCH_DIR}/g${g}_w${w}_spp${SAMPLES}"
+    local bdir="${BLENDER_BENCH_DIR}/g${g}_w${w}_${WIDTH}x${HEIGHT}_f${NUM_FRAMES}_spp${SAMPLES}_aux${EXPORT_AUX_PASSES}"
     rm -rf "${bdir}"
-    RESUME=0 launch_blender_parallel "bench" "${bdir}" 16 "${g}" "${w}" "${BG_POOL_DIR}/bg_train_list.txt"
+    mkdir -p "${bdir}"
+    local t0 t1
+    t0="$(date +%s)"
+    RESUME=0 launch_blender_parallel "bench" "${bdir}" 16 "${g}" "${w}" "${BG_POOL_DIR}/bg_train_list.txt" "${extra_bench[@]}"
+    t1="$(date +%s)"
+    echo "$((t1 - t0))" > "${bdir}/wall_clock_s.txt"
   done
   python - "${BLENDER_BENCH_DIR}" <<'PY'
 import glob, json, os, sys
 import numpy as np
 root = sys.argv[1]
 rows = []
-for d in sorted(glob.glob(os.path.join(root, "g*_w*_spp*"))):
+for d in sorted(glob.glob(os.path.join(root, "g*_w*_*"))):
     metas = sorted(glob.glob(os.path.join(d, "meta", "*.json")))
-    e2e = [json.load(open(m))["timings"]["e2e_s"] for m in metas]
-    ren = [json.load(open(m))["timings"]["cycles_render_s"] for m in metas]
-    enc = [json.load(open(m))["timings"]["mp4_encode_s"] for m in metas]
+    if not metas:
+        continue
+    ms = [json.load(open(m)) for m in metas]
+    e2e = [x["timings"]["e2e_s"] for x in ms]
+    ren = [x["timings"]["cycles_render_s"] for x in ms]
+    aux = [x["timings"]["aux_pass_s"] for x in ms]
+    enc = [x["timings"]["mp4_encode_s"] for x in ms]
+    wc_p = os.path.join(d, "wall_clock_s.txt")
+    wall_s = float(open(wc_p).read().strip()) if os.path.isfile(wc_p) else 0.0
+    cpm = (len(ms) / (wall_s / 60.0)) if wall_s > 0 else 0.0
+    est_6k_h = (6000.0 / (len(ms) / wall_s) / 3600.0) if (wall_s > 0 and ms) else 0.0
     rows.append({
         "config": os.path.basename(d),
-        "clips": len(metas),
-        "per_clip_e2e_mean_s": round(float(np.mean(e2e)), 3) if e2e else 0.0,
-        "per_clip_render_mean_s": round(float(np.mean(ren)), 3) if ren else 0.0,
-        "per_clip_encode_mean_s": round(float(np.mean(enc)), 3) if enc else 0.0,
+        "clips": len(ms),
+        "wall_clock_s": round(wall_s, 1),
+        "clips_per_min": round(cpm, 2),
+        "est_6000_clips_hours": round(est_6k_h, 2),
+        "use_persistent_data": bool(ms[0].get("use_persistent_data", False)),
+        "aux_modes": sorted({str(x.get("aux_render_mode", "none")) for x in ms}),
+        "per_clip_e2e_mean_s": round(float(np.mean(e2e)), 3),
+        "per_clip_render_mean_s": round(float(np.mean(ren)), 3),
+        "per_clip_aux_mean_s": round(float(np.mean(aux)), 3),
+        "per_clip_encode_mean_s": round(float(np.mean(enc)), 3),
     })
 out_p = os.path.join(root, "bench_throughput_report.json")
 json.dump(rows, open(out_p, "w"), indent=2)
