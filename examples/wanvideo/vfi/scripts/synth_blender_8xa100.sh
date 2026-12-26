@@ -443,7 +443,11 @@ case "${STAGE}" in
     launch_blender_parallel "paired_ablation" "${BLENDER_PAIRED_DIR}" 64 "${NUM_GPUS}" "${WORKERS_PER_GPU}" \
       "${BG_POOL_DIR}/bg_train_list.txt"
     run_score "${BLENDER_PAIRED_DIR}"
-    run_viz_and_verify "${BLENDER_PREVIEW_DIR}" "${BLENDER_PAIRED_DIR}"
+    if [[ -f "${BLENDER_PREVIEW_DIR}/synth_blender_window_scores.jsonl" ]]; then
+      run_viz_and_verify "${BLENDER_PREVIEW_DIR}" "${BLENDER_PAIRED_DIR}"
+    else
+      run_viz_and_verify "${BLENDER_PAIRED_DIR}" "${BLENDER_PAIRED_DIR}"
+    fi
     ;;
   full)
     ensure_bg_pool

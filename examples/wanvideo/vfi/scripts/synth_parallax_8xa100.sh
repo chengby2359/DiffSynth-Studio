@@ -62,6 +62,10 @@ PREVIEW_DIR="${PREVIEW_DIR:-./outputs/vfi_curation/synth_parallax_preview_v2}"
 PREVIEW_CLIPS="${PREVIEW_CLIPS:-64}"
 SYNTH_DIR="${SYNTH_DIR:-./outputs/vfi_curation/synth_parallax_v2}"
 SYNTH_CLIPS="${SYNTH_CLIPS:-6000}"
+WIDTH="${WIDTH:-832}"
+HEIGHT="${HEIGHT:-480}"
+NUM_FRAMES="${NUM_FRAMES:-65}"
+FPS="${FPS:-60}"
 BG_LIST_FILE="${BG_LIST_FILE:-${BG_POOL_DIR}/bg_train_list.txt}"
 ARTICULATION_PROB="${ARTICULATION_PROB:-0.40}"
 
@@ -167,6 +171,10 @@ run_synth() {
     --output_dir "${target_dir}"
     --num_clips "${target_clips}"
     --images_dir "${BG_POOL_DIR}"
+    --width "${WIDTH}"
+    --height "${HEIGHT}"
+    --num_frames "${NUM_FRAMES}"
+    --fps "${FPS}"
     --output_format "${OUTPUT_FORMAT}"
     --crf "${CRF}"
     --gop "${GOP}"
@@ -198,7 +206,7 @@ run_synth() {
     args+=(--resume)
   fi
 
-  echo "[Synth] Rendering ${target_clips} clips (${OUTPUT_FORMAT}, CRF=${CRF}, g=${GOP}, GPUs=${NUM_GPUS}) -> '${target_dir}'..."
+  echo "[Synth] Rendering ${target_clips} clips (${WIDTH}x${HEIGHT}x${NUM_FRAMES}f@${FPS}fps, ${OUTPUT_FORMAT}, CRF=${CRF}, g=${GOP}, GPUs=${NUM_GPUS}) -> '${target_dir}'..."
   SYNTH_RUN_ID="${run_id}" "${DIST_LAUNCHER[@]}" \
     examples/wanvideo/vfi/data_curation/synthesize_parallax_vfi.py "${args[@]}"
 }

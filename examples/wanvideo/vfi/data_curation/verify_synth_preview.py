@@ -372,8 +372,15 @@ def run_wan22_vae_reconstructability_check(
     per_clip = []
     for rec in picked:
         abs_p = os.path.join(os.path.abspath(synth_dir), rec.path)
-        seq_u8 = _load_mp4_u8(abs_p, max_frames=rec.num_frames)
+        seq_u8 = _load_mp4_u8(abs_p, max_frames=min(rec.num_frames, 65))
         t_len, h, w, _ = seq_u8.shape
+        # Match Wan2.2 5B VAE spatial alignment (divisible by 16; downscale 1080p to 480x832 to avoid OOM/stride mismatch)
+        if (h, w) != (480, 832) and (h > 480 or w > 832 or h % 16 != 0 or w % 16 != 0):
+            seq_u8 = np.stack(
+                [np.asarray(Image.fromarray(fr).resize((832, 480), Image.Resampling.LANCZOS), dtype=np.uint8) for fr in seq_u8],
+                axis=0,
+            )
+            t_len, h, w, _ = seq_u8.shape
         x = torch.from_numpy(seq_u8).to(device=device, dtype=torch.bfloat16).permute(3, 0, 1, 2).unsqueeze(0)
         x = (x / 127.5) - 1.0  # (1, 3, T, H, W) in [-1, 1]
         lat = vae.encode(x, device=device, tiled=False)
