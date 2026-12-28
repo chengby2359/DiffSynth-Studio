@@ -56,6 +56,15 @@ from examples.wanvideo.vfi.data_curation.quality_metrics import (
     extract_sea_raft_uncertainty_heatmap,
     remove_affine_camera_flow,
 )
+from examples.wanvideo.vfi.vfi_roi_loss import (
+    VFI_ROI_ENDPOINT_MODES,
+    VFI_ROI_GRAD_METRIC_KEYS,
+    VFI_ROI_JACOBIAN_MODES,
+    VFI_ROI_LOSS_METRIC_KEYS,
+    VFI_ROI_LPIPS_NETS,
+    RankSynchronizedStratifiedGate,
+    VFIAlignedMotionRoIAuxLoss,
+)
 
 VFI_LOSS_MODES = ("standard", "vfi_motion")
 VFI_MOTION_WEIGHT_SOURCES = ("none", "flow_pwc", "flow_sea_raft", "struct_residual", "ltd")
@@ -118,11 +127,35 @@ class VFILossConfig:
     logit_normal_std: float = 1.0
     disable_bell_weight: bool = False
 
+    # Stage-2 Decoded Motion-RoI Perceptual & Semantic Supervision (default all 0.0 -> strictly off)
+    lambda_roi_pix: float = 0.0
+    lambda_roi_lpips: float = 0.0
+    lambda_roi_dino: float = 0.0
+    roi_lpips_net: str = "alex"
+    dinov3_model_path: Optional[str] = None
+    allow_random_roi_teachers_for_test: bool = False
+    roi_gate_sigma: float = 0.625
+    roi_sync_stratified_gate: bool = True
+    roi_endpoint_mode: str = "1step"
+    roi_vae_warmup_slots: int = 3
+    roi_vae_grad_checkpoint: bool = True
+    roi_supervise_keyframe: bool = False
+    roi_bg_floor: float = 0.05
+    roi_tail_frac: float = 0.05
+    roi_jacobian_mode: str = "bounded_inv_sigma2"
+    roi_jacobian_sigma_floor: float = 0.20
+    roi_log_grad_norms: bool = False
+    roi_debug_vis_dir: Optional[str] = None
+    roi_debug_vis_max_saves: int = 8
+
     def __post_init__(self) -> None:
         self.loss_mode = str(self.loss_mode).strip().lower()
         self.motion_weight_source = str(self.motion_weight_source).strip().lower()
         self.motion_mean_norm_mode = str(self.motion_mean_norm_mode).strip().lower()
         self.timestep_sampling = str(self.timestep_sampling).strip().lower()
+        self.roi_lpips_net = str(self.roi_lpips_net).strip().lower()
+        self.roi_endpoint_mode = str(self.roi_endpoint_mode).strip().lower()
+        self.roi_jacobian_mode = str(self.roi_jacobian_mode).strip().lower()
         self.motion_flow_proxy_size = (
             int(self.motion_flow_proxy_size[0]),
             int(self.motion_flow_proxy_size[1]),
@@ -186,6 +219,40 @@ class VFILossConfig:
             raise ValueError(f"`train_sigma_shift` must be > 0 when specified, got {self.train_sigma_shift}.")
         if float(self.logit_normal_std) <= 0.0:
             raise ValueError(f"`logit_normal_std` must be > 0, got {self.logit_normal_std}.")
+        if float(self.lambda_roi_pix) < 0.0 or float(self.lambda_roi_lpips) < 0.0 or float(self.lambda_roi_dino) < 0.0:
+            raise ValueError(
+                f"Decoded RoI lambdas must be >= 0, got pix={self.lambda_roi_pix}, "
+                f"lpips={self.lambda_roi_lpips}, dino={self.lambda_roi_dino}."
+            )
+        if self.roi_lpips_net not in VFI_ROI_LPIPS_NETS:
+            raise ValueError(f"Unsupported `roi_lpips_net='{self.roi_lpips_net}'`. Choose from {VFI_ROI_LPIPS_NETS}.")
+        if self.roi_endpoint_mode not in VFI_ROI_ENDPOINT_MODES:
+            raise ValueError(
+                f"Unsupported `roi_endpoint_mode='{self.roi_endpoint_mode}'`. Choose from {VFI_ROI_ENDPOINT_MODES}."
+            )
+        if self.roi_jacobian_mode not in VFI_ROI_JACOBIAN_MODES:
+            raise ValueError(
+                f"Unsupported `roi_jacobian_mode='{self.roi_jacobian_mode}'`. Choose from {VFI_ROI_JACOBIAN_MODES}."
+            )
+        if not (0.0 < float(self.roi_gate_sigma) <= 1.0):
+            raise ValueError(f"`roi_gate_sigma` must be in (0, 1], got {self.roi_gate_sigma}.")
+        if int(self.roi_vae_warmup_slots) < 1:
+            raise ValueError(f"`roi_vae_warmup_slots` must be >= 1, got {self.roi_vae_warmup_slots}.")
+        if float(self.roi_bg_floor) <= 0.0:
+            raise ValueError(f"`roi_bg_floor` must be > 0, got {self.roi_bg_floor}.")
+        if not (0.0 < float(self.roi_tail_frac) <= 1.0):
+            raise ValueError(f"`roi_tail_frac` must be in (0, 1], got {self.roi_tail_frac}.")
+        if float(self.roi_jacobian_sigma_floor) <= 0.0:
+            raise ValueError(f"`roi_jacobian_sigma_floor` must be > 0, got {self.roi_jacobian_sigma_floor}.")
+        if int(self.roi_debug_vis_max_saves) < 0:
+            raise ValueError(f"`roi_debug_vis_max_saves` must be >= 0, got {self.roi_debug_vis_max_saves}.")
+
+    def uses_decoded_roi(self) -> bool:
+        return (
+            float(self.lambda_roi_pix) > 0.0
+            or float(self.lambda_roi_lpips) > 0.0
+            or float(self.lambda_roi_dino) > 0.0
+        )
 
     def is_non_default_timestep_config(self) -> bool:
         return (
@@ -195,7 +262,7 @@ class VFILossConfig:
         )
 
     def uses_custom_engine(self) -> bool:
-        return (self.loss_mode != "standard") or self.is_non_default_timestep_config()
+        return (self.loss_mode != "standard") or self.is_non_default_timestep_config() or self.uses_decoded_roi()
 
     def uses_motion_weights(self) -> bool:
         return (
@@ -205,10 +272,9 @@ class VFILossConfig:
         )
 
     def requires_gt_pixels(self) -> bool:
-        return self.uses_motion_weights() and self.motion_weight_source in (
-            "flow_pwc",
-            "flow_sea_raft",
-            "struct_residual",
+        return self.uses_decoded_roi() or (
+            self.uses_motion_weights()
+            and self.motion_weight_source in ("flow_pwc", "flow_sea_raft", "struct_residual")
         )
 
     def to_dict(self) -> dict:
@@ -465,9 +531,10 @@ class VFIOfflineFlowMotionEstimator:
         o_fwd_list: list[torch.Tensor] = []
         o_bwd_list: list[torch.Tensor] = []
 
-        for i in range(0, n, self.batch_size):
-            a01 = img_a_01[i : i + self.batch_size].to(device=dev, dtype=torch.float32)
-            b01 = img_b_01[i : i + self.batch_size].to(device=dev, dtype=torch.float32)
+        chunk_bs = max(1, self.batch_size // 2) if self.backend == "sea_raft" else self.batch_size
+        for i in range(0, n, chunk_bs):
+            a01 = img_a_01[i : i + chunk_bs].to(device=dev, dtype=torch.float32)
+            b01 = img_b_01[i : i + chunk_bs].to(device=dev, dtype=torch.float32)
 
             if self.backend == "pwcnet":
                 fl_fwd = self._scorer.model(a01, b01).to(torch.float32)
@@ -919,11 +986,12 @@ class VFILossEngine:
         self,
         config: VFILossConfig,
         flow_estimator: Optional[VFIOfflineFlowMotionEstimator] = None,
-        aux_hook: Optional[Callable[..., tuple[torch.Tensor, dict[str, torch.Tensor]]]] = None,
+        aux_hook: Optional[Callable[..., tuple[Optional[torch.Tensor], dict[str, torch.Tensor]]]] = None,
     ):
         self.config = config
         self.aux_hook = aux_hook
         self.flow_estimator: Optional[VFIOfflineFlowMotionEstimator] = None
+        self.sync_gate: Optional[RankSynchronizedStratifiedGate] = None
 
         if self.config.uses_motion_weights() and self.config.motion_weight_source in ("flow_pwc", "flow_sea_raft"):
             if flow_estimator is not None:
@@ -940,6 +1008,35 @@ class VFILossEngine:
                     sea_raft_iters=self.config.sea_raft_iters,
                     allow_random_init_for_test=self.config.allow_random_flow_init_for_test,
                 )
+
+        if self.config.uses_decoded_roi():
+            if self.aux_hook is None:
+                self.aux_hook = VFIAlignedMotionRoIAuxLoss(self.config)
+            if self.config.roi_sync_stratified_gate and self.config.timestep_sampling == "uniform":
+                self.sync_gate = RankSynchronizedStratifiedGate(gate_sigma=self.config.roi_gate_sigma)
+
+    def configure_runtime(
+        self,
+        *,
+        base_seed: Optional[int] = None,
+        grad_accum: Optional[int] = None,
+        is_main_process: bool = True,
+    ) -> None:
+        if self.sync_gate is not None:
+            eff_seed = int(base_seed) if base_seed is not None else self.sync_gate.base_seed
+            eff_ga = int(grad_accum) if grad_accum is not None else self.sync_gate.grad_accum
+            self.sync_gate.configure(base_seed=eff_seed, grad_accum=eff_ga)
+        if self.aux_hook is not None and hasattr(self.aux_hook, "configure_runtime"):
+            self.aux_hook.configure_runtime(is_main_process=is_main_process)
+
+    def gate_state_dict(self) -> Optional[dict[str, int]]:
+        if self.sync_gate is None:
+            return None
+        return self.sync_gate.state_dict()
+
+    def load_gate_state_dict(self, state: Optional[dict]) -> None:
+        if self.sync_gate is not None and state is not None:
+            self.sync_gate.load_state_dict(state)
 
     @torch.no_grad()
     def compute_motion_weights(
@@ -1020,20 +1117,30 @@ class VFILossEngine:
         inputs = {**inputs_shared, **inputs_posi}
         gt_video_tensor = inputs.pop("vfi_gt_video_tensor", None)
         gt_keyframes_only = bool(inputs.pop("vfi_gt_keyframes_only", False))
+        raw_input_video = inputs.pop("vfi_raw_input_video", None)
 
         if "lora" in inputs:
             pipe.clear_lora(verbose=0)
             pipe.load_lora(pipe.dit, state_dict=inputs["lora"], hotload=True, verbose=0)
 
-        timestep_id = sample_vfi_timestep_id(
-            scheduler=pipe.scheduler,
-            min_timestep_boundary=inputs.get("min_timestep_boundary", 0.0),
-            max_timestep_boundary=inputs.get("max_timestep_boundary", 1.0),
-            sampling_mode=self.config.timestep_sampling,
-            logit_normal_mean=self.config.logit_normal_mean,
-            logit_normal_std=self.config.logit_normal_std,
-            generator=generator,
-        )
+        gate_hit: Optional[bool] = None
+        if self.sync_gate is not None:
+            timestep_id, gate_hit = self.sync_gate.sample_timestep_id(
+                scheduler=pipe.scheduler,
+                min_timestep_boundary=inputs.get("min_timestep_boundary", 0.0),
+                max_timestep_boundary=inputs.get("max_timestep_boundary", 1.0),
+                rank_generator=generator,
+            )
+        else:
+            timestep_id = sample_vfi_timestep_id(
+                scheduler=pipe.scheduler,
+                min_timestep_boundary=inputs.get("min_timestep_boundary", 0.0),
+                max_timestep_boundary=inputs.get("max_timestep_boundary", 1.0),
+                sampling_mode=self.config.timestep_sampling,
+                logit_normal_mean=self.config.logit_normal_mean,
+                logit_normal_std=self.config.logit_normal_std,
+                generator=generator,
+            )
         timestep = pipe.scheduler.timesteps[timestep_id].to(dtype=pipe.torch_dtype, device=pipe.device)
         sigma = pipe.scheduler.sigmas[timestep_id].to(dtype=torch.float32, device=pipe.device).reshape(())
 
@@ -1122,7 +1229,7 @@ class VFILossEngine:
         }
 
         if self.aux_hook is not None:
-            aux_loss, aux_metrics = self.aux_hook(
+            hook_kwargs = dict(
                 pipe=pipe,
                 inputs=inputs,
                 noise_pred=noise_pred,
@@ -1134,6 +1241,15 @@ class VFILossEngine:
                 m_lat_norm=m_lat_eff,
                 gt_video_tensor=gt_video_tensor,
             )
+            if isinstance(self.aux_hook, VFIAlignedMotionRoIAuxLoss):
+                hook_kwargs.update(
+                    gate_hit=gate_hit,
+                    raw_input_video=raw_input_video,
+                    gt_keyframes_only=gt_keyframes_only,
+                    has_first_frame=has_first_frame,
+                    loss_fm=loss_fm,
+                )
+            aux_loss, aux_metrics = self.aux_hook(**hook_kwargs)
             if aux_loss is not None:
                 loss_total = loss_total + aux_loss
             if aux_metrics:

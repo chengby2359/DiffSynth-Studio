@@ -4372,6 +4372,431 @@ def test_vfi_stateful_pause_resume_and_graceful_stop():
     print("  -> Passed!")
 
 
+def test_wan_vae38_functional_single_slot_decoder_and_grad_ckpt():
+    print("[Test 20] Verifying WanVideoVAE38 functional single-slot decoder (W_pre=3 parity, untouched _feat_map, checkpoint grad match & B=2 distinct slots)...")
+    from types import SimpleNamespace
+    from diffsynth.models.wan_video_vae import VideoVAE38_
+    from examples.wanvideo.vfi.vfi_roi_loss import decode_wan_vae_single_slot_functional
+
+    torch.manual_seed(2026)
+    z_dim = 4
+    vae_model = VideoVAE38_(
+        dim=16,
+        z_dim=z_dim,
+        dec_dim=16,
+        dim_mult=[1, 2, 2, 2],
+        num_res_blocks=1,
+        attn_scales=[],
+        temperal_downsample=[False, True, True],
+        dropout=0.0,
+    ).eval().requires_grad_(False)
+    scale = [torch.zeros(z_dim), torch.ones(z_dim)]
+    mini_vae = SimpleNamespace(model=vae_model, scale=scale, z_dim=z_dim, upsampling_factor=16)
+
+    # Full 5-slot latent (T_lat=5 -> 17 pixel frames, 32x32 spatial -> 2x2 latent)
+    z_full = torch.randn(1, z_dim, 5, 2, 2, dtype=torch.float32)
+    with torch.no_grad():
+        full_decoded = torch.clamp(vae_model.decode(z_full, scale), -1.0, 1.0)
+    assert full_decoded.shape == (1, 3, 17, 32, 32), f"Unexpected full decode shape: {tuple(full_decoded.shape)}"
+
+    # Install a sentinel on `vae_model._feat_map` to prove functional decode NEVER touches/mutates it
+    feat_map_sentinel = ["UNTOUCHED_SENTINEL"]
+    vae_model._feat_map = feat_map_sentinel
+
+    # 1) For k_star in {1, 2, 3}, W_pre=3 starts at slot 0 -> MUST be bit-exact to full decode!
+    for k_star in (1, 2, 3):
+        slot_dec = decode_wan_vae_single_slot_functional(
+            mini_vae, z_full, torch.tensor([k_star], dtype=torch.long), warmup_slots=3, grad_ckpt=False
+        )
+        assert slot_dec.shape == (1, 3, 4, 32, 32)
+        expected = full_decoded[:, :, 4 * k_star - 3 : 4 * k_star + 1]
+        diff = float((slot_dec - expected).abs().max().item())
+        assert diff < 1e-5, f"Expected bit-exact match for k_star={k_star} with W_pre=3, got max_diff={diff}"
+        assert vae_model._feat_map is feat_map_sentinel and vae_model._feat_map == ["UNTOUCHED_SENTINEL"], (
+            "Functional decoder must NEVER touch or mutate vae.model._feat_map!"
+        )
+
+    # 2) For k_star = 4 (truncated warmup s0=1..3), must run cleanly with finite output & small boundary diff
+    slot_dec4 = decode_wan_vae_single_slot_functional(
+        mini_vae, z_full, torch.tensor([4], dtype=torch.long), warmup_slots=3, grad_ckpt=False
+    )
+    assert slot_dec4.shape == (1, 3, 4, 32, 32) and torch.isfinite(slot_dec4).all()
+
+    # 3) Gradient checkpointing (`use_reentrant=False`) must match uncheckpointed gradients w.r.t. z_full with zero inplace errors
+    z_a = z_full.clone().requires_grad_(True)
+    z_b = z_full.clone().requires_grad_(True)
+    target = torch.randn(1, 3, 4, 32, 32)
+    out_a = decode_wan_vae_single_slot_functional(mini_vae, z_a, torch.tensor([2]), warmup_slots=3, grad_ckpt=False)
+    ((out_a - target) ** 2).mean().backward()
+    out_b = decode_wan_vae_single_slot_functional(mini_vae, z_b, torch.tensor([2]), warmup_slots=3, grad_ckpt=True)
+    ((out_b - target) ** 2).mean().backward()
+    assert z_a.grad is not None and z_b.grad is not None
+    grad_diff = float((z_a.grad - z_b.grad).abs().max().item())
+    assert grad_diff < 1e-5, f"Checkpointed single-slot VAE grad diverged: max_diff={grad_diff}"
+    # Warmup slots must receive zero gradient while target slot k*=2 receives non-zero gradient
+    assert float(z_b.grad[:, :, :2].abs().max().item()) == 0.0
+    assert float(z_b.grad[:, :, 2].abs().max().item()) > 1e-6
+    assert float(z_b.grad[:, :, 3:].abs().max().item()) == 0.0
+
+    # 4) B=2 with distinct per-sample slots [1, 3]
+    z_b2 = torch.cat([z_full, -0.5 * z_full], dim=0)
+    out_b2 = decode_wan_vae_single_slot_functional(
+        mini_vae, z_b2, torch.tensor([1, 3], dtype=torch.long), warmup_slots=3, grad_ckpt=False
+    )
+    assert out_b2.shape == (2, 3, 4, 32, 32)
+    assert float((out_b2[0:1] - full_decoded[:, :, 1:5]).abs().max().item()) < 1e-5
+    with torch.no_grad():
+        full_b1 = torch.clamp(vae_model.decode(-0.5 * z_full, scale), -1.0, 1.0)
+    assert float((out_b2[1:2] - full_b1[:, :, 9:13]).abs().max().item()) < 1e-5
+    print("  -> Passed!")
+
+
+def test_vfi_decoded_roi_aligned_loss_gate_and_ckpt_purity():
+    print("[Test 21] Verifying Stage-2 Motion-RoI Pixel+LPIPS+DINOv3 loss (sync gate, Wan midpoint, keyframes-only guard, visual PNG, grad ratios & ckpt purity)...")
+    import tempfile
+    from types import SimpleNamespace
+    from diffsynth.diffusion import FlowMatchScheduler
+    from diffsynth.models.wan_video_vae import VideoVAE38_
+    from examples.wanvideo.vfi.train_vfi import (
+        WanVFITrainingModule,
+        build_vfi_loss_config_from_args,
+        wan_vfi_parser,
+    )
+    from examples.wanvideo.vfi.vfi_loss import VFILossConfig, VFILossEngine
+    from examples.wanvideo.vfi.vfi_roi_loss import (
+        RankSynchronizedStratifiedGate,
+        VFIOfflineDifferentiableLPIPS,
+        VFIOfflineDINOv3Teacher,
+        _lazy_extract_slot_gt_rgb,
+        compute_wan_midpoint_sigma,
+    )
+
+    # 1) Analytic Wan midpoint closed-form check: u_mid = 0.5 * u_t => sigma_u = 5*sigma / (10 - 4*sigma)
+    sched = FlowMatchScheduler("Wan")
+    sched.set_timesteps(1000, training=True)
+    sig_625 = torch.tensor(0.625)
+    assert abs(float(compute_wan_midpoint_sigma(sig_625, shift=5.0).item()) - (5.0 / 12.0)) < 1e-6
+    sig_tiny = torch.tensor(0.01)
+    ratio_tiny = float(compute_wan_midpoint_sigma(sig_tiny, shift=5.0).item()) / 0.01
+    assert 0.499 <= ratio_tiny <= 0.505, f"Expected sigma_u/sigma_t -> 0.5 as sigma->0, got {ratio_tiny}"
+
+    # 2) RankSynchronizedStratifiedGate: 8 ranks 100% identical gate flags, strict 1/4 per grad_accum=4,
+    #    unbiased marginal distribution, bit-exact state_dict resume!
+    gates = [RankSynchronizedStratifiedGate(gate_sigma=0.625, base_seed=42, grad_accum=4) for _ in range(8)]
+    rank_gens = [torch.Generator().manual_seed(100 + r) for r in range(8)]
+    hits_r0 = []
+    t_ids_r0 = []
+    for step in range(400):
+        step_hits = []
+        for r in range(8):
+            tid, hit = gates[r].sample_timestep_id(sched, rank_generator=rank_gens[r])
+            step_hits.append(hit)
+            if r == 0:
+                hits_r0.append(hit)
+                t_ids_r0.append(int(tid.item()))
+                sig_v = float(sched.sigmas[int(tid.item())].item())
+                if hit:
+                    assert sig_v <= 0.625 + 1e-6
+                else:
+                    assert sig_v > 0.625 - 1e-6
+        assert len(set(step_hits)) == 1, f"All 8 ranks must share identical gate_hit at step {step}: {step_hits}"
+    for cyc in range(100):
+        assert sum(hits_r0[cyc * 4 : (cyc + 1) * 4]) == 1, f"Expected exactly 1 hit per 4-step cycle at cyc={cyc}"
+    assert abs(sum(hits_r0) / float(len(hits_r0)) - 0.25) < 1e-9
+
+    # State dict resume bit-exact check
+    g_a = RankSynchronizedStratifiedGate(gate_sigma=0.625, base_seed=77, grad_accum=4)
+    for _ in range(7):
+        g_a.sample_timestep_id(sched)
+    saved_st = g_a.state_dict()
+    g_b = RankSynchronizedStratifiedGate(gate_sigma=0.625, base_seed=999, grad_accum=1)
+    g_b.load_state_dict(saved_st)
+    for _ in range(20):
+        _, ha = g_a.sample_timestep_id(sched)
+        _, hb = g_b.sample_timestep_id(sched)
+        assert ha == hb, "Resumed sync gate diverged from continuous run!"
+
+    # 3) Zero-loss identity check (pred == gt => Pix/LPIPS/DINOv3 == 0) + anti-dilution 5% target weighting
+    lpips_t = VFIOfflineDifferentiableLPIPS(net="alex", allow_random_init_for_test=True)
+    dino_t = VFIOfflineDINOv3Teacher(allow_random_init_for_test=True)
+    img_a = torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0)
+    roi_map = torch.full((2, 1, 4, 4), 0.05)
+    roi_map[:, :, 1, 1] = 1.05  # localized fast motion patch
+    assert float(lpips_t.compute_roi_loss(img_a, img_a, roi_map).item()) < 1e-6
+    assert float(dino_t.compute_roi_mse_loss(img_a, img_a, roi_map).item()) < 1e-5
+    img_b = (img_a + 0.3 * torch.randn_like(img_a)).clamp(-1.0, 1.0)
+    assert float(lpips_t.compute_roi_loss(img_b, img_a, roi_map).item()) > 0.0
+    assert float(dino_t.compute_roi_mse_loss(img_b, img_a, roi_map).item()) > 0.0
+
+    # 4) Critical regression guard: `gt_keyframes_only=True` with k_star=1 MUST ignore subsampled 17-keyframe tensor
+    #    and slice true raw frames [1, 2, 3, 4] instead of keyframes [4, 8, 12, 16]!
+    raw_17_pil = [Image.fromarray(np.full((64, 64, 3), i * 10, dtype=np.uint8)) for i in range(17)]
+    fake_kf_tensor = torch.full((1, 3, 5, 64, 64), 0.99, dtype=torch.float32)  # wrong sentinel value!
+    stub_pre_pipe = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+    extracted = _lazy_extract_slot_gt_rgb(
+        pipe=stub_pre_pipe,
+        raw_input_video=raw_17_pil,
+        gt_video_tensor=fake_kf_tensor,
+        target_slots=torch.tensor([1], dtype=torch.long),
+        vfi_stride=4,
+        device=torch.device("cpu"),
+        gt_keyframes_only=True,
+    )
+    # Frame values 10, 20, 30, 40 mapped to [-1, 1]: (v/255)*2 - 1
+    expected_vals = [((v / 255.0) * 2.0 - 1.0) for v in (10, 20, 30, 40)]
+    for ti, ev in enumerate(expected_vals):
+        got = float(extracted[0, 0, ti, 0, 0].item())
+        assert abs(got - ev) < 1e-2, f"gt_keyframes_only guard failed at frame {ti}: got={got}, expected={ev}"
+
+    # 5) End-to-end backward (1step + 2step_midpoint + has_first_frame=False/True) + smoke visual PNG + ckpt purity
+    class _MiniVAE38Wrapper(torch.nn.Module):
+        def __init__(self, z_dim=48):
+            super().__init__()
+            self.z_dim = z_dim
+            self.upsampling_factor = 16
+            self.model = VideoVAE38_(
+                dim=16, z_dim=z_dim, dec_dim=16, dim_mult=[1, 2, 2, 2],
+                num_res_blocks=1, attn_scales=[], temperal_downsample=[False, True, True], dropout=0.0,
+            ).eval().requires_grad_(False)
+            self.scale = [torch.zeros(z_dim), torch.ones(z_dim)]
+
+        def encode(self, x, device, tiled=False, tile_size=None, tile_stride=None):
+            b, _, f, h, w = x.shape
+            t_l = (f - 1) // 4 + 1
+            h_l, w_l = h // 16, w // 16
+            x_sub = x[:, :, ::4]
+            pooled = torch.nn.functional.adaptive_avg_pool2d(
+                x_sub.permute(0, 2, 1, 3, 4).reshape(b * t_l, 3, h, w), (h_l, w_l)
+            ).reshape(b, t_l, 3, h_l, w_l).permute(0, 2, 1, 3, 4)
+            return pooled.repeat(1, self.z_dim // 3, 1, 1, 1).to(device=device)
+
+        def single_encode(self, x, device):
+            h_l, w_l = x.shape[3] // 16, x.shape[4] // 16
+            pooled = torch.nn.functional.adaptive_avg_pool2d(x[:, :, 0], (h_l, w_l))
+            return pooled.repeat(1, self.z_dim // 3, 1, 1).unsqueeze(2).to(device=device)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for ep_mode in ("1step", "2step_midpoint"):
+            vis_dir = os.path.join(tmpdir, f"vis_{ep_mode}")
+            dit = _make_mini_wan_dit(
+                in_dim=48, out_dim=48, seperated_timestep=False,
+                fuse_vae_embedding_in_latents=False, require_vae_embedding=False,
+            )
+            in_dim = compute_vfi_in_dim(base_in_dim=48, use_mask=True, vfi_cond_mode="framewise")
+            expand_wan_dit_for_vfi(dit, in_dim=in_dim, base_in_dim=48, vfi_cond_mode="framewise")
+            dit.train().requires_grad_(True)
+
+            pipe = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+            pipe.dit = dit
+            pipe.vae = _MiniVAE38Wrapper(z_dim=48)
+            pipe.scheduler = FlowMatchScheduler("Wan")
+            pipe.scheduler.set_timesteps(1000, training=True)
+            pipe.height_division_factor = 32
+            pipe.width_division_factor = 32
+            pipe.units = [u for u in pipe.units if u.__class__.__name__ != "WanVideoUnit_PromptEmbedder"]
+
+            loss_cfg = VFILossConfig(
+                loss_mode="vfi_motion",
+                motion_weight_source="flow_pwc",
+                motion_alpha=1.5,
+                motion_flow_proxy_size=(64, 64),
+                allow_random_flow_init_for_test=True,
+                allow_random_roi_teachers_for_test=True,
+                lambda_roi_pix=0.5,
+                lambda_roi_lpips=0.15,
+                lambda_roi_dino=0.10,
+                roi_gate_sigma=1.0,  # force 100% gate hit in unit test
+                roi_endpoint_mode=ep_mode,
+                roi_vae_warmup_slots=3,
+                roi_vae_grad_checkpoint=True,
+                roi_log_grad_norms=True,
+                roi_debug_vis_dir=vis_dir,
+                roi_debug_vis_max_saves=1,
+            )
+            engine = VFILossEngine(loss_cfg)
+            engine.configure_runtime(base_seed=42, grad_accum=4, is_main_process=True)
+
+            mod = object.__new__(WanVFITrainingModule)
+            torch.nn.Module.__init__(mod)
+            mod.pipe = pipe
+            mod.task = "sft"
+            mod.vfi_stride = 4
+            mod.vfi_channel_order = "latent_first"
+            mod.vfi_cond_mode = "framewise"
+            mod.vfi_pre_interp_mode = "linear"
+            mod.vfi_use_mask = True
+            mod.vfi_token_attn_mode = "bidirectional"
+            mod.vfi_base_in_dim = 48
+            mod.vfi_in_dim = in_dim
+            mod.use_fixed_prompt = True
+            mod.fixed_prompt = DEFAULT_VFI_FIXED_PROMPT
+            mod.cached_prompt_context = torch.randn(1, 4, 64)
+            mod.use_gradient_checkpointing = False
+            mod.use_gradient_checkpointing_offload = False
+            mod.extra_inputs = []
+            mod.fp8_models = None
+            mod.tiled = False
+            mod.tile_size = (30, 52)
+            mod.tile_stride = (15, 26)
+            mod.max_timestep_boundary = 1.0
+            mod.min_timestep_boundary = 0.0
+            mod.last_loss_components = None
+            mod.vfi_loss_config = loss_cfg
+            mod.vfi_loss_engine = engine
+
+            def _sft_fn(p, ish, ipo, ine, _m=mod):
+                lv, lm = _m.vfi_loss_engine.compute_loss(p, ish, ipo, ine)
+                _m.last_loss_components = lm
+                return lv
+
+            mod.task_to_loss = {"sft": _sft_fn, "sft:train": _sft_fn}
+
+            # Synthetic 9-frame 64x64 video (T_lat=3, 4x4 latent & 4x4 DINOv3 patch grid)
+            vid_9 = []
+            for ti in range(9):
+                arr = np.full((64, 64, 3), 40, dtype=np.uint8)
+                x0 = 4 + ti * 5
+                arr[16:40, x0 : min(64, x0 + 16), :] = 220
+                vid_9.append(Image.fromarray(arr))
+
+            loss_val = mod({"video": vid_9, "prompt": DEFAULT_VFI_FIXED_PROMPT})
+            assert torch.isfinite(loss_val) and float(loss_val.item()) > 0.0
+            loss_val.backward()
+            has_nonzero_grad = any(
+                p.grad is not None and torch.isfinite(p.grad).all() and float(p.grad.abs().max().item()) > 0.0
+                for p in dit.parameters()
+            )
+            assert has_nonzero_grad, f"Expected non-zero finite DiT gradients in ep_mode={ep_mode}!"
+            assert mod.last_loss_components is not None
+            for k_req in ("roi_pix", "roi_lpips", "roi_dino", "roi_total", "roi_gate_hit", "roi_jac_w", "roi_grad_ratio_pix"):
+                assert k_req in mod.last_loss_components, f"Missing metric `{k_req}`"
+            assert float(mod.last_loss_components["roi_gate_hit"].item()) == 1.0
+
+            # Verify visual comparison PNG created cleanly (max_saves=1 respected even on 2nd call)
+            pngs = [f for f in os.listdir(vis_dir) if f.endswith(".png")]
+            assert len(pngs) == 1, f"Expected 1 smoke visual PNG in {vis_dir}, got {pngs}"
+            with Image.open(os.path.join(vis_dir, pngs[0])) as im_vis:
+                assert im_vis.size == (4 * 64 + 3 * 4, 34 + 24 + 4 * 64 + 3 * 4), f"Unexpected vis PNG size: {im_vis.size}"
+            dit.zero_grad()
+            _ = mod({"video": vid_9, "prompt": DEFAULT_VFI_FIXED_PROMPT})
+            assert len([f for f in os.listdir(vis_dir) if f.endswith(".png")]) == 1, "max_saves=1 was exceeded!"
+
+            # Non-main process must write zero visual PNGs
+            vis_rank1 = os.path.join(tmpdir, f"vis_rank1_{ep_mode}")
+            loss_cfg.roi_debug_vis_dir = vis_rank1
+            engine.configure_runtime(base_seed=42, grad_accum=4, is_main_process=False)
+            _ = mod({"video": vid_9, "prompt": DEFAULT_VFI_FIXED_PROMPT})
+            assert not os.path.exists(vis_rank1), "Non-main rank must NOT write debug visual PNGs!"
+
+            # Exported trainable state_dict purity check (0 LPIPS / DINOv3 / PWC-Net keys!)
+            exported = mod.export_trainable_state_dict(mod.state_dict(), remove_prefix="pipe.dit.")
+            bad_keys = [k for k in exported if any(tok in k.lower() for tok in ("lpips", "dino", "pwc", "vae", "aux"))]
+            assert len(bad_keys) == 0, f"Frozen teacher keys leaked into exported DiT checkpoint: {bad_keys}"
+
+            # Also verify `has_first_frame=True` (fuse_vae_embedding_in_latents / first-frame pinned) path!
+            if ep_mode == "1step":
+                dit.zero_grad()
+                z_lat_ff = torch.randn(1, 48, 3, 4, 4)
+                y_ff = torch.cat([z_lat_ff.clone(), torch.zeros(1, 4, 3, 4, 4)], dim=1)
+                ff_shared = {
+                    "input_latents": z_lat_ff,
+                    "first_frame_latents": z_lat_ff[:, :, 0:1].clone(),
+                    "y": y_ff,
+                    "vfi_cond_mode": "framewise",
+                    "vfi_raw_input_video": vid_9,
+                    "vfi_gt_video_tensor": pipe.preprocess_video(vid_9[::4]),
+                    "vfi_gt_keyframes_only": True,
+                    "vfi_stride": 4,
+                    "vfi_channel_order": "latent_first",
+                    "vfi_use_mask": True,
+                    "use_gradient_checkpointing": False,
+                    "use_gradient_checkpointing_offload": False,
+                }
+                loss_ff, metrics_ff = engine.compute_loss(
+                    pipe, ff_shared, {"context": mod.cached_prompt_context}, {}
+                )
+                assert torch.isfinite(loss_ff) and float(metrics_ff["roi_gate_hit"].item()) == 1.0
+                loss_ff.backward()
+                assert any(
+                    p.grad is not None and torch.isfinite(p.grad).all() and float(p.grad.abs().max().item()) > 0.0
+                    for p in dit.parameters()
+                ), "Expected non-zero finite DiT gradients under has_first_frame=True!"
+
+    # 6) Verify `flow_sea_raft` backend path (batched fwd+bwd + Mixture-of-Laplace uncertainty) -> Stage-2 Motion-RoI
+    from examples.wanvideo.vfi.vfi_loss import VFIOfflineFlowMotionEstimator
+
+    class _FakeSeaRaftModel(torch.nn.Module):
+        def forward(self, im1_255, im2_255, iters=4, test_mode=True):
+            assert float(im1_255.max().item()) > 1.5, "SEA-RAFT must receive [0, 255] scale inputs!"
+            b_sz, _, hh, ww = im1_255.shape
+            flow = torch.zeros((b_sz, 2, hh, ww), device=im1_255.device, dtype=torch.float32)
+            flow[:, 0, hh // 4 : hh // 2, ww // 4 : ww // 2] = 18.0
+            info = torch.zeros((b_sz, 4, hh, ww), device=im1_255.device, dtype=torch.float32)
+            info[:, 0] = 2.0  # favor high-var component
+            info[:, 2, hh // 4 : hh // 2, ww // 4 : ww // 2] = 2.5
+            return {"flow": [flow], "info": [info]}
+
+    sea_est = VFIOfflineFlowMotionEstimator.__new__(VFIOfflineFlowMotionEstimator)
+    sea_est.backend = "sea_raft"
+    sea_est.proxy_size = (64, 64)
+    sea_est.sea_raft_iters = 4
+    sea_est.batch_size = 4
+    sea_est.custom_flow_fn = None
+    sea_est._loaded_device = torch.device("cpu")
+    sea_est._scorer = SimpleNamespace(
+        model=_FakeSeaRaftModel().eval(),
+        device=torch.device("cpu"),
+        use_amp=False,
+        proxy_h=64,
+        proxy_w=64,
+        sea_raft_var_min=0.0,
+        sea_raft_var_max=10.0,
+    )
+    a_test = torch.full((3, 3, 64, 64), 0.5)
+    b_test = torch.full((3, 3, 64, 64), 0.7)
+    fl_f, fl_b, oc_f, oc_b = sea_est.predict_bidirectional_keyframe_flows(a_test, b_test)
+    assert fl_f.shape == (3, 2, 64, 64) and fl_b.shape == (3, 2, 64, 64)
+    assert oc_f.shape == (3, 1, 64, 64) and oc_b.shape == (3, 1, 64, 64)
+    assert float(oc_f.max().item()) > 0.5 and float(oc_f.min().item()) == 0.0
+
+    # 7) CLI parser & build_vfi_loss_config_from_args round-trip (including `flow_sea_raft`)
+    parser = wan_vfi_parser()
+    parsed = parser.parse_args([
+        "--dataset_base_path", "/tmp/dummy",
+        "--vfi_loss_mode", "vfi_motion",
+        "--vfi_motion_weight_source", "flow_sea_raft",
+        "--vfi_sea_raft_repo_dir", "/DATA/cby/project/SEA-RAFT",
+        "--vfi_sea_raft_ckpt_path", "/DATA/cby/model.safetensors",
+        "--vfi_sea_raft_cfg", "config/eval/spring-M.json",
+        "--vfi_sea_raft_iters", "4",
+        "--vfi_lambda_roi_pix", "0.5",
+        "--vfi_lambda_roi_lpips", "0.15",
+        "--vfi_lambda_roi_dino", "0.10",
+        "--vfi_roi_lpips_net", "vgg",
+        "--vfi_dinov3_model_path", "/tmp/dinov3",
+        "--vfi_roi_gate_sigma", "0.625",
+        "--vfi_roi_endpoint_mode", "2step_midpoint",
+        "--vfi_roi_vae_warmup_slots", "3",
+        "--vfi_roi_bg_floor", "0.05",
+        "--vfi_roi_jacobian_mode", "bounded_inv_sigma",
+        "--vfi_roi_jacobian_sigma_floor", "0.15",
+        "--vfi_roi_log_grad_norms",
+        "--vfi_roi_debug_vis_dir", "/tmp/vis",
+        "--vfi_roi_debug_vis_max_saves", "6",
+    ])
+    cfg_rt = build_vfi_loss_config_from_args(parsed)
+    assert cfg_rt.uses_decoded_roi() is True
+    assert cfg_rt.motion_weight_source == "flow_sea_raft"
+    assert cfg_rt.sea_raft_repo_dir == "/DATA/cby/project/SEA-RAFT"
+    assert cfg_rt.sea_raft_ckpt_path == "/DATA/cby/model.safetensors"
+    assert cfg_rt.sea_raft_cfg == "config/eval/spring-M.json" and cfg_rt.sea_raft_iters == 4
+    assert cfg_rt.lambda_roi_pix == 0.5 and cfg_rt.lambda_roi_lpips == 0.15 and cfg_rt.lambda_roi_dino == 0.10
+    assert cfg_rt.roi_lpips_net == "vgg" and cfg_rt.dinov3_model_path == "/tmp/dinov3"
+    assert cfg_rt.roi_endpoint_mode == "2step_midpoint" and cfg_rt.roi_jacobian_mode == "bounded_inv_sigma"
+    assert cfg_rt.roi_log_grad_norms is True and cfg_rt.roi_debug_vis_dir == "/tmp/vis" and cfg_rt.roi_debug_vis_max_saves == 6
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -4392,4 +4817,6 @@ if __name__ == "__main__":
     test_vfi_reserved_timestep_and_shift_interface()
     test_vfi_launch_training_task_component_logging()
     test_vfi_stateful_pause_resume_and_graceful_stop()
-    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache, Stage-1 motion-focused loss, stateful pause/resume & multi-GPU tests passed!")
+    test_wan_vae38_functional_single_slot_decoder_and_grad_ckpt()
+    test_vfi_decoded_roi_aligned_loss_gate_and_ckpt_purity()
+    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache, Stage-1 & Stage-2 decoded Motion-RoI loss, stateful pause/resume & multi-GPU tests passed!")

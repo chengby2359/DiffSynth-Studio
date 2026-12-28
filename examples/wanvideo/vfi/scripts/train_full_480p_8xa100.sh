@@ -94,6 +94,26 @@ VFI_LOGIT_NORMAL_MEAN="${VFI_LOGIT_NORMAL_MEAN:-}"
 VFI_LOGIT_NORMAL_STD="${VFI_LOGIT_NORMAL_STD:-}"
 VFI_DISABLE_BELL_WEIGHT="${VFI_DISABLE_BELL_WEIGHT:-0}"
 
+# Stage-2 Decoded Motion-RoI Perceptual & Semantic Supervision (default empty/0 -> strictly off)
+VFI_LAMBDA_ROI_PIX="${VFI_LAMBDA_ROI_PIX:-}"
+VFI_LAMBDA_ROI_LPIPS="${VFI_LAMBDA_ROI_LPIPS:-}"
+VFI_LAMBDA_ROI_DINO="${VFI_LAMBDA_ROI_DINO:-}"
+VFI_ROI_LPIPS_NET="${VFI_ROI_LPIPS_NET:-}"
+VFI_DINOV3_MODEL_PATH="${VFI_DINOV3_MODEL_PATH:-}"
+VFI_ROI_GATE_SIGMA="${VFI_ROI_GATE_SIGMA:-}"
+VFI_ROI_DISABLE_SYNC_GATE="${VFI_ROI_DISABLE_SYNC_GATE:-0}"
+VFI_ROI_ENDPOINT_MODE="${VFI_ROI_ENDPOINT_MODE:-}"
+VFI_ROI_VAE_WARMUP_SLOTS="${VFI_ROI_VAE_WARMUP_SLOTS:-}"
+VFI_ROI_DISABLE_VAE_GRAD_CKPT="${VFI_ROI_DISABLE_VAE_GRAD_CKPT:-0}"
+VFI_ROI_SUPERVISE_KEYFRAME="${VFI_ROI_SUPERVISE_KEYFRAME:-0}"
+VFI_ROI_BG_FLOOR="${VFI_ROI_BG_FLOOR:-}"
+VFI_ROI_TAIL_FRAC="${VFI_ROI_TAIL_FRAC:-}"
+VFI_ROI_JACOBIAN_MODE="${VFI_ROI_JACOBIAN_MODE:-}"
+VFI_ROI_JACOBIAN_SIGMA_FLOOR="${VFI_ROI_JACOBIAN_SIGMA_FLOOR:-}"
+VFI_ROI_LOG_GRAD_NORMS="${VFI_ROI_LOG_GRAD_NORMS:-0}"
+VFI_ROI_DEBUG_VIS_DIR="${VFI_ROI_DEBUG_VIS_DIR:-}"
+VFI_ROI_DEBUG_VIS_MAX_SAVES="${VFI_ROI_DEBUG_VIS_MAX_SAVES:-}"
+
 # Guardrail: when MAX_TRAIN_STEPS is set and NUM_EPOCHS is not explicitly provided,
 # default NUM_EPOCHS=20 so smaller curated manifests (e.g. ablation_50k) are never truncated at 1 epoch.
 if [[ -z "${NUM_EPOCHS:-}" ]]; then
@@ -203,6 +223,60 @@ if [[ -n "${VFI_LOGIT_NORMAL_STD}" ]]; then
 fi
 if [[ "${VFI_DISABLE_BELL_WEIGHT}" == "1" || "${VFI_DISABLE_BELL_WEIGHT,,}" == "true" ]]; then
   VFI_EXTRA_ARGS+=(--vfi_disable_bell_weight)
+fi
+if [[ -n "${VFI_LAMBDA_ROI_PIX}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_lambda_roi_pix "${VFI_LAMBDA_ROI_PIX}")
+fi
+if [[ -n "${VFI_LAMBDA_ROI_LPIPS}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_lambda_roi_lpips "${VFI_LAMBDA_ROI_LPIPS}")
+fi
+if [[ -n "${VFI_LAMBDA_ROI_DINO}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_lambda_roi_dino "${VFI_LAMBDA_ROI_DINO}")
+fi
+if [[ -n "${VFI_ROI_LPIPS_NET}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_lpips_net "${VFI_ROI_LPIPS_NET}")
+fi
+if [[ -n "${VFI_DINOV3_MODEL_PATH}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_dinov3_model_path "${VFI_DINOV3_MODEL_PATH}")
+fi
+if [[ -n "${VFI_ROI_GATE_SIGMA}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_gate_sigma "${VFI_ROI_GATE_SIGMA}")
+fi
+if [[ "${VFI_ROI_DISABLE_SYNC_GATE}" == "1" || "${VFI_ROI_DISABLE_SYNC_GATE,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_disable_sync_gate)
+fi
+if [[ -n "${VFI_ROI_ENDPOINT_MODE}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_endpoint_mode "${VFI_ROI_ENDPOINT_MODE}")
+fi
+if [[ -n "${VFI_ROI_VAE_WARMUP_SLOTS}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_vae_warmup_slots "${VFI_ROI_VAE_WARMUP_SLOTS}")
+fi
+if [[ "${VFI_ROI_DISABLE_VAE_GRAD_CKPT}" == "1" || "${VFI_ROI_DISABLE_VAE_GRAD_CKPT,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_disable_vae_grad_ckpt)
+fi
+if [[ "${VFI_ROI_SUPERVISE_KEYFRAME}" == "1" || "${VFI_ROI_SUPERVISE_KEYFRAME,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_supervise_keyframe)
+fi
+if [[ -n "${VFI_ROI_BG_FLOOR}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_bg_floor "${VFI_ROI_BG_FLOOR}")
+fi
+if [[ -n "${VFI_ROI_TAIL_FRAC}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_tail_frac "${VFI_ROI_TAIL_FRAC}")
+fi
+if [[ -n "${VFI_ROI_JACOBIAN_MODE}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_jacobian_mode "${VFI_ROI_JACOBIAN_MODE}")
+fi
+if [[ -n "${VFI_ROI_JACOBIAN_SIGMA_FLOOR}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_jacobian_sigma_floor "${VFI_ROI_JACOBIAN_SIGMA_FLOOR}")
+fi
+if [[ "${VFI_ROI_LOG_GRAD_NORMS}" == "1" || "${VFI_ROI_LOG_GRAD_NORMS,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_log_grad_norms)
+fi
+if [[ -n "${VFI_ROI_DEBUG_VIS_DIR}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_debug_vis_dir "${VFI_ROI_DEBUG_VIS_DIR}")
+fi
+if [[ -n "${VFI_ROI_DEBUG_VIS_MAX_SAVES}" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_roi_debug_vis_max_saves "${VFI_ROI_DEBUG_VIS_MAX_SAVES}")
 fi
 
 ACCEL_EXTRA_ARGS=()

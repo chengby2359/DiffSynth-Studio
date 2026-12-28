@@ -77,6 +77,11 @@ try:
         VFI_LOSS_MODES,
         VFI_MOTION_MEAN_NORM_MODES,
         VFI_MOTION_WEIGHT_SOURCES,
+        VFI_ROI_ENDPOINT_MODES,
+        VFI_ROI_GRAD_METRIC_KEYS,
+        VFI_ROI_JACOBIAN_MODES,
+        VFI_ROI_LOSS_METRIC_KEYS,
+        VFI_ROI_LPIPS_NETS,
         VFI_TIMESTEP_SAMPLING_MODES,
         VFILossConfig,
         VFILossEngine,
@@ -87,6 +92,11 @@ except ImportError:
         VFI_LOSS_MODES,
         VFI_MOTION_MEAN_NORM_MODES,
         VFI_MOTION_WEIGHT_SOURCES,
+        VFI_ROI_ENDPOINT_MODES,
+        VFI_ROI_GRAD_METRIC_KEYS,
+        VFI_ROI_JACOBIAN_MODES,
+        VFI_ROI_LOSS_METRIC_KEYS,
+        VFI_ROI_LPIPS_NETS,
         VFI_TIMESTEP_SAMPLING_MODES,
         VFILossConfig,
         VFILossEngine,
@@ -1224,23 +1234,35 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                     "Train from raw video (`--task sft`) or switch `--vfi_motion_weight_source ltd`."
                 )
             src = loss_engine.config.motion_weight_source
-            if isinstance(raw_input_video, torch.Tensor):
-                gt_tensor = raw_input_video.to(device=self.pipe.device, dtype=torch.float32)
-                inputs_shared["vfi_gt_video_tensor"] = gt_tensor
-                inputs_shared["vfi_gt_keyframes_only"] = False
-            elif src in ("flow_pwc", "flow_sea_raft"):
-                stride = max(1, int(inputs_shared.get("vfi_stride", self.vfi_stride)))
-                key_frames = raw_input_video[::stride]
-                gt_tensor = self.pipe.preprocess_video(
-                    key_frames, torch_dtype=torch.float32, device=self.pipe.device
-                )
-                inputs_shared["vfi_gt_video_tensor"] = gt_tensor
-                inputs_shared["vfi_gt_keyframes_only"] = True
+            uses_motion_px = loss_engine.config.uses_motion_weights() and src in (
+                "flow_pwc",
+                "flow_sea_raft",
+                "struct_residual",
+            )
+            # Always attach zero-copy raw video reference so Stage-2 decoded Motion-RoI can lazily
+            # slice & preprocess ONLY the 4 frames of the selected high-motion slot k*.
+            inputs_shared["vfi_raw_input_video"] = raw_input_video
+            if uses_motion_px:
+                if isinstance(raw_input_video, torch.Tensor):
+                    gt_tensor = raw_input_video.to(device=self.pipe.device, dtype=torch.float32)
+                    inputs_shared["vfi_gt_video_tensor"] = gt_tensor
+                    inputs_shared["vfi_gt_keyframes_only"] = False
+                elif src in ("flow_pwc", "flow_sea_raft"):
+                    stride = max(1, int(inputs_shared.get("vfi_stride", self.vfi_stride)))
+                    key_frames = raw_input_video[::stride]
+                    gt_tensor = self.pipe.preprocess_video(
+                        key_frames, torch_dtype=torch.float32, device=self.pipe.device
+                    )
+                    inputs_shared["vfi_gt_video_tensor"] = gt_tensor
+                    inputs_shared["vfi_gt_keyframes_only"] = True
+                else:
+                    gt_tensor = self.pipe.preprocess_video(
+                        raw_input_video, torch_dtype=torch.float32, device=self.pipe.device
+                    )
+                    inputs_shared["vfi_gt_video_tensor"] = gt_tensor
+                    inputs_shared["vfi_gt_keyframes_only"] = False
             else:
-                gt_tensor = self.pipe.preprocess_video(
-                    raw_input_video, torch_dtype=torch.float32, device=self.pipe.device
-                )
-                inputs_shared["vfi_gt_video_tensor"] = gt_tensor
+                inputs_shared["vfi_gt_video_tensor"] = None
                 inputs_shared["vfi_gt_keyframes_only"] = False
             injected_gt_pixels = True
 
@@ -1250,6 +1272,7 @@ class WanVFITrainingModule(DiffusionTrainingModule):
             if injected_gt_pixels and isinstance(inputs, (tuple, list)) and len(inputs) > 0 and isinstance(inputs[0], dict):
                 inputs[0].pop("vfi_gt_video_tensor", None)
                 inputs[0].pop("vfi_gt_keyframes_only", None)
+                inputs[0].pop("vfi_raw_input_video", None)
         return loss
 
 
@@ -1517,6 +1540,25 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         )
     effective_grad_accum = post_prepare_grad_accum
 
+    unwrapped_model = model if args.enable_model_cpu_offload else accelerator.unwrap_model(model)
+    loss_engine_ref = getattr(unwrapped_model, "vfi_loss_engine", None)
+    if loss_engine_ref is not None and hasattr(loss_engine_ref, "configure_runtime"):
+        if dataloader_seed is not None:
+            sync_gate_seed = int(dataloader_seed)
+        else:
+            s_local = int(torch.randint(0, 2 ** 31 - 1, (1,)).item()) if accelerator.is_main_process else 0
+            if accelerator.num_processes > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+                s_t = torch.tensor([s_local], device=accelerator.device, dtype=torch.int64)
+                torch.distributed.broadcast(s_t, src=0)
+                sync_gate_seed = int(s_t.item())
+            else:
+                sync_gate_seed = s_local
+        loss_engine_ref.configure_runtime(
+            base_seed=sync_gate_seed,
+            grad_accum=effective_grad_accum,
+            is_main_process=accelerator.is_main_process,
+        )
+
     start_epoch_id = 0
     resume_epoch_micro_steps = 0
     completed_updates = 0
@@ -1547,6 +1589,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         resume_epoch_micro_steps = int(loaded_state.get("next_epoch_micro_steps", 0))
         last_saved_name = loaded_state.get("last_saved_weights_name")
         last_saved_state_micro_step = resumed_micro_steps
+        if loss_engine_ref is not None and loaded_state.get("vfi_roi_gate_state") is not None:
+            loss_engine_ref.load_gate_state_dict(loaded_state["vfi_roi_gate_state"])
 
         model_logger.num_steps = resumed_micro_steps
         if resumed_micro_steps > 0:
@@ -1598,6 +1642,11 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
             "vfi_use_mask": getattr(args, "vfi_use_mask", None),
             "vfi_loss_mode": getattr(args, "vfi_loss_mode", "standard"),
+            "vfi_roi_gate_state": (
+                loss_engine_ref.gate_state_dict()
+                if (loss_engine_ref is not None and hasattr(loss_engine_ref, "gate_state_dict"))
+                else None
+            ),
             "learning_rate": float(args.learning_rate),
             "warm_up_steps": int(args.warm_up_steps),
             "max_train_steps": int(args.max_train_steps) if args.max_train_steps is not None else None,
@@ -1629,9 +1678,13 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     window_nonfinite_gpu = torch.zeros((), device=accelerator.device, dtype=torch.int64) if log_train_stats else None
     total_nonfinite_gpu = torch.zeros((), device=accelerator.device, dtype=torch.int64) if log_train_stats else None
 
-    unwrapped_model = model if args.enable_model_cpu_offload else accelerator.unwrap_model(model)
-    loss_engine_ref = getattr(unwrapped_model, "vfi_loss_engine", None)
     track_loss_components = loss_engine_ref is not None
+    include_roi_log = bool(
+        loss_engine_ref is not None and loss_engine_ref.config.uses_decoded_roi()
+    )
+    include_roi_grad_log = bool(
+        include_roi_log and getattr(loss_engine_ref.config, "roi_log_grad_norms", False)
+    )
     comp_raw_keys = list(VFI_LOSS_METRIC_KEYS)
     comp_log_name_map = {
         "fm": "loss/fm",
@@ -1643,6 +1696,27 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         "motion_w_max": "stats/motion_w_max",
         "motion_top5_ratio": "stats/motion_top5_ratio",
     }
+    if include_roi_log:
+        comp_raw_keys.extend(VFI_ROI_LOSS_METRIC_KEYS)
+        comp_log_name_map.update(
+            {
+                "roi_pix": "loss/roi_pix",
+                "roi_lpips": "loss/roi_lpips",
+                "roi_dino": "loss/roi_dino",
+                "roi_total": "loss/roi_total",
+                "roi_gate_hit": "stats/roi_gate_hit",
+                "roi_jac_w": "stats/roi_jac_w",
+            }
+        )
+    if include_roi_grad_log:
+        comp_raw_keys.extend(VFI_ROI_GRAD_METRIC_KEYS)
+        comp_log_name_map.update(
+            {
+                "roi_grad_ratio_pix": "stats/roi_grad_ratio_pix",
+                "roi_grad_ratio_lpips": "stats/roi_grad_ratio_lpips",
+                "roi_grad_ratio_dino": "stats/roi_grad_ratio_dino",
+            }
+        )
     include_temp_2nd_log = bool(
         loss_engine_ref is not None and float(loss_engine_ref.config.lambda_temp_lat_2nd) > 0.0
     )
@@ -1851,6 +1925,14 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                                     f" w_max={pending_comp_log.get('stats/motion_w_max', 1.0):.3f}"
                                     f" top5_ratio={pending_comp_log.get('stats/motion_top5_ratio', 1.0):.3f}"
                                 )
+                                if include_roi_log:
+                                    comp_str += (
+                                        f" | roi(tot={pending_comp_log.get('loss/roi_total', 0.0):.4f},"
+                                        f" pix={pending_comp_log.get('loss/roi_pix', 0.0):.4f},"
+                                        f" lpips={pending_comp_log.get('loss/roi_lpips', 0.0):.4f},"
+                                        f" dino={pending_comp_log.get('loss/roi_dino', 0.0):.4f},"
+                                        f" gate={pending_comp_log.get('stats/roi_gate_hit', 0.0):.2f})"
+                                    )
                             print(
                                 f"[VFI Train Stats] update={completed_updates}/{target_str} | "
                                 f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f}{comp_str} | "
@@ -2311,6 +2393,46 @@ def wan_vfi_parser():
     parser.add_argument("--vfi_logit_normal_mean", type=float, default=0.0, help="Mean for `--vfi_timestep_sampling logit_normal` (default: 0.0).")
     parser.add_argument("--vfi_logit_normal_std", type=float, default=1.0, help="Std for `--vfi_timestep_sampling logit_normal` (default: 1.0).")
     parser.add_argument("--vfi_disable_bell_weight", default=False, action="store_true", help="Reserved Phase-3 toggle to set scheduler bell `training_weight` to 1.0.")
+
+    # Stage-2 Decoded Motion-RoI Perceptual & Semantic Supervision (`A1` Pilot & Shared Infrastructure; default all 0.0 -> off)
+    parser.add_argument("--vfi_lambda_roi_pix", type=float, default=0.0, help="Weight for decoded Motion-RoI Pixel MSE on selected slot interpolated frames (default: 0.0).")
+    parser.add_argument("--vfi_lambda_roi_lpips", type=float, default=0.0, help="Weight for decoded Motion-RoI spatially-aligned LPIPS (default: 0.0).")
+    parser.add_argument("--vfi_lambda_roi_dino", type=float, default=0.0, help="Weight for decoded Motion-RoI spatially-aligned DINOv3 unit-L2 patch MSE (default: 0.0).")
+    parser.add_argument(
+        "--vfi_roi_lpips_net",
+        choices=list(VFI_ROI_LPIPS_NETS),
+        default="alex",
+        help="Offline LPIPS backbone for decoded Motion-RoI LPIPS: `alex` (default) or `vgg`.",
+    )
+    parser.add_argument(
+        "--vfi_dinov3_model_path",
+        type=str,
+        default=None,
+        help="Local offline HuggingFace directory for `facebook/dinov3-vitb16-pretrain-lvd1689m`.",
+    )
+    parser.add_argument("--vfi_roi_gate_sigma", type=float, default=0.625, help="Upper sigma gate for decoded Motion-RoI supervision (default: 0.625 -> exact 25.0%% under Wan shift=5.0).")
+    parser.add_argument("--vfi_roi_disable_sync_gate", default=False, action="store_true", help="Disable 8-GPU rank-synchronized stratified gating (not recommended; reintroduces straggler skew).")
+    parser.add_argument(
+        "--vfi_roi_endpoint_mode",
+        choices=list(VFI_ROI_ENDPOINT_MODES),
+        default="1step",
+        help="Endpoint latent reconstruction mode for decoded RoI loss: `1step` (default) or `2step_midpoint` (analytic Wan midpoint 2-substep Rollout).",
+    )
+    parser.add_argument("--vfi_roi_vae_warmup_slots", type=int, default=3, help="Number of preceding causal slots warmed up under no_grad before single-slot VAE decode (default: 3).")
+    parser.add_argument("--vfi_roi_disable_vae_grad_ckpt", default=False, action="store_true", help="Disable activation checkpointing during single-slot VAE decode.")
+    parser.add_argument("--vfi_roi_supervise_keyframe", default=False, action="store_true", help="Supervise all 4 frames of causal slot k* instead of only the 3 pure interpolated frames [:3].")
+    parser.add_argument("--vfi_roi_bg_floor", type=float, default=0.05, help="Anti-dilution background floor `eps_bg` in `r_k* = m_lat_eff + eps_bg` (default: 0.05).")
+    parser.add_argument("--vfi_roi_tail_frac", type=float, default=0.05, help="Spatial upper-tail fraction for Top-1 high-motion slot selection (default: 0.05).")
+    parser.add_argument(
+        "--vfi_roi_jacobian_mode",
+        choices=list(VFI_ROI_JACOBIAN_MODES),
+        default="bounded_inv_sigma2",
+        help="Inverse-sigma Jacobian balancing mode for decoded RoI losses: `bounded_inv_sigma2` (default), `bounded_inv_sigma`, or `none`.",
+    )
+    parser.add_argument("--vfi_roi_jacobian_sigma_floor", type=float, default=0.20, help="Lower sigma clamp for bounded inverse-sigma Jacobian balancing (default: 0.20 -> max weight 9.77x at gate=0.625).")
+    parser.add_argument("--vfi_roi_log_grad_norms", default=False, action="store_true", help="Smoke diagnostic: log exact per-term gradient norm ratios vs FM loss entering DiT output head.")
+    parser.add_argument("--vfi_roi_debug_vis_dir", type=str, default=None, help="Optional directory (Rank-0 only) to save 4x4 visual comparison PNGs [GT | Decoded Pred | |Pred-GT|x3 | RoI Heatmap] during smoke runs.")
+    parser.add_argument("--vfi_roi_debug_vis_max_saves", type=int, default=8, help="Maximum number of smoke visual comparison PNG grids saved to `--vfi_roi_debug_vis_dir` (default: 8).")
     return parser
 
 
@@ -2347,6 +2469,24 @@ def build_vfi_loss_config_from_args(args) -> VFILossConfig:
         logit_normal_mean=float(getattr(args, "vfi_logit_normal_mean", 0.0)),
         logit_normal_std=float(getattr(args, "vfi_logit_normal_std", 1.0)),
         disable_bell_weight=bool(getattr(args, "vfi_disable_bell_weight", False)),
+        lambda_roi_pix=float(getattr(args, "vfi_lambda_roi_pix", 0.0)),
+        lambda_roi_lpips=float(getattr(args, "vfi_lambda_roi_lpips", 0.0)),
+        lambda_roi_dino=float(getattr(args, "vfi_lambda_roi_dino", 0.0)),
+        roi_lpips_net=getattr(args, "vfi_roi_lpips_net", "alex"),
+        dinov3_model_path=getattr(args, "vfi_dinov3_model_path", None),
+        roi_gate_sigma=float(getattr(args, "vfi_roi_gate_sigma", 0.625)),
+        roi_sync_stratified_gate=not bool(getattr(args, "vfi_roi_disable_sync_gate", False)),
+        roi_endpoint_mode=getattr(args, "vfi_roi_endpoint_mode", "1step"),
+        roi_vae_warmup_slots=int(getattr(args, "vfi_roi_vae_warmup_slots", 3)),
+        roi_vae_grad_checkpoint=not bool(getattr(args, "vfi_roi_disable_vae_grad_ckpt", False)),
+        roi_supervise_keyframe=bool(getattr(args, "vfi_roi_supervise_keyframe", False)),
+        roi_bg_floor=float(getattr(args, "vfi_roi_bg_floor", 0.05)),
+        roi_tail_frac=float(getattr(args, "vfi_roi_tail_frac", 0.05)),
+        roi_jacobian_mode=getattr(args, "vfi_roi_jacobian_mode", "bounded_inv_sigma2"),
+        roi_jacobian_sigma_floor=float(getattr(args, "vfi_roi_jacobian_sigma_floor", 0.20)),
+        roi_log_grad_norms=bool(getattr(args, "vfi_roi_log_grad_norms", False)),
+        roi_debug_vis_dir=getattr(args, "vfi_roi_debug_vis_dir", None),
+        roi_debug_vis_max_saves=int(getattr(args, "vfi_roi_debug_vis_max_saves", 8)),
     )
 
 
@@ -2496,6 +2636,16 @@ if __name__ == "__main__":
                 f"ts_sampling={vfi_loss_config.timestep_sampling} | "
                 f"disable_bell={vfi_loss_config.disable_bell_weight}"
             )
+            if vfi_loss_config.uses_decoded_roi():
+                print(
+                    f"[VFI Decoded RoI] pix={vfi_loss_config.lambda_roi_pix} | "
+                    f"lpips={vfi_loss_config.lambda_roi_lpips} ({vfi_loss_config.roi_lpips_net}) | "
+                    f"dino={vfi_loss_config.lambda_roi_dino} (path={vfi_loss_config.dinov3_model_path}) | "
+                    f"gate_sigma={vfi_loss_config.roi_gate_sigma} (sync={vfi_loss_config.roi_sync_stratified_gate}) | "
+                    f"endpoint={vfi_loss_config.roi_endpoint_mode} | warmup_slots={vfi_loss_config.roi_vae_warmup_slots} | "
+                    f"jac={vfi_loss_config.roi_jacobian_mode}(floor={vfi_loss_config.roi_jacobian_sigma_floor}) | "
+                    f"bg_floor={vfi_loss_config.roi_bg_floor} | vis_dir={vfi_loss_config.roi_debug_vis_dir}"
+                )
 
     dataset = OpenVidHDVFIDataset(
         base_path=args.dataset_base_path,
