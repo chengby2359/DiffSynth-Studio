@@ -706,7 +706,7 @@ def compute_wan_midpoint_sigma(sigma_t: torch.Tensor, shift: float = 5.0) -> tor
 def compute_roi_jacobian_weight(
     sigma_t: torch.Tensor,
     *,
-    mode: str = "bounded_inv_sigma2",
+    mode: str = "bounded_inv_sigma",
     gate_sigma: float = 0.625,
     sigma_floor: float = 0.20,
 ) -> torch.Tensor:

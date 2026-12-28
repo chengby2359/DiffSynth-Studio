@@ -209,15 +209,13 @@ bash examples/wanvideo/vfi/scripts/manage_vfi_train.sh logs
 ### 方式 E：Stage-2 解码 Motion-RoI 感知与语义监督（`run_roi_aligned_pilot_8xa100.sh` / `vfi_roi_loss.py`）
 - 全部逻辑独立于 `examples/wanvideo/vfi/vfi_roi_loss.py`（零 `diffsynth/` 核心改动、零推理开销；冻结离线 LPIPS 与 `DINOv3-ViT-B/16` 封装在非 `nn.Module` 容器中，导出 DiT `.safetensors` 与 `model_hash` 保持纯洁）。
 - 通过 `decode_wan_vae_single_slot_functional` 对 Top-1 高运动因果槽位做状态机安全单槽可微解码（默认前驱 3 槽无梯度预热 + `use_reentrant=False` 检查点，仅监督 3 帧纯插值帧）、8 卡同步分层门控（默认 `sigma <= 0.625`，精确 25% 触发且不改变单卡均匀时间步边际分布，支持 `--auto_resume` 断点保存）、防稀释 RoI 权重（`bg_floor=0.05`）及逆 $\sigma$ Jacobian 尺度平衡，并支持 `1step` 与解析 Wan 中点 `2step_midpoint` 端点推演。
-- [`scripts/run_roi_aligned_pilot_8xa100.sh`](scripts/run_roi_aligned_pilot_8xa100.sh) 默认以离线 `SEA-RAFT` 双向光流（含不确定性）作为运动权重源，支持 `STAGE={smoke, smoke_2step, a1_full, a1_no_pix, a1_2step, all, eval_only}`（`smoke` 默认跑 10 updates，输出梯度范数比诊断与 Rank-0 4×4 可视化对比图 `[GT | Pred | |Pred-GT|x3 | RoI]`）：
+- [`scripts/run_roi_aligned_pilot_8xa100.sh`](scripts/run_roi_aligned_pilot_8xa100.sh) 默认以多源 HFR 清单 `./outputs/vfi_curation/manifests_with_hfr/curated_main_100k.jsonl`（自动拼接多源 `DATASET_BASE_PATH`）与离线 `SEA-RAFT` 双向光流（含不确定性）作为运动权重源，并预置经 8× A100 冒烟梯度比校准后的默认超参（`VFI_ROI_JACOBIAN_MODE=bounded_inv_sigma`、`VFI_LAMBDA_ROI_PIX=0.50`、`VFI_LAMBDA_ROI_LPIPS=0.08`、`VFI_LAMBDA_ROI_DINO=0.07`），支持 `STAGE={smoke, smoke_2step, a1_full, a1_no_pix, a1_2step, all, eval_only}`（`smoke` 默认跑 10 updates，输出梯度范数比诊断与 Rank-0 4×4 可视化对比图 `[GT | Pred | |Pred-GT|x3 | RoI]`）：
 
 ```bash
 # 1) 10-update 冒烟体检（默认 STAGE=smoke，核对时延、显存、梯度范数比与 Rank-0 4×4 解码对齐可视化）
 STAGE=smoke \
 VFI_COND_MODE=framewise \
 RESUME_CKPT=./models/train/wan2.2_5b_main100k_lr6e5_framewise/step-12500.safetensors \
-VFI_DINOV3_MODEL_PATH=/DATA/dgg/models/facebook/dinov3-vitb16-pretrain-lvd1689m \
-METRIC_WEIGHTS_DIR=./vfi_metric_weights \
 bash examples/wanvideo/vfi/scripts/run_roi_aligned_pilot_8xa100.sh
 
 # 2) 1,000-update 正式 Pilot 对照（a1_full / a1_no_pix / a1_2step / all，支持 MODE=posttrain 或 scratch）
@@ -225,17 +223,15 @@ STAGE=a1_full \
 MODE=posttrain \
 VFI_COND_MODE=framewise \
 RESUME_CKPT=./models/train/wan2.2_5b_main100k_lr6e5_framewise/step-12500.safetensors \
-VFI_DINOV3_MODEL_PATH=/DATA/dgg/models/facebook/dinov3-vitb16-pretrain-lvd1689m \
-METRIC_WEIGHTS_DIR=./vfi_metric_weights \
 MANIFEST_JSON=./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
 bash examples/wanvideo/vfi/scripts/run_roi_aligned_pilot_8xa100.sh
 
 # 3) 单独使用 train_full_480p_8xa100.sh 透传 Stage-2 Decoded RoI 环境变量（默认留空/0 严格关闭）：
 #    VFI_LOSS_MODE=vfi_motion VFI_MOTION_WEIGHT_SOURCE=flow_sea_raft \
-#    VFI_LAMBDA_ROI_PIX=0.50 VFI_LAMBDA_ROI_LPIPS=0.15 VFI_LAMBDA_ROI_DINO=0.10 \
-#    VFI_DINOV3_MODEL_PATH=/path/to/dinov3-vitb16-pretrain-lvd1689m \
+#    VFI_LAMBDA_ROI_PIX=0.50 VFI_LAMBDA_ROI_LPIPS=0.08 VFI_LAMBDA_ROI_DINO=0.07 \
+#    VFI_DINOV3_MODEL_PATH=/DATA/cby/utils/downloader/DownloadTool-master/facebook/dinov3-vitb16-pretrain-lvd1689m \
 #    VFI_ROI_ENDPOINT_MODE=1step|2step_midpoint VFI_ROI_GATE_SIGMA=0.625 \
-#    VFI_ROI_JACOBIAN_MODE=bounded_inv_sigma2 VFI_ROI_LOG_GRAD_NORMS=1 VFI_ROI_DEBUG_VIS_DIR=./outputs/roi_vis
+#    VFI_ROI_JACOBIAN_MODE=bounded_inv_sigma VFI_ROI_LOG_GRAD_NORMS=1 VFI_ROI_DEBUG_VIS_DIR=./outputs/roi_vis
 ```
 
 ---

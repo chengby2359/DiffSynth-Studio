@@ -2426,10 +2426,10 @@ def wan_vfi_parser():
     parser.add_argument(
         "--vfi_roi_jacobian_mode",
         choices=list(VFI_ROI_JACOBIAN_MODES),
-        default="bounded_inv_sigma2",
-        help="Inverse-sigma Jacobian balancing mode for decoded RoI losses: `bounded_inv_sigma2` (default), `bounded_inv_sigma`, or `none`.",
+        default="bounded_inv_sigma",
+        help="Inverse-sigma Jacobian balancing mode for decoded RoI losses: `bounded_inv_sigma` (default, linear inverse-sigma up to 3.125x), `bounded_inv_sigma2`, or `none`.",
     )
-    parser.add_argument("--vfi_roi_jacobian_sigma_floor", type=float, default=0.20, help="Lower sigma clamp for bounded inverse-sigma Jacobian balancing (default: 0.20 -> max weight 9.77x at gate=0.625).")
+    parser.add_argument("--vfi_roi_jacobian_sigma_floor", type=float, default=0.20, help="Lower sigma clamp for bounded inverse-sigma Jacobian balancing (default: 0.20 -> max weight 3.125x under `bounded_inv_sigma` or 9.77x under `bounded_inv_sigma2` at gate=0.625).")
     parser.add_argument("--vfi_roi_log_grad_norms", default=False, action="store_true", help="Smoke diagnostic: log exact per-term gradient norm ratios vs FM loss entering DiT output head.")
     parser.add_argument("--vfi_roi_debug_vis_dir", type=str, default=None, help="Optional directory (Rank-0 only) to save 4x4 visual comparison PNGs [GT | Decoded Pred | |Pred-GT|x3 | RoI Heatmap] during smoke runs.")
     parser.add_argument("--vfi_roi_debug_vis_max_saves", type=int, default=8, help="Maximum number of smoke visual comparison PNG grids saved to `--vfi_roi_debug_vis_dir` (default: 8).")
@@ -2482,7 +2482,7 @@ def build_vfi_loss_config_from_args(args) -> VFILossConfig:
         roi_supervise_keyframe=bool(getattr(args, "vfi_roi_supervise_keyframe", False)),
         roi_bg_floor=float(getattr(args, "vfi_roi_bg_floor", 0.05)),
         roi_tail_frac=float(getattr(args, "vfi_roi_tail_frac", 0.05)),
-        roi_jacobian_mode=getattr(args, "vfi_roi_jacobian_mode", "bounded_inv_sigma2"),
+        roi_jacobian_mode=getattr(args, "vfi_roi_jacobian_mode", "bounded_inv_sigma"),
         roi_jacobian_sigma_floor=float(getattr(args, "vfi_roi_jacobian_sigma_floor", 0.20)),
         roi_log_grad_norms=bool(getattr(args, "vfi_roi_log_grad_norms", False)),
         roi_debug_vis_dir=getattr(args, "vfi_roi_debug_vis_dir", None),

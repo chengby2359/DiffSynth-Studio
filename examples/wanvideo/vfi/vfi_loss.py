@@ -142,7 +142,7 @@ class VFILossConfig:
     roi_supervise_keyframe: bool = False
     roi_bg_floor: float = 0.05
     roi_tail_frac: float = 0.05
-    roi_jacobian_mode: str = "bounded_inv_sigma2"
+    roi_jacobian_mode: str = "bounded_inv_sigma"
     roi_jacobian_sigma_floor: float = 0.20
     roi_log_grad_norms: bool = False
     roi_debug_vis_dir: Optional[str] = None

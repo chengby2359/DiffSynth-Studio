@@ -78,7 +78,7 @@ EXCLUDE_VIDEOS_TXT="${EXCLUDE_VIDEOS_TXT:-./outputs/vfi_manifests/openvidhd_val_
 USE_MANIFEST_WEIGHTS="${USE_MANIFEST_WEIGHTS:-0}"
 RESUME_CKPT="${RESUME_CKPT:-}"
 METRIC_WEIGHTS_DIR="${METRIC_WEIGHTS_DIR:-./vfi_metric_weights}"
-VFI_DINOV3_MODEL_PATH="${VFI_DINOV3_MODEL_PATH:-}"
+VFI_DINOV3_MODEL_PATH="${VFI_DINOV3_MODEL_PATH:-/DATA/cby/utils/downloader/DownloadTool-master/facebook/dinov3-vitb16-pretrain-lvd1689m}"
 
 case "${MODE,,}" in
   posttrain)
@@ -123,16 +123,18 @@ SEA_RAFT_CKPT_PATH="${SEA_RAFT_CKPT_PATH:-/DATA/cby/utils/downloader/DownloadToo
 SEA_RAFT_CFG="${SEA_RAFT_CFG:-config/eval/spring-M.json}"
 SEA_RAFT_ITERS="${SEA_RAFT_ITERS:-4}"
 
-# Stage-2 Decoded Motion-RoI defaults (overridable via env after smoke grad-norm calibration)
+# Stage-2 Decoded Motion-RoI defaults (calibrated from 8x A100 smoke grad-norm diagnostics:
+#   `bounded_inv_sigma` eliminates 4.02x low-sigma LPIPS spikes under Wan bell weight;
+#   `0.50 / 0.08 / 0.07` balances gated-step grad ratios to ~0.21 / 0.42 / 0.30 vs FM [total ~0.93x])
 VFI_LAMBDA_ROI_PIX="${VFI_LAMBDA_ROI_PIX:-0.50}"
-VFI_LAMBDA_ROI_LPIPS="${VFI_LAMBDA_ROI_LPIPS:-0.15}"
-VFI_LAMBDA_ROI_DINO="${VFI_LAMBDA_ROI_DINO:-0.10}"
+VFI_LAMBDA_ROI_LPIPS="${VFI_LAMBDA_ROI_LPIPS:-0.08}"
+VFI_LAMBDA_ROI_DINO="${VFI_LAMBDA_ROI_DINO:-0.07}"
 VFI_ROI_LPIPS_NET="${VFI_ROI_LPIPS_NET:-alex}"
 VFI_ROI_GATE_SIGMA="${VFI_ROI_GATE_SIGMA:-0.625}"
 VFI_ROI_BG_FLOOR="${VFI_ROI_BG_FLOOR:-0.05}"
 VFI_ROI_TAIL_FRAC="${VFI_ROI_TAIL_FRAC:-0.05}"
 VFI_ROI_VAE_WARMUP_SLOTS="${VFI_ROI_VAE_WARMUP_SLOTS:-3}"
-VFI_ROI_JACOBIAN_MODE="${VFI_ROI_JACOBIAN_MODE:-bounded_inv_sigma2}"
+VFI_ROI_JACOBIAN_MODE="${VFI_ROI_JACOBIAN_MODE:-bounded_inv_sigma}"
 VFI_ROI_JACOBIAN_SIGMA_FLOOR="${VFI_ROI_JACOBIAN_SIGMA_FLOOR:-0.20}"
 VFI_ROI_SUPERVISE_KEYFRAME="${VFI_ROI_SUPERVISE_KEYFRAME:-0}"
 VFI_ROI_LOG_GRAD_NORMS="${VFI_ROI_LOG_GRAD_NORMS:-0}"
