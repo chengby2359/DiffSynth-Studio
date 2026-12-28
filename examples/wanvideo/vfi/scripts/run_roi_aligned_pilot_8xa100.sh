@@ -25,10 +25,9 @@ set -euo pipefail
 #   - STAGE=all:                   Run `a1_full -> a1_no_pix -> a1_2step` sequentially + eval + summary.
 #   - STAGE=eval_only:             Skip training; evaluate existing pilot checkpoints & compare benchmarks.
 #
-# Example (Smoke test first — ~5 min on 8x A100; SEA-RAFT paths default to /DATA/cby/...):
+# Example (Smoke test first — ~5 min on 8x A100; HFR manifest, multi-source roots & SEA-RAFT default to /DATA/cby/...):
 #   STAGE=smoke \
 #   RESUME_CKPT=./models/train/wan2.2_5b_main100k_lr6e5_framewise/step-12500.safetensors \
-#   VIDEOS_DIR=/ssd/ssd0/mnt_206/02_data/04_raw_aigc_data/video_interpolation/nkp37/OpenVid-1M/video_folder \
 #   VFI_DINOV3_MODEL_PATH=/DATA/dgg/models/facebook/dinov3-vitb16-pretrain-lvd1689m \
 #   bash examples/wanvideo/vfi/scripts/run_roi_aligned_pilot_8xa100.sh
 # ======================================================================================
@@ -48,10 +47,35 @@ VFI_USE_MASK="${VFI_USE_MASK:-1}"
 VFI_CHANNEL_ORDER="${VFI_CHANNEL_ORDER:-latent_first}"
 OFFLINE="${OFFLINE:-1}"
 
-# Data, checkpoints & offline teacher paths
-VIDEOS_DIR="${VIDEOS_DIR:-/ssd/ssd0/mnt_206/02_data/04_raw_aigc_data/video_interpolation/nkp37/OpenVid-1M/video_folder}"
-CURATED_MANIFEST="${CURATED_MANIFEST:-./outputs/vfi_curation/manifests/curated_full_100k.jsonl}"
+# Data, multi-source HFR roots, checkpoints & offline teacher paths (aligned with manage_vfi_train.sh)
+HFR_ROOT="${HFR_ROOT:-/DATA/cby/data/vfi_hfr}"
+OPENVID_VIDEOS_DIR="${OPENVID_VIDEOS_DIR:-${VIDEOS_DIR:-/ssd/ssd0/mnt_206/02_data/04_raw_aigc_data/video_interpolation/nkp37/OpenVid-1M/video_folder}}"
+INTER4K_DIR="${INTER4K_DIR:-${HFR_ROOT}/inter4k_1080p_train}"
+XTRAIN_DIR="${XTRAIN_DIR:-${HFR_ROOT}/x4k1000fps_train}"
+SPORTSSLOMO_DIR="${SPORTSSLOMO_DIR:-${HFR_ROOT}/sportsslomo}"
+ADOBE240_DIR="${ADOBE240_DIR:-${HFR_ROOT}/adobe240fps}"
+BVI_HFR_DIR="${BVI_HFR_DIR:-${HFR_ROOT}/bvi_hfr}"
+BVI_VFI_DIR="${BVI_VFI_DIR:-${HFR_ROOT}/bvi_vfi}"
+SYNTH_PARALLAX_DIR="${SYNTH_PARALLAX_DIR:-./outputs/vfi_curation/synth_parallax_v2}"
+SYNTH_BLENDER_DIR="${SYNTH_BLENDER_DIR:-./outputs/vfi_curation/synth_blender3d_v1}"
+
+build_default_multi_base_path() {
+  local spec="openvidhd=${OPENVID_VIDEOS_DIR}"
+  [[ -d "${INTER4K_DIR}" ]] && spec="${spec},inter4k=${INTER4K_DIR}"
+  [[ -d "${XTRAIN_DIR}" ]] && spec="${spec},x4k1000fps_train=${XTRAIN_DIR}"
+  [[ -d "${SPORTSSLOMO_DIR}" ]] && spec="${spec},sportsslomo=${SPORTSSLOMO_DIR}"
+  [[ -d "${ADOBE240_DIR}" ]] && spec="${spec},adobe240fps=${ADOBE240_DIR}"
+  [[ -d "${BVI_HFR_DIR}" ]] && spec="${spec},bvi_hfr=${BVI_HFR_DIR}"
+  [[ -d "${BVI_VFI_DIR}" ]] && spec="${spec},bvi_vfi=${BVI_VFI_DIR}"
+  [[ -d "${SYNTH_PARALLAX_DIR}" ]] && spec="${spec},synth_parallax=${SYNTH_PARALLAX_DIR}"
+  [[ -d "${SYNTH_BLENDER_DIR}" ]] && spec="${spec},synth_blender3d=${SYNTH_BLENDER_DIR}"
+  echo "${spec}"
+}
+
+DATASET_BASE_PATH="${DATASET_BASE_PATH:-${MULTI_BASE_PATH:-$(build_default_multi_base_path)}}"
+CURATED_MANIFEST="${CURATED_MANIFEST:-./outputs/vfi_curation/manifests_with_hfr/curated_main_100k.jsonl}"
 EXCLUDE_VIDEOS_TXT="${EXCLUDE_VIDEOS_TXT:-./outputs/vfi_manifests/openvidhd_val_exclude_filenames.txt}"
+USE_MANIFEST_WEIGHTS="${USE_MANIFEST_WEIGHTS:-0}"
 RESUME_CKPT="${RESUME_CKPT:-}"
 METRIC_WEIGHTS_DIR="${METRIC_WEIGHTS_DIR:-./vfi_metric_weights}"
 VFI_DINOV3_MODEL_PATH="${VFI_DINOV3_MODEL_PATH:-}"
@@ -370,6 +394,8 @@ run_pilot_arm() {
 
   echo "======================================================================"
   echo "[RoI Pilot] Arm=${arm_key} | Stage=${STAGE} | Mode=${MODE} | Cond=${VFI_COND_MODE} (${VFI_TOKEN_ATTN_MODE})"
+  echo "            Manifest: ${CURATED_MANIFEST}"
+  echo "            BasePath: ${DATASET_BASE_PATH}"
   echo "            FM: motion=${MOTION_SOURCE} (alpha=${MOTION_ALPHA})"
   if [[ "${MOTION_SOURCE}" == "flow_sea_raft" ]]; then
     echo "            SEA-RAFT: repo=${SEA_RAFT_REPO_DIR} | cfg=${SEA_RAFT_CFG} | iters=${SEA_RAFT_ITERS} | ckpt=${SEA_RAFT_CKPT_PATH}"
@@ -399,8 +425,9 @@ run_pilot_arm() {
 
     BACKBONE="${BACKBONE}" \
     OFFLINE="${OFFLINE}" \
-    DATASET_BASE_PATH="${VIDEOS_DIR}" \
+    DATASET_BASE_PATH="${DATASET_BASE_PATH}" \
     DATASET_METADATA_PATH="${CURATED_MANIFEST}" \
+    USE_MANIFEST_WEIGHTS="${USE_MANIFEST_WEIGHTS}" \
     OUTPUT_PATH="${out_dir}" \
     VFI_COND_MODE="${VFI_COND_MODE}" \
     VFI_PRE_INTERP_MODE="${VFI_PRE_INTERP_MODE}" \
