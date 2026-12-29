@@ -232,6 +232,13 @@ bash examples/wanvideo/vfi/scripts/run_roi_aligned_pilot_8xa100.sh
 #    VFI_DINOV3_MODEL_PATH=/DATA/cby/utils/downloader/DownloadTool-master/facebook/dinov3-vitb16-pretrain-lvd1689m \
 #    VFI_ROI_ENDPOINT_MODE=1step|2step_midpoint VFI_ROI_GATE_SIGMA=0.625 \
 #    VFI_ROI_JACOBIAN_MODE=bounded_inv_sigma VFI_ROI_LOG_GRAD_NORMS=1 VFI_ROI_DEBUG_VIS_DIR=./outputs/roi_vis
+
+# 4) 可视化运动强度图 (m_eff) 与 Top-K 高运动槽 / 空间 Top-5% 潜格子选择（支持 --manifest_json / --dataset_metadata_path / --video_path / --synthetic_demo）：
+python examples/wanvideo/vfi/visualize_motion_topk.py \
+  --manifest_json ./outputs/vfi_manifests/davis_val_480p_65f_4x.json \
+  --clip_ids breakdance,bmx-trees,parkour \
+  --motion_source flow_sea_raft \
+  --output_dir ./outputs/vfi_motion_topk_vis
 ```
 
 ---
