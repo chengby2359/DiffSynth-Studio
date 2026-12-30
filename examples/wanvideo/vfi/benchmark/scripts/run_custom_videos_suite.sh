@@ -88,6 +88,8 @@ SAVE_VIDEO="${SAVE_VIDEO:-auto}"                  # auto (ON for low_fps_input),
 OUTPUT_FPS="${OUTPUT_FPS:-}"                      # Optional explicit output MP4 FPS (empty = input_fps * INTERP_FACTOR)
 VIDEO_QUALITY="${VIDEO_QUALITY:-7}"
 SAVE_PREVIEW_VIDEOS="${SAVE_PREVIEW_VIDEOS:-0}"   # Per-method 2-panel previews (0=off since multi-method compare runs at end)
+PREVIEW_FPS_MODE="${PREVIEW_FPS_MODE:-input}"     # input (matches input FPS, avoids 4x speedup), output, or auto
+PREVIEW_FPS="${PREVIEW_FPS:-}"                    # Optional explicit numeric FPS override for per-method previews
 SKIP_EXISTING="${SKIP_EXISTING:-1}"               # 1: resume safely with config-hash & persisted latency recovery; 0: overwrite
 OFFLINE="${OFFLINE:-1}"
 
@@ -97,7 +99,8 @@ RENDER_COMPARE="${RENDER_COMPARE:-1}"             # 1: render [Low-FPS | Method1
 COMPARE_LAYOUT="${COMPARE_LAYOUT:-grid}"          # grid or row
 COMPARE_GRID_COLS="${COMPARE_GRID_COLS:-}"        # Optional explicit column count for grid layout
 COMPARE_MAX_CLIPS="${COMPARE_MAX_CLIPS:-}"        # Optional cap on clips rendered into compare MP4
-COMPARE_FPS="${COMPARE_FPS:-}"                    # Optional playback FPS for compare MP4 (e.g. 15 for slow-motion)
+COMPARE_FPS_MODE="${COMPARE_FPS_MODE:-input}"     # input (matches input video FPS, avoids 4x speedup), output, or auto
+COMPARE_FPS="${COMPARE_FPS:-}"                    # Optional explicit numeric FPS override for compare MP4 (overrides COMPARE_FPS_MODE)
 
 # ------------------------------------------------------------------------------
 # 2. Method Selection & Per-Method Config / Conda Env Overrides
@@ -371,10 +374,12 @@ COMMON_IO_ARGS=(
   --video_quality "${VIDEO_QUALITY}"
   --warmup_runs "${WARMUP_RUNS}"
   --save_preview_videos "${SAVE_PREVIEW_VIDEOS}"
+  --preview_fps_mode "${PREVIEW_FPS_MODE}"
 )
 is_truthy "${OFFLINE}" && COMMON_IO_ARGS+=(--offline)
 is_truthy "${SKIP_EXISTING}" && COMMON_IO_ARGS+=(--skip_existing)
 [[ -n "${OUTPUT_FPS}" ]] && COMMON_IO_ARGS+=(--output_fps "${OUTPUT_FPS}")
+[[ -n "${PREVIEW_FPS}" ]] && COMMON_IO_ARGS+=(--preview_fps "${PREVIEW_FPS}")
 
 # ------------------------------------------------------------------------------
 # 6. Stage 2: Run All Selected Methods Across Requested Spatial Protocols
@@ -711,6 +716,7 @@ for PROTO in "${PROTO_ARRAY[@]}"; do
       --spatial_protocol "${PROTO}"
       --height "${HEIGHT}" --width "${WIDTH}"
       --layout "${COMPARE_LAYOUT}"
+      --fps_mode "${COMPARE_FPS_MODE}"
       --output_dir "${SUITE_DIR}/compare_previews"
       --no_gt
       --labels

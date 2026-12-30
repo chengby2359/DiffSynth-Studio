@@ -389,7 +389,8 @@ python examples/wanvideo/vfi/benchmark/prepare_metric_weights.py \
 - **480p & 1080p 空间协议（不裁剪、横竖屏自适应）**：
   - `scale_480p` / `scale_1080p`：按短边等比缩放至 `480` / `1080`（长边取偶数兼容 H.264，如 16:9 → `854×480` / `1920×1080`，9:16 → `480×854` / `1080×1920`；原片已达目标尺寸且宽高为偶数时零缩放直通）；各模型内部按各自整除粒度 Pad 后在输出时精确裁回目标尺寸。
 - **严格丢弃音频 & 智能输出产物**：
-  - 全部输出 MP4（`videos/<clip_id>.mp4`、`input_low/<clip_id>.mp4`、`compare_previews/*.mp4`）均使用 `-an` 与 `macro_block_size=1`（偶数尺寸零隐式改尺寸）原子写出，**不含任何音频轨**。
+  - 全部输出 MP4（`videos/<clip_id>.mp4`、`input_low/<clip_id>.mp4`、`previews/*.mp4`、`compare_previews/*.mp4`）均使用 `-an` 与 `macro_block_size=1`（偶数尺寸零隐式改尺寸）原子写出，**不含任何音频轨**。
+  - **Preview 帧率默认保持输入 FPS（不乘倍率）**：`compare_previews/*.mp4` 与 `<method>/previews/*.mp4` 在无 GT `low_fps_input` 模式下默认采用原输入视频 FPS（`--fps_mode auto` / `COMPARE_FPS_MODE=input` / `PREVIEW_FPS_MODE=input`，便于以原帧率慢放逐帧检视插帧细节，不放大为 4× FPS；需要 4× 实时速率可传 `--fps_mode output` / `COMPARE_FPS_MODE=output`，或用 `--fps` / `COMPARE_FPS` 指定固定数值）；独立结果视频 `videos/<clip_id>.mp4` 保持 4× 帧率（`input_fps * interp_factor`，可用 `--output_fps` 覆盖）。
   - PNG 智能默认（`--save_pngs auto`）：首窗口模式默认同时保存无损 PNG（`predictions/<clip_id>/0000.png..0064.png`），全视频模式默认仅存 MP4（可显式传 `--save_pngs true` 开启）。
 - **时延记录与分阶段剖析**：
   - 纯模型推理 CUDA 同步计时（含内部 Pad/Unpad，排除磁盘读视频/写 MP4 与 PNG）。

@@ -207,7 +207,16 @@ class ExternalVFIAdapter(ABC):
             "--preview_fps",
             type=float,
             default=None,
-            help="Optional FPS override for saved preview MP4s (defaults to clip FPS).",
+            help="Optional explicit FPS override for saved preview MP4s under `<output_dir>/previews/`.",
+        )
+        parser.add_argument(
+            "--preview_fps_mode",
+            choices=("auto", "input", "output"),
+            default="auto",
+            help=(
+                "Default FPS for `<output_dir>/previews/` when `--preview_fps` is omitted (`auto`: input FPS for "
+                "`low_fps_input`, output/GT FPS for `gt_subsample`; or force `input` / `output`)."
+            ),
         )
         parser.add_argument(
             "--save_video",
@@ -567,7 +576,13 @@ class ExternalVFIAdapter(ABC):
                         )
                         safe_name = task.clip_id.replace("/", "__")
                         preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
-                        prev_fps = float(preview_fps_override) if preview_fps_override is not None else eff_out_fps
+                        preview_fps_mode = str(getattr(self.args, "preview_fps_mode", "auto") or "auto").lower()
+                        if preview_fps_override is not None:
+                            prev_fps = float(preview_fps_override)
+                        elif preview_fps_mode == "input" or (preview_fps_mode == "auto" and not task.has_gt):
+                            prev_fps = float(clip_in_fps)
+                        else:
+                            prev_fps = float(eff_out_fps)
                         save_preview_video(cmp_frames, preview_path, fps=prev_fps, quality=video_quality)
                     except Exception as prev_err:
                         print(f"[{method_tag}] Warning: failed to write preview MP4 for `{task.clip_id}`: {prev_err}", flush=True)

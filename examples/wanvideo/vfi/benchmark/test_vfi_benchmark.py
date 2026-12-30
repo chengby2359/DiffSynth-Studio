@@ -4074,16 +4074,26 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             out_lin_mp4 = clip_video_path(lin_480_dir, "clip_long")
             self.assertTrue(os.path.isfile(out_lin_mp4))
             self.assertFalse(_has_audio_stream(out_lin_mp4), "Interpolated MP4 must have NO audio stream.")
-            dec_lin, _ = read_video_frames_passthrough(out_lin_mp4)
+            dec_lin, out_lin_fps = read_video_frames_passthrough(out_lin_mp4)
             self.assertEqual(len(dec_lin), 65)
             self.assertEqual(dec_lin[0].size, (854, 480))  # Exact even size (not macro_block resized to 864x480!)
+            self.assertAlmostEqual(out_lin_fps, 60.0, places=1)
 
             in_low_mp4 = clip_input_low_video_path(shared_in_low, "clip_long")
             self.assertTrue(os.path.isfile(in_low_mp4))
             self.assertFalse(_has_audio_stream(in_low_mp4), "Input-low reference MP4 must have NO audio stream.")
-            dec_in_low, _ = read_video_frames_passthrough(in_low_mp4)
+            dec_in_low, in_low_fps = read_video_frames_passthrough(in_low_mp4)
             self.assertEqual(len(dec_in_low), 17)
             self.assertEqual(dec_in_low[0].size, (854, 480))
+            self.assertAlmostEqual(in_low_fps, 15.0, places=1)
+
+            # Per-method preview MP4 in `low_fps_input` mode keeps input FPS (15fps, NOT 4x 60fps)
+            lin_prev_mp4 = os.path.join(lin_480_dir, "previews", "clip_long_linear.mp4")
+            self.assertTrue(os.path.isfile(lin_prev_mp4))
+            self.assertFalse(_has_audio_stream(lin_prev_mp4))
+            dec_lin_prev, lin_prev_fps = read_video_frames_passthrough(lin_prev_mp4)
+            self.assertEqual(len(dec_lin_prev), 65)
+            self.assertAlmostEqual(lin_prev_fps, 15.0, places=1)
 
             # First-window default saves lossless PNGs (0000.png..0064.png)
             self.assertTrue(os.path.isfile(os.path.join(clip_prediction_dir(lin_480_dir, "clip_long"), "0064.png")))
@@ -4123,7 +4133,7 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
                 "--save_input_low_dir",
                 shared_in_low,
                 "--save_preview_videos",
-                "0",
+                "1",
                 "--warmup_runs",
                 "1",
                 "--device",
@@ -4135,10 +4145,17 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             ext_mp4 = clip_video_path(ext_480_dir, "clip_long")
             self.assertTrue(os.path.isfile(ext_mp4))
             self.assertFalse(_has_audio_stream(ext_mp4))
-            dec_ext, _ = read_video_frames_passthrough(ext_mp4)
+            dec_ext, ext_out_fps = read_video_frames_passthrough(ext_mp4)
             self.assertEqual(len(dec_ext), 65)
             self.assertEqual(dec_ext[0].size, (854, 480))
+            self.assertAlmostEqual(ext_out_fps, 60.0, places=1)
             self.assertTrue(os.path.isfile(os.path.join(clip_prediction_dir(ext_480_dir, "clip_long"), "0064.png")))
+
+            ext_prev_mp4 = os.path.join(ext_480_dir, "previews", "clip_long_dummy_ext.mp4")
+            self.assertTrue(os.path.isfile(ext_prev_mp4))
+            self.assertFalse(_has_audio_stream(ext_prev_mp4))
+            _, ext_prev_fps = read_video_frames_passthrough(ext_prev_mp4)
+            self.assertAlmostEqual(ext_prev_fps, 15.0, places=1)
 
             # Re-run with `--skip_existing` and confirm efficiency summary is preserved
             _DummyLowFpsAdapter(ext_parser.parse_args(ext_cli + ["--skip_existing"])).run()
@@ -4291,8 +4308,56 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             )
             self.assertEqual(len(written_png), 1)
             self.assertFalse(_has_audio_stream(written_png[0]))
-            dec_cmp_png, _ = read_video_frames_passthrough(written_png[0])
+            dec_cmp_png, cmp_png_fps = read_video_frames_passthrough(written_png[0])
             self.assertEqual(len(dec_cmp_png), 65)
+            self.assertAlmostEqual(cmp_png_fps, 15.0, places=1)  # Matches input FPS (NOT 4x 60fps)!
+
+            # Verify `--fps_mode output` (60fps) and explicit `--fps 10` override `--fps_mode input`
+            cmp_outfps_dir = os.path.join(proto_480_dir, "compare_previews_outfps")
+            written_outfps = render_previews_from_args(
+                parse_render_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        m_first_paths[0],
+                        "--method_dirs",
+                        lin_480_dir,
+                        ext_480_dir,
+                        "--spatial_protocol",
+                        "scale_480p",
+                        "--fps_mode",
+                        "output",
+                        "--output_dir",
+                        cmp_outfps_dir,
+                    ]
+                )
+            )
+            _, cmp_out_fps = read_video_frames_passthrough(written_outfps[0])
+            self.assertAlmostEqual(cmp_out_fps, 60.0, places=1)
+
+            cmp_explicit_dir = os.path.join(proto_480_dir, "compare_previews_10fps")
+            written_10fps = render_previews_from_args(
+                parse_render_args(
+                    [
+                        "--offline",
+                        "--manifest",
+                        m_first_paths[0],
+                        "--method_dirs",
+                        lin_480_dir,
+                        ext_480_dir,
+                        "--spatial_protocol",
+                        "scale_480p",
+                        "--fps_mode",
+                        "input",
+                        "--fps",
+                        "10",
+                        "--output_dir",
+                        cmp_explicit_dir,
+                    ]
+                )
+            )
+            _, cmp_10_fps = read_video_frames_passthrough(written_10fps[0])
+            self.assertAlmostEqual(cmp_10_fps, 10.0, places=1)
 
             cmp_mp4_out = os.path.join(full_root, "compare_previews")
             written_mp4 = render_previews_from_args(
@@ -4316,6 +4381,8 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             )
             self.assertEqual(len(written_mp4), 2)
             self.assertFalse(_has_audio_stream(written_mp4[0]))
+            _, cmp_full_fps = read_video_frames_passthrough(written_mp4[0])
+            self.assertAlmostEqual(cmp_full_fps, 15.0, places=1)
 
             # 9) Mock a `wan_vfi` directory with per-stage timing and test `export_latency_report.py`
             wan_mock_dir = os.path.join(proto_480_dir, "wan_vfi_token_50s")

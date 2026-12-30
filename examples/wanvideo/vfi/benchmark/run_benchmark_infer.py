@@ -869,6 +869,21 @@ def parse_args():
         help="Save up to N side-by-side preview MP4s globally across all ranks (0=none, <0=all).",
     )
     parser.add_argument(
+        "--preview_fps",
+        type=float,
+        default=None,
+        help="Optional explicit FPS override for saved preview MP4s under `<output_dir>/previews/`.",
+    )
+    parser.add_argument(
+        "--preview_fps_mode",
+        choices=("auto", "input", "output"),
+        default="auto",
+        help=(
+            "Default FPS for `<output_dir>/previews/` when `--preview_fps` is omitted (`auto`: input FPS for "
+            "`low_fps_input`, output/GT FPS for `gt_subsample`; or force `input` / `output`)."
+        ),
+    )
+    parser.add_argument(
         "--save_video",
         type=str,
         default="auto",
@@ -1349,7 +1364,14 @@ def main():
                 )
                 safe_name = task.clip_id.replace("/", "__")
                 preview_path = os.path.join(abs_out, "previews", f"{safe_name}_{method_tag}.mp4")
-                write_video_frames_mp4_silent(cmp_frames, preview_path, fps=eff_out_fps, quality=args.video_quality)
+                preview_fps_mode = str(getattr(args, "preview_fps_mode", "auto") or "auto").lower()
+                if getattr(args, "preview_fps", None) is not None:
+                    prev_fps = float(args.preview_fps)
+                elif preview_fps_mode == "input" or (preview_fps_mode == "auto" and not task.has_gt):
+                    prev_fps = float(clip_in_fps)
+                else:
+                    prev_fps = float(eff_out_fps)
+                write_video_frames_mp4_silent(cmp_frames, preview_path, fps=prev_fps, quality=args.video_quality)
 
             exec_idx += 1
             stage_desc = ""

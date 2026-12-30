@@ -406,7 +406,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--fps",
         type=float,
         default=None,
-        help="Optional playback FPS override (e.g. 15 for slow-motion inspection; defaults to clip FPS).",
+        help="Optional explicit playback FPS override (e.g. 15 for slow-motion inspection; overrides `--fps_mode`).",
+    )
+    parser.add_argument(
+        "--fps_mode",
+        choices=("auto", "input", "output"),
+        default="auto",
+        help=(
+            "Default preview FPS when `--fps` is omitted: `auto` uses input FPS for `low_fps_input` manifests "
+            "(avoids 4x speedup in previews) and GT/output FPS for `gt_subsample` benchmarks; "
+            "`input` always matches input FPS; `output` always uses interpolated output FPS."
+        ),
     )
     parser.add_argument("--quality", type=int, default=7, help="MP4 encoding quality (1-10, default 7).")
     parser.add_argument("--layout", choices=("row", "grid"), default="row", help="Panel arrangement (`row` or `grid`).")
@@ -490,7 +500,7 @@ def render_previews_from_args(args: argparse.Namespace) -> list[str]:
             written.append(out_mp4)
             continue
 
-        keyframes, eval_gt, clip_fps, _ = load_task_input_and_gt_frames(
+        keyframes, eval_gt, clip_out_fps, clip_in_fps = load_task_input_and_gt_frames(
             task,
             spatial_protocol=spatial_protocol,
             target_height=args.height,
@@ -516,7 +526,13 @@ def render_previews_from_args(args: argparse.Namespace) -> list[str]:
             grid_cols=args.grid_cols,
             add_labels=add_labels,
         )
-        out_fps = float(args.fps) if args.fps is not None else float(clip_fps)
+        fps_mode = str(getattr(args, "fps_mode", "auto") or "auto").lower()
+        if args.fps is not None:
+            out_fps = float(args.fps)
+        elif fps_mode == "input" or (fps_mode == "auto" and not task.has_gt):
+            out_fps = float(clip_in_fps)
+        else:
+            out_fps = float(clip_out_fps)
         save_preview_video(cmp_frames, out_mp4, fps=out_fps, quality=args.quality)
         written.append(out_mp4)
         w, h = cmp_frames[0].size
