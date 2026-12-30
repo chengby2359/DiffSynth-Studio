@@ -899,7 +899,17 @@ def parse_args():
         "--output_fps",
         type=float,
         default=None,
-        help="Optional FPS override for exported MP4s and previews (defaults to `input_fps * interp_factor` or GT FPS).",
+        help="Optional explicit numeric FPS override for exported `videos/*.mp4` (overrides `--video_fps_mode`).",
+    )
+    parser.add_argument(
+        "--video_fps_mode",
+        choices=("auto", "input", "output"),
+        default="auto",
+        help=(
+            "Default FPS for `<output_dir>/videos/*.mp4` when `--output_fps` is omitted (`auto`: input FPS for "
+            "`low_fps_input` so FPS is NOT multiplied by interp_factor, GT/output FPS for `gt_subsample`; "
+            "or force `input` / `output`)."
+        ),
     )
     parser.add_argument("--video_quality", type=int, default=7, help="MP4 encoding quality (1-10, default: 7).")
     parser.add_argument(
@@ -1315,12 +1325,14 @@ def main():
                     f"Clip `{task.clip_id}` produced {len(pred_frames)} frames, expected {task.num_frames}."
                 )
 
-            eff_out_fps = float(args.output_fps) if args.output_fps is not None else float(clip_out_fps)
-            eff_in_fps = (
-                eff_out_fps / float(max(1, int(task.interp_factor)))
-                if args.output_fps is not None
-                else float(clip_in_fps)
-            )
+            video_fps_mode = str(getattr(args, "video_fps_mode", "auto") or "auto").lower()
+            if args.output_fps is not None:
+                eff_video_fps = float(args.output_fps)
+            elif video_fps_mode == "input" or (video_fps_mode == "auto" and not task.has_gt):
+                eff_video_fps = float(clip_in_fps)
+            else:
+                eff_video_fps = float(clip_out_fps)
+            eff_in_fps = float(clip_in_fps)
 
             is_steady = bool(args.warmup_runs > 0 or exec_idx > 0 or pipe is None)
             rec = profiler.record_clip(
@@ -1339,7 +1351,7 @@ def main():
                 frames=pred_frames,
                 method_out_dir=abs_out,
                 clip_id=task.clip_id,
-                fps=eff_out_fps,
+                fps=eff_video_fps,
                 save_pngs=save_pngs_flag,
                 save_video=save_video_flag,
                 video_quality=args.video_quality,
@@ -1370,7 +1382,7 @@ def main():
                 elif preview_fps_mode == "input" or (preview_fps_mode == "auto" and not task.has_gt):
                     prev_fps = float(clip_in_fps)
                 else:
-                    prev_fps = float(eff_out_fps)
+                    prev_fps = float(clip_out_fps)
                 write_video_frames_mp4_silent(cmp_frames, preview_path, fps=prev_fps, quality=args.video_quality)
 
             exec_idx += 1

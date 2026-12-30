@@ -85,7 +85,8 @@ WARMUP_RUNS="${WARMUP_RUNS:-1}"                   # Untimed warmup runs per GPU 
 TILED="${TILED:-auto}"                            # auto (ON for 1080p/native_pad, OFF for 480p), 1, or 0
 SAVE_PNGS="${SAVE_PNGS:-auto}"                    # auto (ON for first-window, OFF for full-video), true, or false
 SAVE_VIDEO="${SAVE_VIDEO:-auto}"                  # auto (ON for low_fps_input), true, or false
-OUTPUT_FPS="${OUTPUT_FPS:-}"                      # Optional explicit output MP4 FPS (empty = input_fps * INTERP_FACTOR)
+VIDEO_FPS_MODE="${VIDEO_FPS_MODE:-input}"         # input (matches input FPS, does NOT multiply by INTERP_FACTOR), output (input_fps * INTERP_FACTOR), or auto
+OUTPUT_FPS="${OUTPUT_FPS:-}"                      # Optional explicit numeric FPS override for `videos/*.mp4` (overrides VIDEO_FPS_MODE)
 VIDEO_QUALITY="${VIDEO_QUALITY:-7}"
 SAVE_PREVIEW_VIDEOS="${SAVE_PREVIEW_VIDEOS:-0}"   # Per-method 2-panel previews (0=off since multi-method compare runs at end)
 PREVIEW_FPS_MODE="${PREVIEW_FPS_MODE:-input}"     # input (matches input FPS, avoids 4x speedup), output, or auto
@@ -371,6 +372,7 @@ fi
 COMMON_IO_ARGS=(
   --save_video "${SAVE_VIDEO}"
   --save_pngs "${SAVE_PNGS}"
+  --video_fps_mode "${VIDEO_FPS_MODE}"
   --video_quality "${VIDEO_QUALITY}"
   --warmup_runs "${WARMUP_RUNS}"
   --save_preview_videos "${SAVE_PREVIEW_VIDEOS}"

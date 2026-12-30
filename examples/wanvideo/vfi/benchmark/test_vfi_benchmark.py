@@ -4077,7 +4077,7 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             dec_lin, out_lin_fps = read_video_frames_passthrough(out_lin_mp4)
             self.assertEqual(len(dec_lin), 65)
             self.assertEqual(dec_lin[0].size, (854, 480))  # Exact even size (not macro_block resized to 864x480!)
-            self.assertAlmostEqual(out_lin_fps, 60.0, places=1)
+            self.assertAlmostEqual(out_lin_fps, 15.0, places=1)  # Keeps input FPS (NOT 4x 60fps)!
 
             in_low_mp4 = clip_input_low_video_path(shared_in_low, "clip_long")
             self.assertTrue(os.path.isfile(in_low_mp4))
@@ -4148,7 +4148,7 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             dec_ext, ext_out_fps = read_video_frames_passthrough(ext_mp4)
             self.assertEqual(len(dec_ext), 65)
             self.assertEqual(dec_ext[0].size, (854, 480))
-            self.assertAlmostEqual(ext_out_fps, 60.0, places=1)
+            self.assertAlmostEqual(ext_out_fps, 15.0, places=1)  # Keeps input FPS (NOT 4x 60fps)!
             self.assertTrue(os.path.isfile(os.path.join(clip_prediction_dir(ext_480_dir, "clip_long"), "0064.png")))
 
             ext_prev_mp4 = os.path.join(ext_480_dir, "previews", "clip_long_dummy_ext.mp4")
@@ -4200,9 +4200,36 @@ class TestVFIBenchmarkSuite(unittest.TestCase):
             mp4_1080 = clip_video_path(out_1080_dir, "tiny_1080")
             self.assertTrue(os.path.isfile(mp4_1080))
             self.assertFalse(_has_audio_stream(mp4_1080))
-            dec_1080, _ = read_video_frames_passthrough(mp4_1080)
+            dec_1080, fps_1080 = read_video_frames_passthrough(mp4_1080)
             self.assertEqual(len(dec_1080), 9)
             self.assertEqual(dec_1080[0].size, (1920, 1080))  # Exact 1920x1080, NOT 1920x1088!
+            self.assertAlmostEqual(fps_1080, 15.0, places=1)  # Keeps input FPS (NOT 4x 60fps)!
+            # Explicit `--video_fps_mode output` still supports 4x FPS (60fps)
+            out_1080_4x_dir = os.path.join(tmp, "out_1080_lin_4xfps")
+            with mock.patch(
+                "sys.argv",
+                [
+                    "run_benchmark_infer.py",
+                    "--offline",
+                    "--manifest",
+                    m_1080_json,
+                    "--output_dir",
+                    out_1080_4x_dir,
+                    "--method",
+                    "linear",
+                    "--spatial_protocol",
+                    "scale_1080p",
+                    "--video_fps_mode",
+                    "output",
+                    "--save_preview_videos",
+                    "0",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                run_bench_main()
+            _, fps_1080_4x = read_video_frames_passthrough(clip_video_path(out_1080_4x_dir, "tiny_1080"))
+            self.assertAlmostEqual(fps_1080_4x, 60.0, places=1)
             # Full-video mode defaults `--save_pngs auto` -> False (no PNGs written)
             self.assertFalse(os.path.isfile(os.path.join(clip_prediction_dir(out_1080_dir, "tiny_1080"), "0000.png")))
 
