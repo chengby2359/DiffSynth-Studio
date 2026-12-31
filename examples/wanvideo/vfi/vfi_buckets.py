@@ -32,7 +32,7 @@ import torch
 
 from diffsynth.models.wan_video_vfi import is_vfi_token_cond_mode
 
-VFI_RES_SAMPLING_MODES = ("native_tier", "allow_downscale")
+VFI_RES_SAMPLING_MODES = ("allow_downscale", "native_tier")
 
 DEFAULT_RES_BUCKETS: tuple[str, ...] = ("480p", "720p", "1080p")
 DEFAULT_RES_BUCKET_WEIGHTS: dict[str, float] = {
@@ -421,7 +421,7 @@ def assign_entries_to_bucket_pools(
     tier_dims: dict[str, tuple[int, int]],
     orig_widths: np.ndarray,
     orig_heights: np.ndarray,
-    res_sampling_mode: str = "native_tier",
+    res_sampling_mode: str = "allow_downscale",
     world_size: int = 1,
     max_avail_frames: Optional[np.ndarray] = None,
 ) -> tuple[list[VFIBucketSpec], dict[int, np.ndarray], dict]:
@@ -429,18 +429,20 @@ def assign_entries_to_bucket_pools(
     Map dataset indices `0..N-1` into per-bucket eligible pools with **strict zero-upscaling**:
       - Each entry's native max tier is the highest tier `(th, tw)` with `orig_h >= th and orig_w >= tw`
         (unknown/small entries default to the lowest tier so they are never upscaled).
-      - `res_sampling_mode == "native_tier"` (default):
+      - `res_sampling_mode == "allow_downscale"` (default):
+          * Every tier `t` accepts all entries with `max_tier >= t` (zero upscaling; `1080p` clips can
+            also supply `720p` and `480p` buckets so `720p` preserves full-corpus diversity while native
+            `720p` clips never upscale to `1080p`).
+      - `res_sampling_mode == "native_tier"`:
           * Lowest tier (e.g. `480p`): all entries (full-corpus anti-forgetting coverage).
           * Higher tiers (e.g. `720p`, `1080p`): entries whose `max_tier == tier`.
             If an intermediate tier (e.g. `720p`) has fewer than `world_size` native clips,
             automatically falls back to `max_tier >= tier` (downscaling higher-res clips, never upscaling).
-      - `res_sampling_mode == "allow_downscale"`:
-          * Every tier `t` accepts all entries with `max_tier >= t` (zero upscaling).
 
     Drops any bucket whose eligible pool is empty, re-indexes remaining buckets `0..K-1`,
     and renormalizes weights.
     """
-    mode = str(res_sampling_mode or "native_tier").strip().lower()
+    mode = str(res_sampling_mode or "allow_downscale").strip().lower()
     if mode not in VFI_RES_SAMPLING_MODES:
         raise ValueError(
             f"Unsupported `res_sampling_mode='{res_sampling_mode}'`; expected one of {VFI_RES_SAMPLING_MODES}."

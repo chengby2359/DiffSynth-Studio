@@ -336,7 +336,7 @@ PY
   echo "  Config File  : ${CONFIG_FILE}"
   echo "  Model / Mode : BACKBONE=${BACKBONE} | ${VFI_COND_MODE} (${VFI_TOKEN_ATTN_MODE})"
   if [[ "${VFI_MULTI_BUCKET}" == "1" || "${VFI_MULTI_BUCKET,,}" == "true" ]]; then
-    echo "  Multi-Bucket : res=${VFI_RES_BUCKETS:-480p,720p,1080p} (${VFI_RES_BUCKET_WEIGHTS:-480p:0.2,720p:0.4,1080p:0.4}) | strides=${VFI_STRIDES:-4,8,16} (${VFI_STRIDE_WEIGHTS:-4:0.5,8:0.3,16:0.2}) | mode=${VFI_RES_SAMPLING_MODE:-native_tier} | max_tok=${VFI_MAX_TOKENS:-40000}"
+    echo "  Multi-Bucket : res=${VFI_RES_BUCKETS:-480p,720p,1080p} (${VFI_RES_BUCKET_WEIGHTS:-480p:0.2,720p:0.4,1080p:0.4}) | strides=${VFI_STRIDES:-4,8,16} (${VFI_STRIDE_WEIGHTS:-4:0.5,8:0.3,16:0.2}) | mode=${VFI_RES_SAMPLING_MODE:-allow_downscale} | max_tok=${VFI_MAX_TOKENS:-40000}"
   fi
   echo "  Manifest     : ${DATASET_METADATA_PATH}"
   echo "  Base Paths   : ${DATASET_BASE_PATH}"

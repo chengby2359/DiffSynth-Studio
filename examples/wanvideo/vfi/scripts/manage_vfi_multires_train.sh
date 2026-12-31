@@ -9,8 +9,8 @@ set -euo pipefail
 #   - Backbone       : Wan2.2-TI2V-5B (`framewise` 100ch by default; switch to
 #                      `VFI_COND_MODE=framewise_token VFI_USE_MASK=0` anytime with identical CLI)
 #   - Resolution Mix : 480p (480x832, 20%) + 720p (704x1280, 40%) + 1080p (1056x1920, 40%)
-#                      with `native_tier` zero-upscaling (720p native clips -> 720p+480p,
-#                      1080p native clips -> 1080p+480p)
+#                      with `allow_downscale` zero-upscaling (1080p strictly >=1080p,
+#                      720p mixes native 720p + downscaled 1080p, 480p covers all clips)
 #   - Stride Mix     : 4x (50%) / 8x (30%) / 16x (20%) across all sources (unrestricted)
 #   - Length Budget  : Token-Budget default (480p/720p up to 65f; 1080p biased to 17f/33f
 #                      with 49f/65f tail; `VFI_MAX_TOKENS=40000` guards both `framewise`
@@ -108,7 +108,7 @@ if [[ ! -f "${OUTPUT_PATH}/run_config.env" ]]; then
   export VFI_RES_BUCKET_WEIGHTS="${VFI_RES_BUCKET_WEIGHTS:-480p:0.2,720p:0.4,1080p:0.4}"
   export VFI_STRIDES="${VFI_STRIDES:-4,8,16}"
   export VFI_STRIDE_WEIGHTS="${VFI_STRIDE_WEIGHTS:-4:0.5,8:0.3,16:0.2}"
-  export VFI_RES_SAMPLING_MODE="${VFI_RES_SAMPLING_MODE:-native_tier}"
+  export VFI_RES_SAMPLING_MODE="${VFI_RES_SAMPLING_MODE:-allow_downscale}"
   export VFI_MAX_TOKENS="${VFI_MAX_TOKENS:-40000}"
   export VFI_RES_PROBE_WORKERS="${VFI_RES_PROBE_WORKERS:-32}"
   export LEARNING_RATE="${LEARNING_RATE:-1e-5}"

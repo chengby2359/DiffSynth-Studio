@@ -1401,7 +1401,7 @@ def prepare_multi_bucket_dataset_distributed(
     )
 
     orig_w, orig_h = dataset.get_native_resolutions()
-    res_sampling_mode = str(getattr(args, "vfi_res_sampling_mode", "native_tier") or "native_tier")
+    res_sampling_mode = str(getattr(args, "vfi_res_sampling_mode", "allow_downscale") or "allow_downscale")
     buckets, bucket_pools, audit = assign_entries_to_bucket_pools(
         buckets=raw_buckets,
         tier_dims=tier_dims,
@@ -2587,8 +2587,8 @@ def wan_vfi_parser():
     parser.add_argument(
         "--vfi_res_sampling_mode",
         choices=list(VFI_RES_SAMPLING_MODES),
-        default="native_tier",
-        help="Native-resolution routing policy: `native_tier` (default: 720p native clips -> 720p + 480p, 1080p native clips -> 1080p + 480p, zero upscaling) or `allow_downscale`.",
+        default="allow_downscale",
+        help="Native-resolution routing policy: `allow_downscale` (default: zero-upscaling `max_tier >= tier` so 720p mixes native 720p + downscaled 1080p while 1080p stays strictly >=1080p) or `native_tier` (720p bucket uses native 720p clips only).",
     )
     parser.add_argument(
         "--vfi_max_tokens",

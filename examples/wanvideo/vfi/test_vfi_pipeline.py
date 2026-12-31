@@ -5013,6 +5013,19 @@ def test_multi_res_multi_stride_bucketing_dataset_and_trainer():
         if b.res_tier in ("720p", "1080p"):
             assert np.all(orig_h[p] >= b.height) and np.all(orig_w[p] >= b.width)
 
+    # Also verify default `allow_downscale` pool assignment (720p includes native 720p + downscaled 1080p; 1080p strictly >=1080p)
+    fb_ds, pools_ds, _ = assign_entries_to_bucket_pools(
+        b_fw, td_fw, orig_w, orig_h, res_sampling_mode="allow_downscale", world_size=8,
+    )
+    for b in fb_ds:
+        p = pools_ds[b.bucket_id]
+        if b.res_tier == "1080p":
+            assert set(p.tolist()) == set(range(0, 10))
+        elif b.res_tier == "720p":
+            assert set(p.tolist()) == set(range(0, 20)), "allow_downscale 720p must mix native 720p + downscaled 1080p with zero upscaling!"
+        else:
+            assert set(p.tolist()) == set(range(0, 28))
+
     # 3) 8-GPU SynchronizedVFIBucketSampler alignment with Accelerate BatchSamplerShard & SkipBatchSampler
     world_size = 8
     sampler = SynchronizedVFIBucketSampler(
