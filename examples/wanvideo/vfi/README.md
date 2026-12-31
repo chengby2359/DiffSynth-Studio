@@ -241,6 +241,34 @@ python examples/wanvideo/vfi/visualize_motion_topk.py \
   --output_dir ./outputs/vfi_motion_topk_vis
 ```
 
+### 方式 F：多分辨率（480p / 720p / 1080p）+ 多倍率（4× / 8× / 16×）+ 随机长度 Token-Budget 同步分桶续训（`manage_vfi_multires_train.sh` / `--vfi_multi_bucket`）
+- 统一支持 **`framewise`（100ch）** 与 **`framewise_token`（48ch `bidirectional` / `asymmetric`）**，通过 `--vfi_multi_bucket`（环境变量 `VFI_MULTI_BUCKET=1`）开启 8 卡同步分桶训练：
+  - **32 整除零放大档位（`Wan2.2-TI2V-5B`）**：`480p`（`480×832`，默认 `20%`）、`720p`（`704×1280`，默认 `40%`）、`1080p`（`1056×1920`，默认 `40%`）。默认 `--vfi_res_sampling_mode native_tier` 严格满足 `orig_h >= H && orig_w >= W`（原生 720p 如 SportsSloMo/Adobe240fps 仅入 `720p` + `480p` 桶，原生 1080p 如 Inter4K/BVI-HFR/OpenVidHD-1080p 入 `1080p` + `480p` 桶，绝不上采样伪造高分；可切换 `allow_downscale`）。
+  - **混合倍率与随机长度**：默认 `--vfi_strides 4,8,16`（`--vfi_stride_weights 4:0.5,8:0.3,16:0.2`），长度自动按 `(N-1) % 4 == 0` 且 `(N-1) % stride == 0` 约束从 Token-Budget 默认档位抽取（`480p`: `5/9/17/33/49/65f`；`720p`: `9/17/33/49/65f`；`1080p`: `17/33f` 为主 + `49/65f` 尾部；可通过 `--vfi_length_schedule` 自定义）。
+  - **Token-Budget 显存安全门控（`--vfi_max_tokens`, 默认 `40000`）**：`framewise` 下 `1080p 65f`（`33,660` tok）全部保留；`framewise_token` 下自动放行 `1080p 17f/33f`（4×/8×/16×）与 `49f 8×/16×` 并裁剪超出 `40,000` tok 的 1080p 超长组合；同时 DiT 已启用零展开紧致分段 AdaLN、`float32` RoPE 及 `encode_vfi_keyframes_framewise` 像素预算自适应分块，并支持 `--vfi_tiled_min_pixels` 按需触发高分分块 VAE 编码。
+  - **8 卡无木桶同步与原地续训**：`SynchronizedVFIBucketSampler` 保证同一 micro-step 全卡使用完全相同的 `(H, W, num_frames, vfi_stride)`（解码失败重试严格限制在同一桶池内），开启 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，并持久化 `vfi_trained_strides` 至 `vfi_model_config.json` 及 `vfi_bucket_fingerprint` 至 `--auto_resume` 状态校验；首次启动时 Rank 0 自动对清单缺失原生分辨率的唯一媒体做免像素解码头部探测并落盘侧车缓存 `<manifest>.res_cache.json`。
+
+```bash
+# 0) (可选，强烈推荐先跑一遍 ~20-40s) 离线头部探测并打印多源分辨率与零放大档位审计表，生成侧车缓存 `.res_cache.json`
+bash examples/wanvideo/vfi/scripts/manage_vfi_multires_train.sh probe
+
+# 1) 启动 Wan2.2-TI2V-5B `framewise` (100ch) 从现有 480p 权重续训（默认 480p:20% / 720p:40% / 1080p:40%，4x/8x/16x 混训）
+RESUME_FROM_CHECKPOINT=./models/train/vfi_sel_5b_main100k_lr6e5/framewise/step-12500.safetensors \
+bash examples/wanvideo/vfi/scripts/manage_vfi_multires_train.sh start
+
+# 2) 切换 `framewise_token` (48ch) 使用完全相同的接口与 Token-Budget 保护
+VFI_COND_MODE=framewise_token VFI_USE_MASK=0 \
+OUTPUT_PATH=./models/train/wan2.2_5b_multires_1080p_4x8x16x_ftok_bidir \
+RESUME_FROM_CHECKPOINT=./models/train/vfi_sel_5b_main100k_lr1e5/framewise_token/step-12500.safetensors \
+bash examples/wanvideo/vfi/scripts/manage_vfi_multires_train.sh start
+
+# 3) 查看进度 / 优雅停机 / 原地续训 / 实时日志（与 manage_vfi_train.sh 完全同套运维命令）
+bash examples/wanvideo/vfi/scripts/manage_vfi_multires_train.sh status
+bash examples/wanvideo/vfi/scripts/manage_vfi_multires_train.sh stop --save-weights
+bash examples/wanvideo/vfi/scripts/manage_vfi_multires_train.sh start
+bash examples/wanvideo/vfi/scripts/manage_vfi_multires_train.sh logs
+```
+
 ---
 
 ## 3. 480p 推理与定量评测（支持单视频 / 文件夹 8 卡并行）

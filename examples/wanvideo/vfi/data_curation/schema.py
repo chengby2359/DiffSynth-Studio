@@ -148,6 +148,8 @@ class CuratedWindowRecord:
     source_group: str = ""              # "openvidhd" | "hfr" | "synthetic"
     source_video_id: str = ""           # canonical source ID for max_windows_per_video deduplication
     fps: float = 24.0
+    orig_width: int = 0
+    orig_height: int = 0
     caption: str = ""
 
     # D1: Temporal integrity

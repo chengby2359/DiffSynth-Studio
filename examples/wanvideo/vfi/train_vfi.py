@@ -59,6 +59,7 @@ from diffsynth.models.wan_video_vfi import (
     is_vfi_token_cond_mode,
     load_cached_prompt_context,
     normalize_vfi_token_attn_mode,
+    normalize_vfi_trained_strides,
     save_cached_prompt_context,
     save_vfi_model_config,
     validate_vfi_vae_compatibility,
@@ -70,6 +71,39 @@ from diffsynth.pipelines.wan_video import (
 )
 
 from dataset import OpenVidHDVFIDataset
+
+try:
+    from vfi_buckets import (
+        DEFAULT_MAX_TOKENS,
+        VFI_RES_SAMPLING_MODES,
+        SynchronizedVFIBucketSampler,
+        assign_entries_to_bucket_pools,
+        build_vfi_bucket_specs,
+        compute_bucket_config_fingerprint,
+        format_bucket_schedule_summary,
+    )
+    from data_curation.enrich_manifest_resolution import (
+        default_resolution_cache_path,
+        format_resolution_audit_table,
+        load_resolution_cache,
+        probe_entries_native_resolutions,
+    )
+except ImportError:
+    from examples.wanvideo.vfi.vfi_buckets import (
+        DEFAULT_MAX_TOKENS,
+        VFI_RES_SAMPLING_MODES,
+        SynchronizedVFIBucketSampler,
+        assign_entries_to_bucket_pools,
+        build_vfi_bucket_specs,
+        compute_bucket_config_fingerprint,
+        format_bucket_schedule_summary,
+    )
+    from examples.wanvideo.vfi.data_curation.enrich_manifest_resolution import (
+        default_resolution_cache_path,
+        format_resolution_audit_table,
+        load_resolution_cache,
+        probe_entries_native_resolutions,
+    )
 
 try:
     from vfi_loss import (
@@ -331,6 +365,7 @@ def validate_resume_state_compatibility(
     vfi_cond_mode: Optional[str],
     vfi_token_attn_mode: Optional[str],
     vfi_use_mask: Optional[bool],
+    vfi_bucket_fingerprint: Optional[str] = None,
 ) -> None:
     mismatches: list[str] = []
     if int(trainer_state.get("world_size", world_size)) != int(world_size):
@@ -364,6 +399,13 @@ def validate_resume_state_compatibility(
     saved_mask = trainer_state.get("vfi_use_mask")
     if saved_mask is not None and vfi_use_mask is not None and bool(saved_mask) != bool(vfi_use_mask):
         mismatches.append(f"vfi_use_mask (saved={saved_mask} vs current={vfi_use_mask})")
+    saved_bfp = trainer_state.get("vfi_bucket_fingerprint")
+    if (saved_bfp is not None) != (vfi_bucket_fingerprint is not None) or (
+        saved_bfp is not None and str(saved_bfp) != str(vfi_bucket_fingerprint)
+    ):
+        mismatches.append(
+            f"vfi_bucket_fingerprint (saved={saved_bfp} vs current={vfi_bucket_fingerprint})"
+        )
     if mismatches:
         raise ValueError(
             "Incompatible resume state configuration detected; refusing to load mismatched state:\n  - "
@@ -851,6 +893,7 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         max_timestep_boundary=1.0,
         min_timestep_boundary=0.0,
         vfi_stride=4,
+        vfi_trained_strides: Optional[list[int]] = None,
         vfi_channel_order="latent_first",
         vfi_cond_mode="repeat",
         vfi_pre_interp_mode="linear",
@@ -861,6 +904,7 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         vfi_rife_scale=1.0,
         vfi_rife_interpolator=None,
         tiled=False,
+        vfi_tiled_min_pixels: int = 0,
         tile_size=(30, 52),
         tile_stride=(15, 26),
         use_fixed_prompt=True,
@@ -1020,11 +1064,16 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         self.extra_inputs = extra_inputs.split(",") if extra_inputs is not None else []
         self.fp8_models = fp8_models
         self.task = task
-        self.vfi_stride = vfi_stride
+        self.vfi_stride = int(vfi_stride)
+        self.vfi_trained_strides = normalize_vfi_trained_strides(
+            trained_stride=self.vfi_stride,
+            trained_strides=vfi_trained_strides,
+        )
         self.vfi_channel_order = vfi_channel_order
         self.vfi_cond_mode = vfi_cond_mode
         self.vfi_pre_interp_mode = vfi_pre_interp_mode
-        self.tiled = tiled
+        self.tiled = bool(tiled)
+        self.vfi_tiled_min_pixels = max(0, int(vfi_tiled_min_pixels))
         self.tile_size = tile_size
         self.tile_stride = tile_stride
         self.max_timestep_boundary = max_timestep_boundary
@@ -1101,9 +1150,10 @@ class WanVFITrainingModule(DiffusionTrainingModule):
 
     def get_pipeline_inputs(self, data: dict):
         gt_video = data["video"]
+        eff_stride = int(data.get("vfi_stride", self.vfi_stride))
         vfi_video = data.get("vfi_video")
         if vfi_video is None:
-            vfi_video = gt_video[::self.vfi_stride]
+            vfi_video = gt_video[::eff_stride]
 
         inputs_posi = {"prompt": data.get("prompt", self.fixed_prompt if self.use_fixed_prompt else "")}
         if "context" in data:
@@ -1111,11 +1161,18 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         elif self.cached_prompt_context is not None:
             inputs_posi["context"] = self.cached_prompt_context
 
+        height = gt_video[0].size[1]
+        width = gt_video[0].size[0]
+        tiled_min_px = int(getattr(self, "vfi_tiled_min_pixels", 0) or 0)
+        eff_tiled = bool(self.tiled) or (
+            tiled_min_px > 0 and (int(height) * int(width)) >= tiled_min_px
+        )
+
         inputs_nega = {}
         inputs_shared = {
             "input_video": gt_video,
             "vfi_video": vfi_video,
-            "vfi_stride": self.vfi_stride,
+            "vfi_stride": eff_stride,
             "vfi_channel_order": self.vfi_channel_order,
             "vfi_cond_mode": self.vfi_cond_mode,
             "vfi_pre_interp_mode": self.vfi_pre_interp_mode,
@@ -1125,11 +1182,11 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                 if is_vfi_token_cond_mode(self.vfi_cond_mode)
                 else None
             ),
-            "height": gt_video[0].size[1],
-            "width": gt_video[0].size[0],
+            "height": height,
+            "width": width,
             "num_frames": len(gt_video),
             "cfg_scale": 1,
-            "tiled": self.tiled,
+            "tiled": eff_tiled,
             "tile_size": self.tile_size,
             "tile_stride": self.tile_stride,
             "rand_device": self.pipe.device,
@@ -1158,10 +1215,11 @@ class WanVFITrainingModule(DiffusionTrainingModule):
                     f"`vfi_cond_mode='{self.vfi_cond_mode}'. Rebuild cache with matching `--vfi_cond_mode`."
                 )
             cached_stride = pre_shared.get("vfi_stride")
-            if cached_stride is not None and int(cached_stride) != int(self.vfi_stride):
+            allowed_strides = getattr(self, "vfi_trained_strides", None) or [int(self.vfi_stride)]
+            if cached_stride is not None and int(cached_stride) not in allowed_strides:
                 raise ValueError(
-                    f"Input/cached `vfi_stride={cached_stride}` conflicts with training module "
-                    f"`vfi_stride={self.vfi_stride}`."
+                    f"Input/cached `vfi_stride={cached_stride}` is not in configured training strides "
+                    f"`{allowed_strides}`."
                 )
             if "vfi_use_mask" in pre_shared and pre_shared["vfi_use_mask"] is not None:
                 if bool(pre_shared["vfi_use_mask"]) != bool(self.vfi_use_mask):
@@ -1276,7 +1334,116 @@ class WanVFITrainingModule(DiffusionTrainingModule):
         return loss
 
 
-def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
+def prepare_multi_bucket_dataset_distributed(
+    accelerator: accelerate.Accelerator,
+    dataset: OpenVidHDVFIDataset,
+    args,
+    spatial_divisor: int,
+) -> dict:
+    """
+    Resolve native clip resolutions once on Rank 0 (using embedded manifest fields -> sidecar
+    `.res_cache.json` -> parallel header probe), synchronize across ranks, assign clips into
+    zero-upscale Token-Budget buckets, and attach buckets to `dataset`.
+    """
+    if dataset.load_from_cache:
+        raise ValueError(
+            "`--vfi_multi_bucket` requires raw video/frame_dir training (`--task sft`) and cannot be "
+            "combined with pre-encoded fixed-shape `.pth` (`sft:train`) caches."
+        )
+
+    exist_w, exist_h = dataset.get_native_resolutions()
+    missing_any = bool(np.any((exist_w <= 0) | (exist_h <= 0)))
+    cache_path = getattr(args, "vfi_res_cache_path", None)
+    if cache_path is None and args.dataset_metadata_path:
+        cache_path = default_resolution_cache_path(args.dataset_metadata_path)
+    probe_workers = max(1, int(getattr(args, "vfi_res_probe_workers", 32)))
+    sources = dataset.get_source_names_per_entry()
+    is_dirs = dataset.get_is_frame_dir_per_entry()
+
+    if missing_any:
+        if accelerator.is_main_process:
+            widths, heights, _ = probe_entries_native_resolutions(
+                video_paths=dataset.video_paths,
+                source_names_per_entry=sources,
+                is_frame_dir_per_entry=is_dirs,
+                resolve_path_fn=dataset.resolve_entry_media_path,
+                existing_widths=exist_w.tolist(),
+                existing_heights=exist_h.tolist(),
+                cache_path=cache_path,
+                num_workers=probe_workers,
+                verbose=True,
+            )
+            dataset.set_native_resolutions(widths, heights)
+        accelerator.wait_for_everyone()
+        if not accelerator.is_main_process:
+            cache_map = load_resolution_cache(cache_path)
+            w_arr = exist_w.copy()
+            h_arr = exist_h.copy()
+            for i in range(len(dataset.video_paths)):
+                if w_arr[i] > 0 and h_arr[i] > 0:
+                    continue
+                k = f"{sources[i]}::{dataset.video_paths[i].replace(chr(92), '/')}"
+                hit = cache_map.get(k)
+                if hit is not None:
+                    w_arr[i], h_arr[i] = hit
+            dataset.set_native_resolutions(w_arr, h_arr)
+
+    raw_buckets, tier_dims, _, pruned_notes = build_vfi_bucket_specs(
+        res_buckets_str=getattr(args, "vfi_res_buckets", None),
+        res_weights_str=getattr(args, "vfi_res_bucket_weights", None),
+        strides_str=getattr(args, "vfi_strides", None),
+        stride_weights_str=getattr(args, "vfi_stride_weights", None),
+        length_schedule_str=getattr(args, "vfi_length_schedule", None),
+        vfi_cond_mode=args.vfi_cond_mode,
+        spatial_divisor=spatial_divisor,
+        max_num_frames=int(args.num_frames),
+        max_tokens=getattr(args, "vfi_max_tokens", DEFAULT_MAX_TOKENS),
+    )
+
+    orig_w, orig_h = dataset.get_native_resolutions()
+    res_sampling_mode = str(getattr(args, "vfi_res_sampling_mode", "native_tier") or "native_tier")
+    buckets, bucket_pools, audit = assign_entries_to_bucket_pools(
+        buckets=raw_buckets,
+        tier_dims=tier_dims,
+        orig_widths=orig_w,
+        orig_heights=orig_h,
+        res_sampling_mode=res_sampling_mode,
+        world_size=accelerator.num_processes,
+        max_avail_frames=dataset.get_max_avail_frames(),
+    )
+    dataset.configure_buckets(buckets, bucket_pools)
+    active_strides = sorted({b.vfi_stride for b in buckets})
+    use_weights = bool(getattr(args, "use_manifest_weights", False)) and getattr(dataset, "sampling_weights", None) is not None
+    bfp = compute_bucket_config_fingerprint(
+        buckets=buckets,
+        res_sampling_mode=res_sampling_mode,
+        max_tokens=getattr(args, "vfi_max_tokens", DEFAULT_MAX_TOKENS),
+        use_manifest_weights=use_weights,
+    )
+
+    if accelerator.is_main_process:
+        print(
+            format_resolution_audit_table(sources, orig_w.tolist(), orig_h.tolist(), tier_dims=tier_dims),
+            flush=True,
+        )
+        print(
+            format_bucket_schedule_summary(buckets, bucket_pools, audit, pruned_notes=pruned_notes),
+            flush=True,
+        )
+
+    return {
+        "buckets": buckets,
+        "bucket_pools": bucket_pools,
+        "tier_dims": tier_dims,
+        "active_strides": active_strides,
+        "res_sampling_mode": res_sampling_mode,
+        "bucket_fingerprint": bfp,
+        "audit": audit,
+        "pruned_notes": pruned_notes,
+    }
+
+
+def launch_vfi_training_task(accelerator, dataset, model, model_logger, args, bucket_sampler_info: Optional[dict] = None):
     effective_grad_accum = resolve_effective_gradient_accumulation_steps(
         accelerator, args.gradient_accumulation_steps
     )
@@ -1343,6 +1510,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         or bool(getattr(args, "vfi_disable_bell_weight", False))
         or (getattr(model, "vfi_loss_engine", None) is not None)
     )
+    use_multi_bucket = bucket_sampler_info is not None
+    bucket_fingerprint = bucket_sampler_info["bucket_fingerprint"] if use_multi_bucket else None
     if (
         args.max_train_steps is None
         and not use_weights
@@ -1350,6 +1519,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         and train_seed is None
         and not has_custom_loss_or_ts
         and not use_stateful_resume
+        and not use_multi_bucket
     ):
         res = launch_training_task(accelerator, dataset, model, model_logger, args=args)
         accelerator.wait_for_everyone()
@@ -1402,6 +1572,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             vfi_cond_mode=getattr(args, "vfi_cond_mode", None),
             vfi_token_attn_mode=getattr(args, "vfi_token_attn_mode", None),
             vfi_use_mask=getattr(args, "vfi_use_mask", None),
+            vfi_bucket_fingerprint=bucket_fingerprint,
         )
         resumed_u = int(resumed_trainer_state.get("completed_updates", 0))
         resumed_next_ep = int(resumed_trainer_state.get("next_epoch_id", 0))
@@ -1429,7 +1600,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
         dataloader_seed = int(resumed_trainer_state["dataloader_seed"])
     elif train_seed is not None:
         dataloader_seed = int(train_seed)
-    elif use_stateful_resume:
+    elif use_stateful_resume or use_multi_bucket:
         seed_local = int(torch.randint(0, 2 ** 31 - 1, (1,)).item()) if accelerator.is_main_process else 0
         if accelerator.num_processes > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
             seed_t = torch.tensor([seed_local], device=accelerator.device, dtype=torch.int64)
@@ -1475,7 +1646,24 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: min(1.0, (s + 1) / max(1, args.warm_up_steps))
     )
-    if use_weights:
+    bucket_sampler: Optional[SynchronizedVFIBucketSampler] = None
+    if use_multi_bucket:
+        bucket_sampler = SynchronizedVFIBucketSampler(
+            buckets=bucket_sampler_info["buckets"],
+            bucket_pools=bucket_sampler_info["bucket_pools"],
+            dataset_len=len(dataset),
+            world_size=accelerator.num_processes,
+            base_seed=int(dataloader_seed),
+            sampling_weights=dataset.sampling_weights if use_weights else None,
+        )
+        dataloader = torch.utils.data.DataLoader(
+            dataset,
+            sampler=bucket_sampler,
+            collate_fn=lambda x: x[0],
+            num_workers=args.dataset_num_workers,
+            worker_init_fn=worker_init_fn,
+        )
+    elif use_weights:
         base_weights = torch.as_tensor(dataset.sampling_weights, dtype=torch.double)
         if len(dataset) != len(base_weights):
             idx_mod = torch.arange(len(dataset), dtype=torch.long) % len(base_weights)
@@ -1580,6 +1768,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 vfi_cond_mode=getattr(args, "vfi_cond_mode", None),
                 vfi_token_attn_mode=getattr(args, "vfi_token_attn_mode", None),
                 vfi_use_mask=getattr(args, "vfi_use_mask", None),
+                vfi_bucket_fingerprint=bucket_fingerprint,
             )
         loaded_state = load_vfi_resume_state(accelerator, optimizer, scheduler, resolved_resume_state_dir)
         completed_updates = int(loaded_state.get("completed_updates", 0))
@@ -1641,6 +1830,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
             "vfi_cond_mode": getattr(args, "vfi_cond_mode", None),
             "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
             "vfi_use_mask": getattr(args, "vfi_use_mask", None),
+            "vfi_bucket_fingerprint": bucket_fingerprint,
             "vfi_loss_mode": getattr(args, "vfi_loss_mode", "standard"),
             "vfi_roi_gate_state": (
                 loss_engine_ref.gate_state_dict()
@@ -1671,6 +1861,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
     update_durations_s: list[float] = []
     update_mean_losses: list[float] = []
     checkpoint_save_durations_s: list[float] = []
+    bucket_exposure_counts: dict[str, int] = {}
+    window_bucket_names: list[str] = []
     total_micro_steps_local = 0
     update_micro_count = 0
     t_update_start: Optional[float] = None
@@ -1792,6 +1984,8 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
 
     try:
         for epoch_id in range(start_epoch_id, args.num_epochs):
+            if bucket_sampler is not None:
+                bucket_sampler.set_epoch(int(epoch_id))
             if dl_generator is not None and dataloader_seed is not None:
                 dl_generator.manual_seed(int(dataloader_seed) + int(epoch_id))
             epoch_skip_batches = (
@@ -1824,6 +2018,12 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 will_save_step = False
                 with accelerator.accumulate(model):
                     did_sync_gradients = bool(accelerator.sync_gradients)
+                    if use_multi_bucket and isinstance(data, dict):
+                        b_name = data.get("vfi_bucket_name")
+                        if b_name:
+                            bucket_exposure_counts[b_name] = bucket_exposure_counts.get(b_name, 0) + 1
+                            if log_train_stats:
+                                window_bucket_names.append(str(b_name))
                     loss = model({}, inputs=data) if dataset.load_from_cache else model(data)
                     if log_train_stats:
                         # Pure async GPU accumulation per micro-step (zero per-micro-step CPU sync!)
@@ -1933,9 +2133,10 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                                         f" dino={pending_comp_log.get('loss/roi_dino', 0.0):.4f},"
                                         f" gate={pending_comp_log.get('stats/roi_gate_hit', 0.0):.2f})"
                                     )
+                            b_str = f" | buckets={window_bucket_names}" if (use_multi_bucket and window_bucket_names) else ""
                             print(
                                 f"[VFI Train Stats] update={completed_updates}/{target_str} | "
-                                f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f}{comp_str} | "
+                                f"micro_step={model_logger.num_steps + 1} | loss={mean_l:.5f}{comp_str}{b_str} | "
                                 f"update_s={max_u_s:.3f}s (rank_mean={mean_u_s:.3f}s) | "
                                 f"peak_vram={max_alloc:.2f}GiB (reserved={max_res:.2f}GiB) | "
                                 f"all_ranks_finite={bad_ranks == 0} (bad_ranks={bad_ranks}/{n_ranks})",
@@ -1943,6 +2144,7 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                             )
                         window_loss_sum_gpu.zero_()
                         window_nonfinite_gpu.zero_()
+                        window_bucket_names.clear()
                         update_micro_count = 0
                         t_update_start = None
 
@@ -2141,6 +2343,9 @@ def launch_vfi_training_task(accelerator, dataset, model, model_logger, args):
                 "seed": int(train_seed) if train_seed is not None else None,
                 "vfi_cond_mode": getattr(args, "vfi_cond_mode", None),
                 "vfi_token_attn_mode": getattr(args, "vfi_token_attn_mode", None),
+                "vfi_multi_bucket": bool(use_multi_bucket),
+                "vfi_bucket_fingerprint": bucket_fingerprint,
+                "bucket_exposure_counts_rank0": dict(sorted(bucket_exposure_counts.items())) if use_multi_bucket else None,
                 "vfi_loss_config": loss_cfg_summary,
                 "mean_loss_components": mean_loss_components,
                 "resumed_from_updates": resumed_from_updates,
@@ -2336,10 +2541,73 @@ def wan_vfi_parser():
 
     # VAE tiling: disabled by default at 480p on A100 for fast single-pass GPU encoding (enable via --tiled if high-res)
     parser.add_argument("--tiled", default=False, action="store_true", help="Enable spatial tiled VAE encoding (not needed at 480p on A100; recommended only for >=1080p).")
+    parser.add_argument("--vfi_tiled_min_pixels", type=int, default=0, help="Auto-enable tiled VAE encoding when sample `H * W >= vfi_tiled_min_pixels` (`0` disables auto-tiling; e.g. `1500000` enables tiling only on 1080p).")
     parser.add_argument("--tile_size_h", type=int, default=30, help="VAE tile height in latent space.")
     parser.add_argument("--tile_size_w", type=int, default=52, help="VAE tile width in latent space.")
     parser.add_argument("--tile_stride_h", type=int, default=15, help="VAE tile vertical stride in latent space.")
     parser.add_argument("--tile_stride_w", type=int, default=26, help="VAE tile horizontal stride in latent space.")
+
+    # Synchronized Multi-Resolution / Multi-Stride / Variable-Length Token-Budget Bucketing
+    parser.add_argument(
+        "--vfi_multi_bucket",
+        default=False,
+        action="store_true",
+        help="Enable 8-GPU synchronized Token-Budget bucketing across resolutions (480p/720p/1080p), strides (4x/8x/16x), and variable clip lengths (zero upscaling).",
+    )
+    parser.add_argument(
+        "--vfi_res_buckets",
+        type=str,
+        default="480p,720p,1080p",
+        help="Comma-separated resolution tiers under `--vfi_multi_bucket` (default: `480p,720p,1080p` -> `480x832, 704x1280, 1056x1920` on 5B).",
+    )
+    parser.add_argument(
+        "--vfi_res_bucket_weights",
+        type=str,
+        default="480p:0.2,720p:0.4,1080p:0.4",
+        help="Per-tier sampling probabilities under `--vfi_multi_bucket` (default: `480p:0.2,720p:0.4,1080p:0.4`).",
+    )
+    parser.add_argument(
+        "--vfi_strides",
+        type=str,
+        default="4,8,16",
+        help="Comma-separated interpolation strides under `--vfi_multi_bucket` (default: `4,8,16`).",
+    )
+    parser.add_argument(
+        "--vfi_stride_weights",
+        type=str,
+        default="4:0.5,8:0.3,16:0.2",
+        help="Per-stride sampling probabilities under `--vfi_multi_bucket` (default: `4:0.5,8:0.3,16:0.2`).",
+    )
+    parser.add_argument(
+        "--vfi_length_schedule",
+        type=str,
+        default=None,
+        help="Optional per-tier or global clip length schedule under `--vfi_multi_bucket` (default: Token-Budget schedule: 480p/720p up to 65f, 1080p biased to 17f/33f with 49f/65f tail).",
+    )
+    parser.add_argument(
+        "--vfi_res_sampling_mode",
+        choices=list(VFI_RES_SAMPLING_MODES),
+        default="native_tier",
+        help="Native-resolution routing policy: `native_tier` (default: 720p native clips -> 720p + 480p, 1080p native clips -> 1080p + 480p, zero upscaling) or `allow_downscale`.",
+    )
+    parser.add_argument(
+        "--vfi_max_tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help="Hard DiT token budget per micro-step under `--vfi_multi_bucket` (default: 40000 -> keeps 1080p up to 65f for `framewise` and up to 33f 4x / 49f 8x-16x for `framewise_token`; set 0 to disable).",
+    )
+    parser.add_argument(
+        "--vfi_res_cache_path",
+        type=str,
+        default=None,
+        help="Optional path to sidecar native resolution JSON cache (defaults to `<dataset_metadata_path>.res_cache.json`).",
+    )
+    parser.add_argument(
+        "--vfi_res_probe_workers",
+        type=int,
+        default=32,
+        help="Parallel header-probe workers on Rank 0 when building missing entries in the resolution cache (default: 32).",
+    )
 
     # Stage-1 VFI Motion-Focused Loss & Optional Latent Temporal-Difference (default: `standard`, 100% backward compatible)
     parser.add_argument(
@@ -2585,6 +2853,7 @@ if __name__ == "__main__":
         vfi_rife_ckpt_path=args.vfi_rife_ckpt_path,
         vfi_rife_scale=args.vfi_rife_scale,
         tiled=args.tiled,
+        vfi_tiled_min_pixels=args.vfi_tiled_min_pixels,
         tile_size=(args.tile_size_h, args.tile_size_w),
         tile_stride=(args.tile_stride_h, args.tile_stride_w),
         use_fixed_prompt=args.use_fixed_prompt,
@@ -2602,6 +2871,44 @@ if __name__ == "__main__":
     args.base_in_dim = actual_base_in_dim
     args.in_dim = actual_in_dim
 
+    dataset = OpenVidHDVFIDataset(
+        base_path=args.dataset_base_path,
+        metadata_path=args.dataset_metadata_path,
+        repeat=args.dataset_repeat,
+        num_frames=args.num_frames,
+        vfi_stride=args.vfi_stride,
+        height=args.height,
+        width=args.width,
+        max_pixels=args.max_pixels,
+        min_pixels=args.min_pixels,
+        video_key=args.video_key,
+        prompt_key=args.prompt_key,
+        random_temporal_crop=(not args.disable_random_temporal_crop) and (not args.task.endswith(":data_process")),
+        temporal_sample_stride=args.temporal_sample_stride,
+        use_fixed_prompt=args.use_fixed_prompt,
+        fixed_prompt=args.fixed_prompt,
+        prompt_drop_prob=args.prompt_drop_prob,
+        max_data_items=args.max_data_items,
+        decord_num_threads=args.decord_num_threads,
+        exclude_list_path=args.exclude_videos_txt,
+        spatial_divisor=actual_spatial_divisor,
+        allow_variable_buckets=bool(args.vfi_multi_bucket),
+        min_num_frames=5 if bool(args.vfi_multi_bucket) else int(args.num_frames),
+    )
+
+    bucket_sampler_info: Optional[dict] = None
+    effective_trained_strides: Optional[list[int]] = None
+    if args.vfi_multi_bucket:
+        bucket_sampler_info = prepare_multi_bucket_dataset_distributed(
+            accelerator=accelerator,
+            dataset=dataset,
+            args=args,
+            spatial_divisor=actual_spatial_divisor,
+        )
+        effective_trained_strides = list(bucket_sampler_info["active_strides"])
+        model.vfi_trained_strides = effective_trained_strides
+        args.vfi_trained_strides = effective_trained_strides
+
     if accelerator.is_main_process:
         cfg_file = save_vfi_model_config(
             args.output_path,
@@ -2609,9 +2916,10 @@ if __name__ == "__main__":
             vfi_pre_interp_mode=model.vfi_pre_interp_mode,
             vfi_use_mask=actual_use_mask,
             vfi_channel_order=model.vfi_channel_order,
-            vfi_stride=model.vfi_stride,
+            vfi_stride=effective_trained_strides[0] if effective_trained_strides else model.vfi_stride,
             base_in_dim=actual_base_in_dim,
             vfi_token_attn_mode=model.vfi_token_attn_mode,
+            vfi_trained_strides=effective_trained_strides,
         )
         pre_info = f" ({model.vfi_pre_interp_mode})" if model.vfi_cond_mode == "pre_interp" else ""
         attn_info = (
@@ -2620,10 +2928,11 @@ if __name__ == "__main__":
             else ""
         )
         ch_order_info = "N/A (token-concat)" if is_vfi_token_cond_mode(model.vfi_cond_mode) else model.vfi_channel_order
+        strides_info = f" | trained_strides={effective_trained_strides}" if effective_trained_strides else ""
         print(
             f"[VFI Config] Saved `{cfg_file}` | cond_mode={model.vfi_cond_mode}{pre_info}{attn_info} | "
             f"base_in_dim={actual_base_in_dim} -> in_dim={actual_in_dim} (use_mask={actual_use_mask}) | "
-            f"channel_order={ch_order_info}"
+            f"channel_order={ch_order_info}{strides_info}"
         )
         if vfi_loss_config.uses_custom_engine():
             print(
@@ -2647,28 +2956,6 @@ if __name__ == "__main__":
                     f"bg_floor={vfi_loss_config.roi_bg_floor} | vis_dir={vfi_loss_config.roi_debug_vis_dir}"
                 )
 
-    dataset = OpenVidHDVFIDataset(
-        base_path=args.dataset_base_path,
-        metadata_path=args.dataset_metadata_path,
-        repeat=args.dataset_repeat,
-        num_frames=args.num_frames,
-        vfi_stride=args.vfi_stride,
-        height=args.height,
-        width=args.width,
-        max_pixels=args.max_pixels,
-        min_pixels=args.min_pixels,
-        video_key=args.video_key,
-        prompt_key=args.prompt_key,
-        random_temporal_crop=(not args.disable_random_temporal_crop) and (not args.task.endswith(":data_process")),
-        temporal_sample_stride=args.temporal_sample_stride,
-        use_fixed_prompt=args.use_fixed_prompt,
-        fixed_prompt=args.fixed_prompt,
-        prompt_drop_prob=args.prompt_drop_prob,
-        max_data_items=args.max_data_items,
-        decord_num_threads=args.decord_num_threads,
-        exclude_list_path=args.exclude_videos_txt,
-        spatial_divisor=actual_spatial_divisor,
-    )
     model_logger = ModelLogger(
         args.output_path,
         remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
@@ -2679,12 +2966,14 @@ if __name__ == "__main__":
         wandb_project=args.wandb_project,
         enable_csv_log=args.enable_csv_log,
     )
-    launcher_map = {
-        "sft:data_process": launch_data_process_task,
-        "direct_distill:data_process": launch_data_process_task,
-        "sft": launch_vfi_training_task,
-        "sft:train": launch_vfi_training_task,
-        "direct_distill": launch_vfi_training_task,
-        "direct_distill:train": launch_vfi_training_task,
-    }
-    launcher_map[args.task](accelerator, dataset, model, model_logger, args=args)
+    if args.task in ("sft:data_process", "direct_distill:data_process"):
+        launch_data_process_task(accelerator, dataset, model, model_logger, args=args)
+    else:
+        launch_vfi_training_task(
+            accelerator,
+            dataset,
+            model,
+            model_logger,
+            args=args,
+            bucket_sampler_info=bucket_sampler_info,
+        )

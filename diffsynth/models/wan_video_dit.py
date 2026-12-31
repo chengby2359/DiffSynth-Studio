@@ -7,7 +7,7 @@ from typing import Tuple, Optional, List
 from einops import rearrange
 from .wan_video_camera_controller import SimpleAdapter
 from ..core.attention import attention_forward
-from ..core.distributed import sequence_parallel_recipe
+from ..core.distributed import SequenceParallelState, parallel_context, sequence_parallel_recipe
 from ..core.gradient import gradient_checkpoint_forward
 from .wantodance import WanToDanceRotaryEmbedding, WanToDanceMusicEncoderLayer
 
@@ -72,9 +72,12 @@ def precompute_freqs_cis(dim: int, end: int = 1024, theta: float = 10000.0):
 
 def rope_apply(x, freqs, num_heads):
     x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
-    x_out = torch.view_as_complex(x.to(torch.float64).reshape(
+    work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    complex_dtype = torch.complex128 if work_dtype == torch.float64 else torch.complex64
+    x_out = torch.view_as_complex(x.to(work_dtype).reshape(
         x.shape[0], x.shape[1], x.shape[2], -1, 2))
-    freqs = freqs.to(torch.complex64) if freqs.device.type == "npu" else freqs
+    if freqs.dtype != complex_dtype:
+        freqs = freqs.to(complex_dtype)
     x_out = torch.view_as_real(x_out * freqs).flatten(2)
     return x_out.to(x.dtype)
 
@@ -346,6 +349,28 @@ def build_vfi_aligned_3d_rope_freqs(
     return torch.cat([freqs_target, freqs_cond], dim=0)
 
 
+def is_vfi_sequence_parallel_active() -> bool:
+    """Return True when DiffSynth Ulysses/SequenceParallel block hooks are active."""
+    return (
+        parallel_context.get_sequence_group() is not None
+        and not SequenceParallelState.is_disabled()
+    )
+
+
+def build_vfi_cond_t_mod(
+    dit: "WanModel",
+    timestep: torch.Tensor,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """
+    Compute compact condition-stream 3D AdaLN modulation `t_mod_cond` of shape `(B, 6, dim)`
+    at fixed `timestep = 0` without materializing a `(B, L, 6, dim)` sequence tensor.
+    """
+    t_zero = torch.zeros_like(timestep)
+    t_cond = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, t_zero).to(dtype=dtype))
+    return dit.time_projection(t_cond).unflatten(1, (6, dit.dim))
+
+
 def build_vfi_separated_t_mod_seq(
     dit: "WanModel",
     timestep: torch.Tensor,
@@ -367,9 +392,7 @@ def build_vfi_separated_t_mod_seq(
         raise ValueError(
             f"Batch size mismatch between `timestep` ({timestep.shape[0]}) and `t_mod_target` ({t_mod_target.shape[0]})."
         )
-    t_zero = torch.zeros_like(timestep)
-    t_cond = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, t_zero).to(dtype=dtype))
-    t_mod_cond = dit.time_projection(t_cond).unflatten(1, (6, dit.dim))
+    t_mod_cond = build_vfi_cond_t_mod(dit, timestep, dtype)
     return torch.cat([
         t_mod_target.unsqueeze(1).expand(-1, int(num_target_tokens), -1, -1),
         t_mod_cond.unsqueeze(1).expand(-1, int(num_cond_tokens), -1, -1),
@@ -790,7 +813,65 @@ class DiTBlock(nn.Module):
         vfi_cond_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         return_kv: bool = False,
         kv_only: bool = False,
+        vfi_t_mod_cond: Optional[torch.Tensor] = None,
+        vfi_t_mod_split: Optional[int] = None,
     ):
+        use_compact_vfi_mod = (vfi_t_mod_cond is not None) or (vfi_t_mod_split is not None)
+        if use_compact_vfi_mod:
+            if vfi_t_mod_cond is None or vfi_t_mod_split is None:
+                raise ValueError("`vfi_t_mod_cond` and `vfi_t_mod_split` must be provided together.")
+            if t_mod_seq is not None:
+                raise ValueError("`vfi_t_mod_cond` / `vfi_t_mod_split` cannot be combined with `t_mod_seq`.")
+            if kv_only:
+                raise ValueError("`vfi_t_mod_cond` / `vfi_t_mod_split` cannot be combined with `kv_only=True`.")
+            n_tgt = int(vfi_t_mod_split)
+            if n_tgt <= 0 or n_tgt >= int(x.shape[1]):
+                raise ValueError(
+                    f"`vfi_t_mod_split={n_tgt}` must be strictly within (0, seq_len={x.shape[1]})."
+                )
+            mod = self.modulation.to(dtype=t_mod.dtype, device=t_mod.device)
+            shift_msa_t, scale_msa_t, gate_msa_t, shift_mlp_t, scale_mlp_t, gate_mlp_t = (
+                mod + t_mod
+            ).chunk(6, dim=1)
+            shift_msa_c, scale_msa_c, gate_msa_c, shift_mlp_c, scale_mlp_c, gate_mlp_c = (
+                mod + vfi_t_mod_cond.to(dtype=t_mod.dtype, device=t_mod.device)
+            ).chunk(6, dim=1)
+
+            x_n1 = self.norm1(x)
+            input_x = torch.cat([
+                modulate(x_n1[:, :n_tgt], shift_msa_t, scale_msa_t),
+                modulate(x_n1[:, n_tgt:], shift_msa_c, scale_msa_c),
+            ], dim=1)
+            if return_kv:
+                attn_out, kv = self.self_attn(input_x, freqs, return_kv=True)
+            elif vfi_asymmetric_split is not None or vfi_cond_kv is not None:
+                attn_out = self.self_attn(
+                    input_x,
+                    freqs,
+                    vfi_asymmetric_split=vfi_asymmetric_split,
+                    vfi_cond_kv=vfi_cond_kv,
+                )
+            else:
+                attn_out = self.self_attn(input_x, freqs)
+            x = torch.cat([
+                self.gate(x[:, :n_tgt], gate_msa_t, attn_out[:, :n_tgt]),
+                self.gate(x[:, n_tgt:], gate_msa_c, attn_out[:, n_tgt:]),
+            ], dim=1)
+            x = x + self.cross_attn(self.norm3(x), context)
+            x_n2 = self.norm2(x)
+            input_x = torch.cat([
+                modulate(x_n2[:, :n_tgt], shift_mlp_t, scale_mlp_t),
+                modulate(x_n2[:, n_tgt:], shift_mlp_c, scale_mlp_c),
+            ], dim=1)
+            ffn_out = self.ffn(input_x)
+            x = torch.cat([
+                self.gate(x[:, :n_tgt], gate_mlp_t, ffn_out[:, :n_tgt]),
+                self.gate(x[:, n_tgt:], gate_mlp_c, ffn_out[:, n_tgt:]),
+            ], dim=1)
+            if return_kv:
+                return x, kv
+            return x
+
         if t_mod_seq is not None:
             t_mod = t_mod_seq
         has_seq = len(t_mod.shape) == 4
@@ -1158,6 +1239,8 @@ class WanModel(torch.nn.Module):
         x = rearrange(x, 'b c f h w -> b (f h w) c').contiguous()
         num_target_tokens = f * h * w
         t_mod_seq: Optional[torch.Tensor] = None
+        vfi_t_mod_cond: Optional[torch.Tensor] = None
+        vfi_t_mod_split: Optional[int] = None
         vfi_asymmetric_split: Optional[int] = None
 
         if use_cached_vfi:
@@ -1178,9 +1261,13 @@ class WanModel(torch.nn.Module):
             freqs = build_vfi_aligned_3d_rope_freqs(
                 self, f, h, w, cond_idx, h_cond, w_cond, x.device
             )
-            t_mod_seq = build_vfi_separated_t_mod_seq(
-                self, timestep, t_mod, num_target_tokens, num_cond_tokens, x.dtype
-            )
+            if is_vfi_sequence_parallel_active():
+                t_mod_seq = build_vfi_separated_t_mod_seq(
+                    self, timestep, t_mod, num_target_tokens, num_cond_tokens, x.dtype
+                )
+            else:
+                vfi_t_mod_cond = build_vfi_cond_t_mod(self, timestep, x.dtype)
+                vfi_t_mod_split = num_target_tokens
             if eff_attn_mode == "asymmetric":
                 vfi_asymmetric_split = num_target_tokens
         else:
@@ -1190,32 +1277,34 @@ class WanModel(torch.nn.Module):
             if use_cached_vfi:
                 x = block(x, context, t_mod, freqs, vfi_cond_kv=vfi_cond_kv_cache.layers[block_id])
             elif self.training:
+                block_kwargs = {}
+                if t_mod_seq is not None:
+                    block_kwargs["t_mod_seq"] = t_mod_seq
+                if vfi_t_mod_cond is not None:
+                    block_kwargs["vfi_t_mod_cond"] = vfi_t_mod_cond
+                    block_kwargs["vfi_t_mod_split"] = vfi_t_mod_split
                 if vfi_asymmetric_split is not None:
-                    x = gradient_checkpoint_forward(
-                        block,
-                        use_gradient_checkpointing,
-                        use_gradient_checkpointing_offload,
-                        x, context, t_mod if t_mod_seq is None else None, freqs,
-                        t_mod_seq=t_mod_seq,
-                        vfi_asymmetric_split=vfi_asymmetric_split,
-                    )
-                else:
-                    x = gradient_checkpoint_forward(
-                        block,
-                        use_gradient_checkpointing,
-                        use_gradient_checkpointing_offload,
-                        x, context, t_mod if t_mod_seq is None else None, freqs,
-                        t_mod_seq=t_mod_seq,
-                    )
+                    block_kwargs["vfi_asymmetric_split"] = vfi_asymmetric_split
+                x = gradient_checkpoint_forward(
+                    block,
+                    use_gradient_checkpointing,
+                    use_gradient_checkpointing_offload,
+                    x, context, t_mod if t_mod_seq is None else None, freqs,
+                    **block_kwargs,
+                )
             else:
+                block_kwargs = {}
+                if t_mod_seq is not None:
+                    block_kwargs["t_mod_seq"] = t_mod_seq
+                if vfi_t_mod_cond is not None:
+                    block_kwargs["vfi_t_mod_cond"] = vfi_t_mod_cond
+                    block_kwargs["vfi_t_mod_split"] = vfi_t_mod_split
                 if vfi_asymmetric_split is not None:
-                    x = block(
-                        x, context, t_mod if t_mod_seq is None else None, freqs,
-                        t_mod_seq=t_mod_seq,
-                        vfi_asymmetric_split=vfi_asymmetric_split,
-                    )
-                else:
-                    x = block(x, context, t_mod if t_mod_seq is None else None, freqs, t_mod_seq=t_mod_seq)
+                    block_kwargs["vfi_asymmetric_split"] = vfi_asymmetric_split
+                x = block(
+                    x, context, t_mod if t_mod_seq is None else None, freqs,
+                    **block_kwargs,
+                )
 
         if has_vfi_token_cond and not use_cached_vfi:
             x = x[:, :num_target_tokens]

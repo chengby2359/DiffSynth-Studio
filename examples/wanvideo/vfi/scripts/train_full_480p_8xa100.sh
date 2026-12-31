@@ -55,6 +55,12 @@ WARM_UP_STEPS="${WARM_UP_STEPS:-200}"
 GRADIENT_ACCUMULATION_STEPS="${GRADIENT_ACCUMULATION_STEPS:-4}"
 SAVE_STEPS="${SAVE_STEPS:-2000}"
 MAX_TRAIN_STEPS="${MAX_TRAIN_STEPS:-}"
+HEIGHT="${HEIGHT:-480}"
+WIDTH="${WIDTH:-832}"
+NUM_FRAMES="${NUM_FRAMES:-65}"
+VFI_STRIDE="${VFI_STRIDE:-4}"
+TILED="${TILED:-0}"
+VFI_TILED_MIN_PIXELS="${VFI_TILED_MIN_PIXELS:-0}"
 TRAIN_SEED="${TRAIN_SEED:-}"                         # optional integer seed for reproducible DataLoader/RNG/timestep/noise
 LOG_TRAIN_STATS="${LOG_TRAIN_STATS:-0}"              # 1/true -> log CUDA-synced update latency, peak VRAM & all-rank finiteness
 DATASET_NUM_WORKERS="${DATASET_NUM_WORKERS:-4}"
@@ -63,6 +69,18 @@ CACHED_PROMPT_EMB_PATH="${CACHED_PROMPT_EMB_PATH:-}"
 RESUME_FROM_CHECKPOINT="${RESUME_FROM_CHECKPOINT:-}"
 USE_MANIFEST_WEIGHTS="${USE_MANIFEST_WEIGHTS:-0}"
 MAIN_PROCESS_PORT="${MAIN_PROCESS_PORT:-}"
+
+# Synchronized Multi-Resolution / Multi-Stride / Variable-Length Token-Budget Bucketing (default 0 -> 100% legacy 480p/65f/4x)
+VFI_MULTI_BUCKET="${VFI_MULTI_BUCKET:-0}"
+VFI_RES_BUCKETS="${VFI_RES_BUCKETS:-}"               # e.g. "480p,720p,1080p"
+VFI_RES_BUCKET_WEIGHTS="${VFI_RES_BUCKET_WEIGHTS:-}" # e.g. "480p:0.2,720p:0.4,1080p:0.4"
+VFI_STRIDES="${VFI_STRIDES:-}"                       # e.g. "4,8,16"
+VFI_STRIDE_WEIGHTS="${VFI_STRIDE_WEIGHTS:-}"         # e.g. "4:0.5,8:0.3,16:0.2"
+VFI_LENGTH_SCHEDULE="${VFI_LENGTH_SCHEDULE:-}"       # optional per-tier or global length schedule
+VFI_RES_SAMPLING_MODE="${VFI_RES_SAMPLING_MODE:-}"   # "native_tier" (default) or "allow_downscale"
+VFI_MAX_TOKENS="${VFI_MAX_TOKENS:-}"                 # default 40000 (0 disables token cap)
+VFI_RES_CACHE_PATH="${VFI_RES_CACHE_PATH:-}"
+VFI_RES_PROBE_WORKERS="${VFI_RES_PROBE_WORKERS:-}"
 
 # Stateful Pause/Resume (full DeepSpeed ZeRO-2 optimizer + scheduler + RNG + dataloader cursor) & Graceful Stop
 AUTO_RESUME="${AUTO_RESUME:-0}"
@@ -279,6 +297,26 @@ if [[ -n "${VFI_ROI_DEBUG_VIS_MAX_SAVES}" ]]; then
   VFI_EXTRA_ARGS+=(--vfi_roi_debug_vis_max_saves "${VFI_ROI_DEBUG_VIS_MAX_SAVES}")
 fi
 
+if [[ "${TILED}" == "1" || "${TILED,,}" == "true" ]]; then
+  VFI_EXTRA_ARGS+=(--tiled)
+fi
+if [[ -n "${VFI_TILED_MIN_PIXELS}" && "${VFI_TILED_MIN_PIXELS}" != "0" ]]; then
+  VFI_EXTRA_ARGS+=(--vfi_tiled_min_pixels "${VFI_TILED_MIN_PIXELS}")
+fi
+if [[ "${VFI_MULTI_BUCKET}" == "1" || "${VFI_MULTI_BUCKET,,}" == "true" ]]; then
+  export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+  VFI_EXTRA_ARGS+=(--vfi_multi_bucket)
+  [[ -n "${VFI_RES_BUCKETS}" ]] && VFI_EXTRA_ARGS+=(--vfi_res_buckets "${VFI_RES_BUCKETS}")
+  [[ -n "${VFI_RES_BUCKET_WEIGHTS}" ]] && VFI_EXTRA_ARGS+=(--vfi_res_bucket_weights "${VFI_RES_BUCKET_WEIGHTS}")
+  [[ -n "${VFI_STRIDES}" ]] && VFI_EXTRA_ARGS+=(--vfi_strides "${VFI_STRIDES}")
+  [[ -n "${VFI_STRIDE_WEIGHTS}" ]] && VFI_EXTRA_ARGS+=(--vfi_stride_weights "${VFI_STRIDE_WEIGHTS}")
+  [[ -n "${VFI_LENGTH_SCHEDULE}" ]] && VFI_EXTRA_ARGS+=(--vfi_length_schedule "${VFI_LENGTH_SCHEDULE}")
+  [[ -n "${VFI_RES_SAMPLING_MODE}" ]] && VFI_EXTRA_ARGS+=(--vfi_res_sampling_mode "${VFI_RES_SAMPLING_MODE}")
+  [[ -n "${VFI_MAX_TOKENS}" ]] && VFI_EXTRA_ARGS+=(--vfi_max_tokens "${VFI_MAX_TOKENS}")
+  [[ -n "${VFI_RES_CACHE_PATH}" ]] && VFI_EXTRA_ARGS+=(--vfi_res_cache_path "${VFI_RES_CACHE_PATH}")
+  [[ -n "${VFI_RES_PROBE_WORKERS}" ]] && VFI_EXTRA_ARGS+=(--vfi_res_probe_workers "${VFI_RES_PROBE_WORKERS}")
+fi
+
 ACCEL_EXTRA_ARGS=()
 if [[ -n "${MAIN_PROCESS_PORT}" ]]; then
   ACCEL_EXTRA_ARGS+=(--main_process_port "${MAIN_PROCESS_PORT}")
@@ -290,10 +328,10 @@ accelerate launch --config_file "${ACCELERATE_CONFIG}" \
   examples/wanvideo/vfi/train_vfi.py \
   --dataset_base_path "${DATASET_BASE_PATH}" \
   --dataset_metadata_path "${DATASET_METADATA_PATH}" \
-  --height 480 \
-  --width 832 \
-  --num_frames 65 \
-  --vfi_stride 4 \
+  --height "${HEIGHT}" \
+  --width "${WIDTH}" \
+  --num_frames "${NUM_FRAMES}" \
+  --vfi_stride "${VFI_STRIDE}" \
   --vfi_cond_mode "${VFI_COND_MODE}" \
   --vfi_pre_interp_mode "${VFI_PRE_INTERP_MODE}" \
   --vfi_channel_order "${VFI_CHANNEL_ORDER}" \

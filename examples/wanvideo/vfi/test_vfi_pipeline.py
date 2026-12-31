@@ -1216,6 +1216,7 @@ def test_passthrough_video_io_no_cfr_duplicates():
 def test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe():
     print("[Test 11] Verifying P1-1 final_checkpoint.json (no duplicate save), P2-5 infer refresh, P2-8 WanModel.forward & P2-9 corrupt probe...")
     import json
+    import warnings
     from types import SimpleNamespace
     import accelerate
     import imageio
@@ -1440,6 +1441,7 @@ def test_review_fixes_final_ckpt_infer_refresh_dit_forward_and_corrupt_probe():
 def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
     print("[Test 12] Verifying #1 budget check, #5 infer tag/skip guard, #6 grad-accum sync & #11 chunked first-clip timing...")
     import json
+    import warnings
     from types import SimpleNamespace
     import yaml
     from accelerate.commands.launch import launch_command_parser, _validate_launch_command
@@ -1775,6 +1777,7 @@ def test_codex_review_fixes_budget_grad_accum_infer_guard_and_chunk_timing():
 def test_framewise_token_concat_mode():
     print("[Test 13] Verifying `framewise_token` (token-concat VFI: aligned 3D RoPE, t_cond=0 hook, B=2->4 CFG, pure LoRA & strict resolver)...")
     import json
+    import warnings
     from types import SimpleNamespace
     from safetensors.torch import save_file as st_save_file
     from diffsynth.diffusion import DiffusionTrainingModule
@@ -1892,9 +1895,13 @@ def test_framewise_token_concat_mode():
 
         def _hook(module, args, kwargs):
             captured["x"] = args[0].detach().clone()
-            captured["t_mod_pos"] = args[2]
+            captured["t_mod_pos"] = args[2].detach().clone() if args[2] is not None else None
             captured["freqs"] = args[3].detach().clone()
             captured["t_mod_seq"] = kwargs.get("t_mod_seq").detach().clone() if kwargs.get("t_mod_seq") is not None else None
+            captured["vfi_t_mod_cond"] = (
+                kwargs.get("vfi_t_mod_cond").detach().clone() if kwargs.get("vfi_t_mod_cond") is not None else None
+            )
+            captured["vfi_t_mod_split"] = kwargs.get("vfi_t_mod_split")
 
         handle = dit_tok.blocks[0].register_forward_pre_hook(_hook, with_kwargs=True)
         try:
@@ -1910,8 +1917,11 @@ def test_framewise_token_concat_mode():
         L_cond = 3 * 2 * 2
         assert out_fn.shape == latents.shape
         assert captured["x"].shape == (1, L_tgt + L_cond, dit_tok.dim)
-        assert captured["t_mod_pos"] is None, "DiTBlock must receive 4D `t_mod_seq`, not 3D `t_mod`!"
-        assert captured["t_mod_seq"] is not None and captured["t_mod_seq"].shape == (1, L_tgt + L_cond, 6, dit_tok.dim)
+        # Compact zero-bloat split AdaLN avoids materializing (B, L, 6, dim) when SP is inactive
+        assert captured["t_mod_seq"] is None, "Compact split AdaLN should not materialize 4D `t_mod_seq` outside SP!"
+        assert captured["t_mod_pos"] is not None and captured["t_mod_pos"].shape == (1, 6, dit_tok.dim)
+        assert captured["vfi_t_mod_cond"] is not None and captured["vfi_t_mod_cond"].shape == (1, 6, dit_tok.dim)
+        assert captured["vfi_t_mod_split"] == L_tgt
 
         with torch.no_grad():
             t_exp_tgt = dit_tok.time_projection(
@@ -1920,8 +1930,8 @@ def test_framewise_token_concat_mode():
             t_exp_zero = dit_tok.time_projection(
                 dit_tok.time_embedding(sinusoidal_embedding_1d(dit_tok.freq_dim, torch.zeros_like(ts)).to(latents.dtype))
             ).unflatten(1, (6, dit_tok.dim))
-        assert torch.allclose(captured["t_mod_seq"][:, :L_tgt], t_exp_tgt.unsqueeze(1).expand(-1, L_tgt, -1, -1), atol=1e-6)
-        assert torch.allclose(captured["t_mod_seq"][:, L_tgt:], t_exp_zero.unsqueeze(1).expand(-1, L_cond, -1, -1), atol=1e-6)
+        assert torch.allclose(captured["t_mod_pos"], t_exp_tgt, atol=1e-6)
+        assert torch.allclose(captured["vfi_t_mod_cond"], t_exp_zero, atol=1e-6)
         assert (t_exp_tgt - t_exp_zero).abs().max().item() > 1e-4, "Target & cond AdaLN modulations must differ for t > 0!"
 
         # Check aligned 3D RoPE exact equality with target slots [0, 2, 4]
@@ -3877,6 +3887,7 @@ def test_vfi_launch_training_task_component_logging():
     print("[Test 18] Verifying end-to-end `launch_vfi_training_task` 4-microstep loop & per-component CSV / train_stats_summary.json logging...")
     import csv
     import json
+    import warnings
     from types import SimpleNamespace
     import accelerate
     from diffsynth.diffusion import FlowMatchScheduler, ModelLogger
@@ -4797,6 +4808,496 @@ def test_vfi_decoded_roi_aligned_loss_gate_and_ckpt_purity():
     print("  -> Passed!")
 
 
+def test_compact_split_adaln_rope_fp32_and_multistride_config():
+    print("[Test 22] Verifying compact split AdaLN fwd/bwd equivalence, fp32 RoPE, pixel-budget VAE chunking & multi-stride config...")
+    import json
+    import warnings
+    from safetensors.torch import save_file as st_save_file
+    from diffsynth.models.wan_video_dit import (
+        build_vfi_aligned_3d_rope_freqs,
+        build_vfi_cond_t_mod,
+        build_vfi_separated_t_mod_seq,
+        rope_apply,
+        sinusoidal_embedding_1d,
+    )
+    from diffsynth.models.wan_video_vfi import (
+        encode_vfi_keyframes_framewise,
+        resolve_wan_vfi_exec_stride,
+    )
+
+    torch.manual_seed(123)
+    dit = _make_mini_wan_dit(
+        in_dim=48, out_dim=48, seperated_timestep=True,
+        fuse_vae_embedding_in_latents=False, require_vae_embedding=False,
+    ).train()
+    expand_wan_dit_for_vfi(dit, in_dim=48, base_in_dim=48, vfi_cond_mode="framewise_token")
+
+    # 1) Compact split AdaLN vs 4D t_mod_seq: exact forward & backward equivalence for bidir and asym
+    block = dit.blocks[0]
+    n_tgt, n_cond = 12, 8
+    x_in = torch.randn(2, n_tgt + n_cond, dit.dim, requires_grad=True)
+    ctx = torch.randn(2, 6, dit.dim)
+    ts = torch.tensor([300.0, 700.0])
+    t_emb = dit.time_embedding(sinusoidal_embedding_1d(dit.freq_dim, ts))
+    t_mod_tgt = dit.time_projection(t_emb).unflatten(1, (6, dit.dim))
+    t_mod_cond = build_vfi_cond_t_mod(dit, ts, x_in.dtype)
+    t_mod_seq = build_vfi_separated_t_mod_seq(dit, ts, t_mod_tgt, n_tgt, n_cond, x_in.dtype)
+    freqs = build_vfi_aligned_3d_rope_freqs(dit, 3, 2, 2, torch.tensor([0, 2]), 2, 2, x_in.device)
+
+    for asym_split in (None, n_tgt):
+        x1 = x_in.detach().clone().requires_grad_(True)
+        tm1 = t_mod_tgt.detach().clone().requires_grad_(True)
+        tc1 = t_mod_cond.detach().clone().requires_grad_(True)
+        dit.zero_grad(set_to_none=True)
+        out_compact = block(
+            x1, ctx, tm1, freqs,
+            vfi_t_mod_cond=tc1,
+            vfi_t_mod_split=n_tgt,
+            vfi_asymmetric_split=asym_split,
+        )
+        out_compact.pow(2).mean().backward()
+        g_x1 = x1.grad.detach().clone()
+        g_tm1 = tm1.grad.detach().clone()
+        g_tc1 = tc1.grad.detach().clone()
+        g_mod1 = block.modulation.grad.detach().clone()
+
+        x2 = x_in.detach().clone().requires_grad_(True)
+        tm2 = t_mod_tgt.detach().clone().requires_grad_(True)
+        tc2 = t_mod_cond.detach().clone().requires_grad_(True)
+        t_seq2 = torch.cat([
+            tm2.unsqueeze(1).expand(-1, n_tgt, -1, -1),
+            tc2.unsqueeze(1).expand(-1, n_cond, -1, -1),
+        ], dim=1)
+        dit.zero_grad(set_to_none=True)
+        out_seq = block(
+            x2, ctx, None, freqs,
+            t_mod_seq=t_seq2,
+            vfi_asymmetric_split=asym_split,
+        )
+        out_seq.pow(2).mean().backward()
+
+        assert (out_compact - out_seq).abs().max().item() < 1e-6, f"Forward mismatch (asym={asym_split})"
+        assert (g_x1 - x2.grad).abs().max().item() < 1e-6, f"dX mismatch (asym={asym_split})"
+        assert (g_tm1 - tm2.grad).abs().max().item() < 1e-6, f"dt_mod_tgt mismatch (asym={asym_split})"
+        assert (g_tc1 - tc2.grad).abs().max().item() < 1e-6, f"dt_mod_cond mismatch (asym={asym_split})"
+        assert (g_mod1 - block.modulation.grad).abs().max().item() < 1e-6, f"dModulation mismatch (asym={asym_split})"
+
+    # 2) rope_apply fp32 vs fp64 reference accuracy
+    q_f32 = torch.randn(1, n_tgt + n_cond, dit.dim, dtype=torch.float32)
+    q_f64 = q_f32.double()
+    r32 = rope_apply(q_f32, freqs, block.self_attn.num_heads)
+    r64 = rope_apply(q_f64, freqs, block.self_attn.num_heads).float()
+    assert (r32 - r64).abs().max().item() < 1e-5
+    q_bf16 = q_f32.bfloat16()
+    r_bf16 = rope_apply(q_bf16, freqs, block.self_attn.num_heads)
+    assert r_bf16.dtype == torch.bfloat16
+    assert (r_bf16.float() - rope_apply(q_bf16.double(), freqs, block.self_attn.num_heads).bfloat16().float()).abs().max().item() == 0.0
+
+    # 3) Pixel-budget adaptive chunking in `encode_vfi_keyframes_framewise`
+    seen_chunks = []
+
+    class _ChunkTrackVAE:
+        upsampling_factor = 16
+
+        class _M:
+            def clear_cache(self):
+                pass
+
+        model = _M()
+
+        def single_encode(self, frames_bt, device):
+            seen_chunks.append(int(frames_bt.shape[0]))
+            b_n, _, t, h, w = frames_bt.shape
+            return frames_bt.mean(dim=(1, 3, 4), keepdim=True).expand(b_n, 48, 1, h // 16, w // 16).clone()
+
+    px_1080 = torch.randn(1, 3, 5, 1056, 1920)
+    z_out = encode_vfi_keyframes_framewise(_ChunkTrackVAE(), px_1080, device="cpu", batch_chunk_size=8, max_batch_pixels=4_200_000)
+    assert z_out.shape == (1, 48, 5, 66, 120)
+    assert max(seen_chunks) <= 2, f"1080p keyframes must auto-chunk to <=2 frames per batch, got {seen_chunks}"
+
+    # 4) Multi-stride `vfi_trained_strides` persistence, auto-resolution, and execution stride resolution
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ckpt_p = os.path.join(tmpdir, "step-4000.safetensors")
+        st_save_file({"patch_embedding.weight": torch.zeros(3072, 100, 1, 2, 2)}, ckpt_p)
+        cfg_p = save_vfi_model_config(
+            tmpdir,
+            vfi_cond_mode="framewise",
+            vfi_use_mask=True,
+            vfi_stride=4,
+            base_in_dim=48,
+            vfi_trained_strides=[16, 4, 8],
+        )
+        with open(cfg_p, "r", encoding="utf-8") as f:
+            raw_cfg = json.load(f)
+        assert raw_cfg["vfi_stride"] == 4
+        assert raw_cfg["vfi_trained_strides"] == [4, 8, 16]
+
+        resolved = resolve_vfi_cond_config(dit_checkpoint=ckpt_p)
+        assert resolved["vfi_stride"] == 4
+        assert resolved["vfi_trained_strides"] == [4, 8, 16]
+
+    for s_nat in (4, 8, 16):
+        sp = resolve_wan_vfi_exec_stride(s_nat, trained_strides=[4, 8, 16], warn_on_exceed=True)
+        assert sp["exec_stride"] == s_nat and sp["subsample"] == 1 and sp["adapted"] is False
+    sp_2x = resolve_wan_vfi_exec_stride(2, trained_strides=[4, 8, 16])
+    assert sp_2x["exec_stride"] == 4 and sp_2x["subsample"] == 2 and sp_2x["adapted"] is True
+    try:
+        resolve_wan_vfi_exec_stride(3, trained_strides=[4, 8, 16])
+        raise AssertionError("Expected ValueError for non-dividing 3x under [4, 8, 16]")
+    except ValueError:
+        pass
+    with warnings.catch_warnings(record=True) as rec_w:
+        warnings.simplefilter("always")
+        sp_32 = resolve_wan_vfi_exec_stride(32, trained_strides=[4, 8, 16], warn_on_exceed=True)
+        assert sp_32["exec_stride"] == 32 and sp_32["adapted"] is False and len(rec_w) == 1
+    print("  -> Passed!")
+
+
+def test_multi_res_multi_stride_bucketing_dataset_and_trainer():
+    print("[Test 23] Verifying native-res prober, Token-Budget bucketing, zero-upscale pools, 8-rank sync sampler, retry safety & multi-stride fwd/bwd...")
+    import json
+    import warnings
+    from types import SimpleNamespace
+    from accelerate.data_loader import BatchSamplerShard, SkipBatchSampler
+    from examples.wanvideo.vfi.data_curation.enrich_manifest_resolution import enrich_manifest_file
+    from examples.wanvideo.vfi.vfi_buckets import (
+        SynchronizedVFIBucketSampler,
+        assign_entries_to_bucket_pools,
+        build_vfi_bucket_specs,
+        compute_bucket_config_fingerprint,
+        decode_bucket_task_id,
+    )
+    from examples.wanvideo.vfi.train_vfi import (
+        WanVFITrainingModule,
+        validate_resume_state_compatibility,
+        wan_vfi_parser,
+    )
+
+    # 1) Token-Budget bucket generation for both `framewise` and `framewise_token`
+    b_fw, td_fw, st_fw, pruned_fw = build_vfi_bucket_specs(
+        vfi_cond_mode="framewise", spatial_divisor=32, max_num_frames=65, max_tokens=40_000,
+    )
+    assert td_fw == {"480p": (480, 832), "720p": (704, 1280), "1080p": (1056, 1920)}
+    assert st_fw == [4, 8, 16]
+    assert len(pruned_fw) == 0, f"framewise up to 1080p 65f (33.7k tok) must not be pruned at 40k: {pruned_fw}"
+    assert any(b.name == "1080p_65f_4x" for b in b_fw)
+    assert any(b.name == "480p_5f_4x" for b in b_fw)
+    assert abs(sum(b.weight for b in b_fw) - 1.0) < 1e-9
+
+    b_ft, _, st_ft, pruned_ft = build_vfi_bucket_specs(
+        vfi_cond_mode="framewise_token", spatial_divisor=32, max_num_frames=65, max_tokens=40_000,
+    )
+    assert st_ft == [4, 8, 16]
+    assert max(b.est_tokens for b in b_ft) <= 40_000
+    assert any(b.name == "1080p_33f_4x" for b in b_ft)
+    assert any(b.name == "1080p_49f_8x" for b in b_ft)
+    assert not any(b.name == "1080p_65f_4x" for b in b_ft), "1080p 65f 4x (67.3k tok) must be pruned under max_tokens=40k!"
+    assert len(pruned_ft) >= 4
+
+    # 2) Zero-upscale `native_tier` pool assignment
+    orig_w = np.array([1920] * 10 + [1280] * 10 + [768] * 4 + [832] * 4, dtype=np.int32)
+    orig_h = np.array([1080] * 10 + [720] * 10 + [768] * 4 + [480] * 4, dtype=np.int32)
+    fb, pools, audit = assign_entries_to_bucket_pools(
+        b_fw, td_fw, orig_w, orig_h, res_sampling_mode="native_tier", world_size=8,
+    )
+    assert audit["native_tier_counts"] == {"480p": 8, "720p": 10, "1080p": 10}
+    for b in fb:
+        p = pools[b.bucket_id]
+        if b.res_tier == "1080p":
+            assert set(p.tolist()) == set(range(0, 10)), "1080p must contain ONLY native >=1056x1920 clips!"
+        elif b.res_tier == "720p":
+            assert set(p.tolist()) == set(range(10, 20)), "720p native_tier must route native 720p clips (SportsSloMo etc.) to 720p!"
+        else:
+            assert set(p.tolist()) == set(range(0, 28)), "480p anti-forgetting pool must include all clips!"
+        # Strictly verify zero upscaling on 720p & 1080p
+        if b.res_tier in ("720p", "1080p"):
+            assert np.all(orig_h[p] >= b.height) and np.all(orig_w[p] >= b.width)
+
+    # 3) 8-GPU SynchronizedVFIBucketSampler alignment with Accelerate BatchSamplerShard & SkipBatchSampler
+    world_size = 8
+    sampler = SynchronizedVFIBucketSampler(
+        buckets=fb, bucket_pools=pools, dataset_len=28 * 16, world_size=world_size, base_seed=42,
+    )
+    sampler.set_epoch(0)
+    per_rank_batches = []
+    for r in range(world_size):
+        bs = torch.utils.data.BatchSampler(sampler, batch_size=1, drop_last=False)
+        shard = BatchSamplerShard(bs, num_processes=world_size, process_index=r, split_batches=False, even_batches=True)
+        per_rank_batches.append([batch[0] for batch in shard])
+
+    n_steps = len(per_rank_batches[0])
+    assert n_steps == sampler.num_micro_steps_per_epoch
+    for step_i in range(n_steps):
+        bids_at_step = {decode_bucket_task_id(per_rank_batches[r][step_i], len(fb))[1] for r in range(world_size)}
+        assert len(bids_at_step) == 1, f"Desynced bucket across ranks at micro-step {step_i}: {bids_at_step}"
+
+    # Verify exact cursor resumption via SkipBatchSampler
+    skip_k = 7
+    bs0 = torch.utils.data.BatchSampler(sampler, batch_size=1, drop_last=False)
+    shard0 = BatchSamplerShard(bs0, num_processes=world_size, process_index=3, split_batches=False, even_batches=True)
+    skipped = [batch[0] for batch in SkipBatchSampler(shard0, skip_batches=skip_k)]
+    assert skipped == per_rank_batches[3][skip_k:], "SkipBatchSampler must reproduce exact post-skip sequence!"
+
+    # 4) Offline native-resolution prober + OpenVidHDVFIDataset dynamic decode + corrupt same-bucket retry
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src_1080 = os.path.join(tmpdir, "src_1080")
+        src_720 = os.path.join(tmpdir, "src_720")
+        os.makedirs(src_1080, exist_ok=True)
+        os.makedirs(src_720, exist_ok=True)
+
+        records = []
+        # Small 32-divisible mock dims (`64x128` = "1080p"-tier stand-in, `32x64` = "720p"-tier stand-in)
+        for ci, (root_d, src_name, w_px, h_px) in enumerate([
+            (src_1080, "inter4k", 128, 64),
+            (src_1080, "inter4k", 128, 64),
+            (src_720, "sportsslomo", 64, 32),
+            (src_720, "sportsslomo", 64, 32),
+        ]):
+            clip_dir = os.path.join(root_d, f"clip_{ci}")
+            os.makedirs(clip_dir, exist_ok=True)
+            for fi in range(65):
+                im = Image.fromarray(np.full((h_px, w_px, 3), (fi * 3 + ci * 20) % 255, dtype=np.uint8))
+                im.save(os.path.join(clip_dir, f"{fi:05d}.png"))
+            records.append({
+                "clip_id": f"{src_name}_{ci}",
+                "source_dataset": src_name,
+                "path": f"clip_{ci}",
+                "start_frame": 0,
+                "end_frame": 64,
+                "sample_stride": 1,
+                "num_frames": 65,
+                "media_type": "frame_dir",
+            })
+        # Add 1 broken 1080p entry (missing folder) to test same-bucket retry!
+        records.append({
+            "clip_id": "inter4k_corrupt",
+            "source_dataset": "inter4k",
+            "path": "missing_clip_dir",
+            "start_frame": 0,
+            "end_frame": 64,
+            "sample_stride": 1,
+            "num_frames": 65,
+            "media_type": "frame_dir",
+            "orig_width": 128,
+            "orig_height": 64,
+        })
+
+        manifest_p = os.path.join(tmpdir, "manifest.jsonl")
+        with open(manifest_p, "w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+
+        base_spec = f"inter4k={src_1080},sportsslomo={src_720}"
+        probe_stats = enrich_manifest_file(
+            metadata_path=manifest_p,
+            base_path=base_spec,
+            in_place=True,
+            num_workers=2,
+            spatial_divisor=32,
+        )
+        assert probe_stats["probed_unique_ok"] == 4
+        assert os.path.isfile(manifest_p + ".res_cache.json")
+
+        ds = OpenVidHDVFIDataset(
+            base_path=base_spec,
+            metadata_path=manifest_p,
+            num_frames=65,
+            vfi_stride=4,
+            height=32,
+            width=64,
+            spatial_divisor=32,
+            allow_variable_buckets=True,
+            min_num_frames=5,
+        )
+        w_loaded, h_loaded = ds.get_native_resolutions()
+        assert w_loaded.tolist() == [128, 128, 64, 64, 128]
+        assert h_loaded.tolist() == [64, 64, 32, 32, 64]
+
+        test_buckets, test_td, _, _ = build_vfi_bucket_specs(
+            res_buckets_str="32x64,64x128",
+            res_weights_str="32x64:0.5,64x128:0.5",
+            strides_str="4,8,16",
+            stride_weights_str="4:0.5,8:0.3,16:0.2",
+            length_schedule_str="32x64=9:0.2,17:0.4,33:0.4;64x128=17:0.5,33:0.5",
+            vfi_cond_mode="framewise",
+            spatial_divisor=32,
+            max_num_frames=65,
+            max_tokens=0,
+        )
+        final_b, final_p, _ = assign_entries_to_bucket_pools(
+            test_buckets, test_td, w_loaded, h_loaded, res_sampling_mode="native_tier", world_size=1,
+        )
+        ds.configure_buckets(final_b, final_p)
+
+        # Force corrupt sample idx=4 on a 64x128 bucket -> must retry inside 64x128 pool and preserve exact bucket shape & stride!
+        b_hi = next(b for b in final_b if b.height == 64 and b.vfi_stride == 16)
+        from examples.wanvideo.vfi.vfi_buckets import encode_bucket_task_id
+        corrupt_task = encode_bucket_task_id(4, b_hi.bucket_id, len(final_b))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sample_recovered = ds[corrupt_task]
+        assert len(sample_recovered["video"]) == b_hi.num_frames
+        assert sample_recovered["video"][0].size == (128, 64)
+        assert sample_recovered["vfi_stride"] == 16
+        assert len(sample_recovered["vfi_video"]) == (b_hi.num_frames - 1) // 16 + 1
+        assert sample_recovered["vfi_bucket_name"] == b_hi.name
+
+        # 5) End-to-end forward + backward for BOTH `framewise` (100ch) and `framewise_token` (48ch bidir & asym)
+        #    across variable resolutions, lengths (5f/9f/17f/33f), and strides (4x/8x/16x)
+        class _MiniVAE48(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.z_dim = 48
+                self.upsampling_factor = 16
+                self.dummy = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+
+                class _M:
+                    z_dim = 48
+
+                    def clear_cache(self):
+                        pass
+
+                self.model = _M()
+
+            def encode(self, videos, device, tiled=False, tile_size=(30, 52), tile_stride=(15, 26)):
+                outs = []
+                for v in videos:
+                    _, t, h, w = v.shape
+                    t_lat = (t - 1) // 4 + 1
+                    outs.append(torch.zeros((48, t_lat, h // 16, w // 16), dtype=v.dtype, device=device))
+                return torch.stack(outs, dim=0)
+
+            def single_encode(self, frames_bt, device):
+                b_n, _, _, h, w = frames_bt.shape
+                return torch.zeros((b_n, 48, 1, h // 16, w // 16), dtype=frames_bt.dtype, device=device)
+
+        from diffsynth.diffusion.loss import FlowMatchSFTLoss
+        from diffsynth.pipelines.wan_video import (
+            WanVideoUnit_InputVideoEmbedder,
+            WanVideoUnit_NoiseInitializer,
+        )
+        for cond_mode, attn_mode, use_mask in (
+            ("framewise", "bidirectional", True),
+            ("framewise_token", "bidirectional", False),
+            ("framewise_token", "asymmetric", False),
+        ):
+            mini_pipe = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
+            mini_pipe.vae = _MiniVAE48()
+            mini_pipe.scheduler.set_timesteps(1000, training=True)
+            mini_pipe.dit = _make_mini_wan_dit(
+                in_dim=48, out_dim=48, seperated_timestep=True,
+                fuse_vae_embedding_in_latents=False, require_vae_embedding=False,
+            )
+            in_ch = 100 if cond_mode == "framewise" else 48
+            expand_wan_dit_for_vfi(
+                mini_pipe.dit, in_dim=in_ch, base_in_dim=48, use_mask=use_mask, vfi_cond_mode=cond_mode,
+            )
+            mini_pipe.units = [
+                WanVideoUnit_VFIShapeInitializer(),
+                WanVideoUnit_NoiseInitializer(),
+                WanVideoUnit_InputVideoEmbedder(),
+                WanVideoUnit_VFIEmbedder(),
+            ]
+
+            trainer_mod = WanVFITrainingModule.__new__(WanVFITrainingModule)
+            torch.nn.Module.__init__(trainer_mod)
+            trainer_mod.pipe = mini_pipe
+            trainer_mod.use_gradient_checkpointing = True
+            trainer_mod.use_gradient_checkpointing_offload = False
+            trainer_mod.extra_inputs = []
+            trainer_mod.task = "sft"
+            trainer_mod.vfi_stride = 4
+            trainer_mod.vfi_trained_strides = [4, 8, 16]
+            trainer_mod.vfi_channel_order = "latent_first"
+            trainer_mod.vfi_cond_mode = cond_mode
+            trainer_mod.vfi_pre_interp_mode = "linear"
+            trainer_mod.vfi_use_mask = use_mask
+            trainer_mod.vfi_token_attn_mode = attn_mode
+            trainer_mod.tiled = False
+            trainer_mod.vfi_tiled_min_pixels = 0
+            trainer_mod.tile_size = (30, 52)
+            trainer_mod.tile_stride = (15, 26)
+            trainer_mod.max_timestep_boundary = 1.0
+            trainer_mod.min_timestep_boundary = 0.0
+            trainer_mod.use_fixed_prompt = True
+            trainer_mod.fixed_prompt = "test"
+            trainer_mod.cached_prompt_context = torch.randn(1, 6, 64)
+            trainer_mod.vfi_loss_engine = None
+            trainer_mod.last_loss_components = None
+            trainer_mod.task_to_loss = {
+                "sft": lambda pipe, s, p, n: FlowMatchSFTLoss(pipe, **s, **p),
+            }
+
+            for nf_case, stride_case, h_case, w_case in (
+                (5, 4, 32, 64),
+                (9, 8, 32, 64),
+                (17, 16, 64, 128),
+                (33, 8, 64, 128),
+            ):
+                gt_im = [Image.fromarray(np.zeros((h_case, w_case, 3), dtype=np.uint8)) for _ in range(nf_case)]
+                sample_d = {
+                    "video": gt_im,
+                    "vfi_video": gt_im[::stride_case],
+                    "vfi_stride": stride_case,
+                    "prompt": "test",
+                }
+                mini_pipe.dit.zero_grad(set_to_none=True)
+                loss = trainer_mod(sample_d)
+                assert torch.isfinite(loss), f"Non-finite loss for {cond_mode}/{attn_mode} ({nf_case}f, {stride_case}x)"
+                loss.backward()
+                assert mini_pipe.dit.patch_embedding.weight.grad is not None
+
+        # 6) Resume compatibility guard for `vfi_bucket_fingerprint` & CLI parser round-trip
+        bfp_a = compute_bucket_config_fingerprint(final_b, "native_tier", 40_000, False)
+        bfp_b = compute_bucket_config_fingerprint(final_b, "allow_downscale", 40_000, False)
+        assert bfp_a != bfp_b
+        base_ts = {
+            "world_size": 8,
+            "gradient_accumulation_steps": 4,
+            "dataset_len": 100,
+            "dataset_manifest_sha256": "abc",
+            "use_manifest_weights": False,
+            "vfi_cond_mode": "framewise",
+            "vfi_token_attn_mode": "bidirectional",
+            "vfi_use_mask": True,
+            "vfi_bucket_fingerprint": bfp_a,
+        }
+        validate_resume_state_compatibility(
+            base_ts, world_size=8, grad_accum=4, dataset_len=100, manifest_sha256="abc",
+            use_manifest_weights=False, vfi_cond_mode="framewise", vfi_token_attn_mode="bidirectional",
+            vfi_use_mask=True, vfi_bucket_fingerprint=bfp_a,
+        )
+        try:
+            validate_resume_state_compatibility(
+                base_ts, world_size=8, grad_accum=4, dataset_len=100, manifest_sha256="abc",
+                use_manifest_weights=False, vfi_cond_mode="framewise", vfi_token_attn_mode="bidirectional",
+                vfi_use_mask=True, vfi_bucket_fingerprint=bfp_b,
+            )
+            raise AssertionError("Expected ValueError on mismatched vfi_bucket_fingerprint!")
+        except ValueError:
+            pass
+
+        parser = wan_vfi_parser()
+        p_args = parser.parse_args([
+            "--dataset_base_path", "/tmp/x",
+            "--vfi_cond_mode", "framewise",
+            "--vfi_multi_bucket",
+            "--vfi_res_buckets", "480p,720p,1080p",
+            "--vfi_res_bucket_weights", "480p:0.2,720p:0.4,1080p:0.4",
+            "--vfi_strides", "4,8,16",
+            "--vfi_stride_weights", "4:0.5,8:0.3,16:0.2",
+            "--vfi_res_sampling_mode", "native_tier",
+            "--vfi_max_tokens", "40000",
+            "--vfi_tiled_min_pixels", "1500000",
+        ])
+        assert p_args.vfi_multi_bucket is True
+        assert p_args.vfi_res_buckets == "480p,720p,1080p"
+        assert p_args.vfi_strides == "4,8,16"
+        assert p_args.vfi_max_tokens == 40000
+        assert p_args.vfi_tiled_min_pixels == 1500000
+    print("  -> Passed!")
+
+
 if __name__ == "__main__":
     test_latent_alignment_and_phase_mask_480p()
     test_registered_model_hash()
@@ -4819,4 +5320,6 @@ if __name__ == "__main__":
     test_vfi_stateful_pause_resume_and_graceful_stop()
     test_wan_vae38_functional_single_slot_decoder_and_grad_ckpt()
     test_vfi_decoded_roi_aligned_loss_gate_and_ckpt_purity()
-    print("\nAll VFI 480p (Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache, Stage-1 & Stage-2 decoded Motion-RoI loss, stateful pause/resume & multi-GPU tests passed!")
+    test_compact_split_adaln_rope_fp32_and_multistride_config()
+    test_multi_res_multi_stride_bucketing_dataset_and_trainer()
+    print("\nAll VFI (480p/720p/1080p multi-bucket, 4x/8x/16x, Wan2.1 16/32/36ch & Wan2.2-TI2V-5B 48/96/100ch), token/asymmetric KV-cache, Stage-1 & Stage-2 decoded Motion-RoI loss, stateful pause/resume & multi-GPU tests passed!")

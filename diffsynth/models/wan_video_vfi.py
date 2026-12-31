@@ -1,3 +1,4 @@
+import contextlib
 import glob
 import importlib
 import json
@@ -6,7 +7,7 @@ import os
 import sys
 import types
 import warnings
-from typing import Callable, Optional, Union
+from typing import Callable, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
@@ -19,6 +20,7 @@ from .wan_video_dit import (
     apply_vfi_token_cond_embeddings,
     build_vfi_aligned_3d_rope_freqs,
     build_vfi_cond_3d_rope_freqs,
+    build_vfi_cond_t_mod,
     build_vfi_separated_t_mod_seq,
     build_vfi_target_3d_rope_freqs,
     normalize_vfi_token_attn_mode,
@@ -118,81 +120,103 @@ def compute_vfi_in_dim(
     return 2 * base_ch + (4 if use_mask else 0)
 
 
+def normalize_vfi_trained_strides(
+    trained_stride: int = 4,
+    trained_strides: Optional[Sequence[int]] = None,
+) -> list[int]:
+    """Return sorted unique positive trained strides (e.g. `[4]` or `[4, 8, 16]`)."""
+    if trained_strides is not None:
+        raw = [int(s) for s in trained_strides]
+        if not raw or any(s < 1 for s in raw):
+            raise ValueError(f"`trained_strides` must contain positive integers, got {trained_strides!r}.")
+        return sorted(set(raw))
+    trn = int(trained_stride)
+    if trn < 1:
+        raise ValueError(f"`trained_stride` must be >= 1, got {trained_stride}.")
+    return [trn]
+
+
 def resolve_wan_vfi_exec_stride(
     target_stride: int,
     trained_stride: int = 4,
     policy: str = "auto",
     warn_on_exceed: bool = False,
+    trained_strides: Optional[Sequence[int]] = None,
 ) -> dict:
     """
-    Resolve how a `wan_vfi` model trained at `trained_stride` (default `4x`) should execute
-    inference for a requested `target_stride`:
+    Resolve how a `wan_vfi` model trained at `trained_stride` (default `4x`) or multi-stride
+    `trained_strides` (e.g. `[4, 8, 16]`) should execute inference for a requested `target_stride`:
 
-      - `target_stride == trained_stride` (e.g. `4x` on a `4x` model):
-          native single-pass `exec_stride = 4, subsample = 1, adapted = False`.
-      - `policy == "auto"` and `1 < target_stride < trained_stride` with `trained_stride % target_stride == 0`
-        (specifically `2x` on a `4x` model, matching ArbInterp Sec. 4.3 / `wan_fun_inp`):
-          run native in-distribution `exec_stride = trained_stride` (`4x`) and uniformly subsample
+      - `target_stride` is natively in `trained_strides` (e.g. `4x`/`8x`/`16x` on a `[4, 8, 16]` model):
+          native single-pass `exec_stride = target_stride, subsample = 1, adapted = False`.
+      - `policy == "auto"` and a larger `s in trained_strides` is divisible by `target_stride`
+        (specifically `2x` on a `4x` or `[4, 8, 16]` model, matching ArbInterp Sec. 4.3 / `wan_fun_inp`):
+          run native in-distribution `exec_stride = min(s)` (`4x`) and uniformly subsample
           `[::subsample]` (`[::2]`), avoiding OOD `mask=[0,1,0,1]`, `framewise` `[:3]` phase truncation,
           and `pre_interp` frozen-tail `[I2, I2, I2]` conflicts with zero extra latent frames on triplets.
-      - `policy == "auto"` and `1 < target_stride < trained_stride` not dividing `trained_stride` (e.g. `3x`):
+      - `policy == "auto"` and `1 < target_stride < max(trained_strides)` does not divide any larger trained stride (e.g. `3x`):
           raise `ValueError` instead of silently producing OOD phase-corrupted frames.
-      - `target_stride > trained_stride` (e.g. `>= 8x`):
-          pass through single-pass `exec_stride = target_stride, subsample = 1` (reserved for future
-          native single-pass `>= 4x` sparse-slot models), optionally emitting a warning when run on
-          a lower `trained_stride` checkpoint.
+      - `target_stride > max(trained_strides)`:
+          pass through single-pass `exec_stride = target_stride, subsample = 1`, optionally emitting
+          a warning when run on a lower `trained_stride` checkpoint.
       - `policy == "direct"`:
           always execute `exec_stride = target_stride, subsample = 1, adapted = False`.
     """
     tgt = int(target_stride)
-    trn = int(trained_stride)
+    strides_list = normalize_vfi_trained_strides(trained_stride=trained_stride, trained_strides=trained_strides)
+    primary_trn = strides_list[0]
+    max_trn = strides_list[-1]
     pol = str(policy or "auto")
     if tgt < 1:
         raise ValueError(f"`target_stride` must be >= 1, got {target_stride}.")
-    if trn < 1:
-        raise ValueError(f"`trained_stride` must be >= 1, got {trained_stride}.")
     if pol not in VFI_STRIDE_POLICIES:
         raise ValueError(
             f"Unsupported `vfi_stride_policy='{policy}'`. Expected one of {VFI_STRIDE_POLICIES}."
         )
 
-    if pol == "direct" or tgt == trn or tgt == 1:
+    if pol == "direct" or tgt == 1 or tgt in strides_list:
         return {
             "target_stride": tgt,
-            "trained_stride": trn,
+            "trained_stride": tgt if tgt in strides_list else primary_trn,
+            "trained_strides": strides_list,
             "exec_stride": tgt,
             "subsample": 1,
             "adapted": False,
             "policy": pol,
         }
 
-    if tgt < trn:
-        if trn % tgt == 0:
-            return {
-                "target_stride": tgt,
-                "trained_stride": trn,
-                "exec_stride": trn,
-                "subsample": trn // tgt,
-                "adapted": True,
-                "policy": pol,
-            }
+    divisible_candidates = [s for s in strides_list if s > tgt and s % tgt == 0]
+    if divisible_candidates:
+        exec_s = divisible_candidates[0]
+        return {
+            "target_stride": tgt,
+            "trained_stride": exec_s,
+            "trained_strides": strides_list,
+            "exec_stride": exec_s,
+            "subsample": exec_s // tgt,
+            "adapted": True,
+            "policy": pol,
+        }
+
+    if tgt < max_trn:
         raise ValueError(
-            f"Target VFI stride `{tgt}x` is smaller than checkpoint `trained_stride={trn}x` and does not divide "
-            f"`{trn}`, so it cannot be cleanly covered by `{trn}x -> [::k]` subsampling. Use a divisor (e.g. `2x` "
-            f"for a `4x` model) or pass `--vfi_stride_policy direct` explicitly."
+            f"Target VFI stride `{tgt}x` is smaller than checkpoint `trained_strides={strides_list}` and does not "
+            f"divide any larger trained stride, so it cannot be cleanly covered by subsampling. Use a divisor "
+            f"(e.g. `2x` for a `4x` model) or pass `--vfi_stride_policy direct` explicitly."
         )
 
     if warn_on_exceed:
         warnings.warn(
-            f"Requested VFI stride `{tgt}x` exceeds checkpoint `trained_stride={trn}x`; executing single-pass "
-            f"`vfi_stride={tgt}` directly. Single-pass `>{trn}x` inference requires a checkpoint trained with "
+            f"Requested VFI stride `{tgt}x` exceeds checkpoint `trained_strides={strides_list}`; executing single-pass "
+            f"`vfi_stride={tgt}` directly. Single-pass `>{max_trn}x` inference requires a checkpoint trained with "
             "native multi-stride sparse keyframe support.",
             UserWarning,
             stacklevel=2,
         )
     return {
         "target_stride": tgt,
-        "trained_stride": trn,
+        "trained_stride": primary_trn,
+        "trained_strides": strides_list,
         "exec_stride": tgt,
         "subsample": 1,
         "adapted": False,
@@ -747,45 +771,55 @@ def encode_vfi_keyframes_framewise(
     tile_size: tuple[int, int] = (30, 52),
     tile_stride: tuple[int, int] = (15, 26),
     batch_chunk_size: int = 8,
+    max_batch_pixels: int = 4_200_000,
 ) -> torch.Tensor:
     """
     Encode each keyframe of `vfi_pixel` `(B, 3, N_low, H, W)` independently (`T=1 -> 1`),
     returning `(B, z_dim, N_low, h, w)` that is strictly numerically equivalent to
-    `WanVideoVAE.encode_framewise` while fixing three engineering bottlenecks:
+    `WanVideoVAE.encode_framewise` while fixing four engineering bottlenecks:
       1) Batched parallel `single_encode` over `(B * N_low, 3, 1, H, W)` when `tiled=False`
-         (avoiding 17x serial Python/kernel launch overhead).
+         (avoiding 17x serial Python/kernel launch overhead), with resolution-aware pixel-budget
+         chunking (`max_batch_pixels`) so 720p/1080p keyframes do not spike VAE VRAM.
       2) Full spatial tiling support when `tiled=True` (avoiding `WanVideoVAE.encode`'s loop
          `tile_size` mutation bug by calling `tiled_encode` with pre-scaled pixel tile sizes).
       3) Explicit `vae.model.clear_cache()` cleanup on exit so `_enc_feat_map` feature tensors
          do not leak GPU memory during DiT training/inference.
+      4) Automatic `torch.no_grad()` when the VAE has no trainable parameters.
     """
     if vfi_pixel.ndim != 5:
         raise ValueError(f"Expected 5D pixel tensor (B, C, N_low, H, W), got shape {tuple(vfi_pixel.shape)}.")
     b, c, n_low, h, w = vfi_pixel.shape
     step = max(1, int(batch_chunk_size))
+    if max_batch_pixels is not None and int(max_batch_pixels) > 0:
+        px_per_frame = max(1, int(h) * int(w))
+        step = max(1, min(step, int(max_batch_pixels) // px_per_frame))
+
+    vae_has_grad = isinstance(vae, nn.Module) and any(p.requires_grad for p in vae.parameters())
+    grad_ctx = contextlib.nullcontext() if vae_has_grad else torch.no_grad()
 
     try:
-        if tiled:
-            px_tile_size = (tile_size[0] * vae.upsampling_factor, tile_size[1] * vae.upsampling_factor)
-            px_tile_stride = (tile_stride[0] * vae.upsampling_factor, tile_stride[1] * vae.upsampling_factor)
-            batch_latents = []
-            for bi in range(b):
-                frame_latents = []
-                for ti in range(n_low):
-                    single_frame = vfi_pixel[bi : bi + 1, :, ti : ti + 1].to("cpu")
-                    z_f = vae.tiled_encode(single_frame, device, px_tile_size, px_tile_stride)
-                    frame_latents.append(z_f)
-                batch_latents.append(torch.cat(frame_latents, dim=2))
-            return torch.cat(batch_latents, dim=0)
-        else:
-            frames_bt = vfi_pixel.permute(0, 2, 1, 3, 4).reshape(b * n_low, c, 1, h, w)
-            chunks = []
-            for s in range(0, b * n_low, step):
-                z_chunk = vae.single_encode(frames_bt[s : s + step], device)
-                chunks.append(z_chunk)
-            z_bt = torch.cat(chunks, dim=0)  # (B * N_low, z_dim, 1, lat_h, lat_w)
-            _, z_dim, _, lat_h, lat_w = z_bt.shape
-            return z_bt.view(b, n_low, z_dim, lat_h, lat_w).permute(0, 2, 1, 3, 4).contiguous()
+        with grad_ctx:
+            if tiled:
+                px_tile_size = (tile_size[0] * vae.upsampling_factor, tile_size[1] * vae.upsampling_factor)
+                px_tile_stride = (tile_stride[0] * vae.upsampling_factor, tile_stride[1] * vae.upsampling_factor)
+                batch_latents = []
+                for bi in range(b):
+                    frame_latents = []
+                    for ti in range(n_low):
+                        single_frame = vfi_pixel[bi : bi + 1, :, ti : ti + 1].to("cpu")
+                        z_f = vae.tiled_encode(single_frame, device, px_tile_size, px_tile_stride)
+                        frame_latents.append(z_f)
+                    batch_latents.append(torch.cat(frame_latents, dim=2))
+                return torch.cat(batch_latents, dim=0)
+            else:
+                frames_bt = vfi_pixel.permute(0, 2, 1, 3, 4).reshape(b * n_low, c, 1, h, w)
+                chunks = []
+                for s in range(0, b * n_low, step):
+                    z_chunk = vae.single_encode(frames_bt[s : s + step], device)
+                    chunks.append(z_chunk)
+                z_bt = torch.cat(chunks, dim=0)  # (B * N_low, z_dim, 1, lat_h, lat_w)
+                _, z_dim, _, lat_h, lat_w = z_bt.shape
+                return z_bt.view(b, n_low, z_dim, lat_h, lat_w).permute(0, 2, 1, 3, 4).contiguous()
     finally:
         if hasattr(vae, "model") and hasattr(vae.model, "clear_cache"):
             vae.model.clear_cache()
@@ -1205,6 +1239,7 @@ def save_vfi_model_config(
     vfi_stride: int = 4,
     base_in_dim: int = 16,
     vfi_token_attn_mode: Optional[str] = "bidirectional",
+    vfi_trained_strides: Optional[Sequence[int]] = None,
 ) -> str:
     """
     Persist VFI condition injection metadata to `<output_dir>/vfi_model_config.json` on Rank 0
@@ -1220,6 +1255,10 @@ def save_vfi_model_config(
             f"{VFI_TOKEN_COND_MODES}, got `vfi_cond_mode='{vfi_cond_mode}'`."
         )
     effective_use_mask = False if is_token else bool(vfi_use_mask)
+    norm_strides = normalize_vfi_trained_strides(
+        trained_stride=int(vfi_stride),
+        trained_strides=vfi_trained_strides,
+    )
     payload = {
         "base_in_dim": int(base_in_dim),
         "in_dim": compute_vfi_in_dim(
@@ -1231,8 +1270,10 @@ def save_vfi_model_config(
         "vfi_pre_interp_mode": vfi_pre_interp_mode,
         "vfi_use_mask": effective_use_mask,
         "vfi_channel_order": vfi_channel_order,
-        "vfi_stride": int(vfi_stride),
+        "vfi_stride": int(norm_strides[0]),
     }
+    if vfi_trained_strides is not None or len(norm_strides) > 1:
+        payload["vfi_trained_strides"] = norm_strides
     if is_token:
         payload["vfi_token_attn_mode"] = eff_token_attn_mode
         # Reserved future ablation flags for token-level Phase Mask / Stream Embedding
@@ -1625,6 +1666,20 @@ def resolve_vfi_cond_config(
     except (TypeError, ValueError):
         resolved_trained_stride = 4
 
+    raw_trained_strides = sibling_meta.get("vfi_trained_strides")
+    if raw_trained_strides is not None:
+        if not isinstance(raw_trained_strides, (list, tuple)) or len(raw_trained_strides) == 0:
+            raise ValueError(
+                f"Invalid `vfi_trained_strides={raw_trained_strides!r}` in `{meta_source}`; expected non-empty list of positive ints."
+            )
+        resolved_trained_strides = normalize_vfi_trained_strides(
+            trained_stride=resolved_trained_stride,
+            trained_strides=raw_trained_strides,
+        )
+        resolved_trained_stride = int(resolved_trained_strides[0])
+    else:
+        resolved_trained_strides = [resolved_trained_stride]
+
     meta_token_attn_raw = sibling_meta.get("vfi_token_attn_mode")
     meta_token_attn: Optional[str] = None
     if meta_token_attn_raw is not None:
@@ -1677,6 +1732,7 @@ def resolve_vfi_cond_config(
         "vfi_channel_order": resolved_order,
         "vfi_token_attn_mode": resolved_token_attn_mode,
         "vfi_stride": resolved_trained_stride,
+        "vfi_trained_strides": resolved_trained_strides,
         "is_direct_vfi_ckpt": is_direct_vfi_ckpt,
         "metadata_source": meta_source,
         "spatial_divisor": backbone_defaults["spatial_divisor"],

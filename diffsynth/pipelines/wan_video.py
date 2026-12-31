@@ -23,8 +23,10 @@ from ..models.wan_video_dit import (
     WanModel,
     apply_vfi_token_cond_embeddings,
     build_vfi_aligned_3d_rope_freqs,
+    build_vfi_cond_t_mod,
     build_vfi_separated_t_mod_seq,
     build_vfi_target_3d_rope_freqs,
+    is_vfi_sequence_parallel_active,
     normalize_vfi_token_attn_mode,
     prefill_vfi_cond_kv_cache,
     sinusoidal_embedding_1d,
@@ -2130,6 +2132,8 @@ def model_fn_wan_video(
     x = rearrange(x, 'b c f h w -> b (f h w) c').contiguous()
     num_target_tokens = f * h * w
     vfi_t_mod_seq: Optional[torch.Tensor] = None
+    vfi_t_mod_cond: Optional[torch.Tensor] = None
+    vfi_t_mod_split: Optional[int] = None
     vfi_asymmetric_split: Optional[int] = None
 
     if use_cached_vfi:
@@ -2150,9 +2154,13 @@ def model_fn_wan_video(
         freqs = build_vfi_aligned_3d_rope_freqs(
             dit, f, h, w, cond_idx, h_cond, w_cond, x.device
         )
-        vfi_t_mod_seq = build_vfi_separated_t_mod_seq(
-            dit, timestep, t_mod, num_target_tokens, num_cond_tokens, x.dtype
-        )
+        if use_unified_sequence_parallel or is_vfi_sequence_parallel_active():
+            vfi_t_mod_seq = build_vfi_separated_t_mod_seq(
+                dit, timestep, t_mod, num_target_tokens, num_cond_tokens, x.dtype
+            )
+        else:
+            vfi_t_mod_cond = build_vfi_cond_t_mod(dit, timestep, x.dtype)
+            vfi_t_mod_split = num_target_tokens
         if eff_vfi_attn_mode == "asymmetric":
             vfi_asymmetric_split = num_target_tokens
     else:
@@ -2296,22 +2304,21 @@ def model_fn_wan_video(
                     x, x_vap = vap(block, x, context, t_mod, freqs, x_vap, context_vap, t_mod_vap, freqs_vap, block_id)
             elif use_cached_vfi:
                 x = block(x, context, t_mod, freqs, vfi_cond_kv=vfi_cond_kv_cache.layers[block_id])
-            elif vfi_asymmetric_split is not None:
-                x = gradient_checkpoint_forward(
-                    block,
-                    use_gradient_checkpointing,
-                    use_gradient_checkpointing_offload,
-                    x, context, t_mod if t_mod_seq is None else None, freqs,
-                    t_mod_seq=t_mod_seq,
-                    vfi_asymmetric_split=vfi_asymmetric_split,
-                )
             else:
+                block_kwargs = {}
+                if t_mod_seq is not None:
+                    block_kwargs["t_mod_seq"] = t_mod_seq
+                if vfi_t_mod_cond is not None:
+                    block_kwargs["vfi_t_mod_cond"] = vfi_t_mod_cond
+                    block_kwargs["vfi_t_mod_split"] = vfi_t_mod_split
+                if vfi_asymmetric_split is not None:
+                    block_kwargs["vfi_asymmetric_split"] = vfi_asymmetric_split
                 x = gradient_checkpoint_forward(
                     block,
                     use_gradient_checkpointing,
                     use_gradient_checkpointing_offload,
                     x, context, t_mod if t_mod_seq is None else None, freqs,
-                    t_mod_seq=t_mod_seq,
+                    **block_kwargs,
                 )
               
             

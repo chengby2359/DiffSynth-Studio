@@ -55,7 +55,8 @@ flowchart TD
 
 | 模块路径 | 核心职责 |
 | :--- | :--- |
-| [`schema.py`](schema.py) | 定义 `MOTION_BUCKETS`、14 个 `DEFAULT_CAPTION_BLACKLIST_KEYWORDS`、硬门控配置 `CurationGateConfig`、三档预设 `PRESET_SPECS` 与窗口记录 `CuratedWindowRecord` |
+| [`schema.py`](schema.py) | 定义 `MOTION_BUCKETS`、14 个 `DEFAULT_CAPTION_BLACKLIST_KEYWORDS`、硬门控配置 `CurationGateConfig`、三档预设 `PRESET_SPECS` 与窗口记录 `CuratedWindowRecord`（含可选 `orig_width`/`orig_height`） |
+| [`enrich_manifest_resolution.py`](enrich_manifest_resolution.py) | 免像素解码并行头部探测工具（PIL / OpenCV / `ffprobe` / `decord` 回退）：按唯一媒体去重探测原生 `(orig_width, orig_height)`、生成轻量侧车缓存 `<manifest>.res_cache.json` 或回写 JSONL，并打印分库 1080p/720p/480p 零放大档位审计表 |
 | [`_video_decode_worker.py`](_video_decode_worker.py) | 零 PyTorch 隔离解码池 `FaultTolerantVideoDecodePool`：MP4 容器预检、`posix_spawn` + `AF_UNIX` 无 `pickle` 有界二进制 IPC、`vr.next()` 顺序解码、超时/崩溃自动重建 |
 | [`quality_metrics.py`](quality_metrics.py) | 六维指标与 GPU 算子实现：单镜头切分、无 cuDNN 依赖 `_sobel_3x3_valid`、分块零原子直方图、线性插值增益、离线安全 `SEA-RAFT` 后端、仿射相机流剥离、拉格朗日加速度、综合分 $Q_{\text{VFI}}$ |
 | [`score_openvidhd.py`](score_openvidhd.py) | 8× A100 无 NCCL 分布式流式扫描器：Stage 0/1/2 执行、原子 `.rank_done_XX.json` 同步、逐条 `flush` 断点续跑、合成 GPU 自检与 `_StageWatchdog` 卡顿堆栈诊断 |

@@ -222,9 +222,13 @@ def apply_resolved_wan_vfi_config(args) -> dict:
     args.vfi_channel_order = resolved["vfi_channel_order"]
     args.vfi_token_attn_mode = resolved["vfi_token_attn_mode"]
     explicit_trained_stride = getattr(args, "vfi_trained_stride", None)
-    args.vfi_trained_stride = (
-        int(explicit_trained_stride) if explicit_trained_stride is not None else int(resolved.get("vfi_stride", 4))
-    )
+    if explicit_trained_stride is not None:
+        args.vfi_trained_stride = int(explicit_trained_stride)
+        args.vfi_trained_strides = [int(explicit_trained_stride)]
+    else:
+        resolved_strides = list(resolved.get("vfi_trained_strides") or [int(resolved.get("vfi_stride", 4))])
+        args.vfi_trained_strides = [int(s) for s in resolved_strides]
+        args.vfi_trained_stride = int(args.vfi_trained_strides[0])
     args.vfi_spatial_divisor = resolved["spatial_divisor"]
     args.vfi_default_base_model_id = resolved["default_base_model_id"]
     args.vfi_default_vae_filename = resolved["default_vae_filename"]
@@ -489,6 +493,7 @@ def _run_wan_vfi_on_padded(
     stride_spec = resolve_wan_vfi_exec_stride(
         target_stride=interp_factor,
         trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+        trained_strides=getattr(args, "vfi_trained_strides", None),
         policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
     )
     exec_stride = int(stride_spec["exec_stride"])
@@ -1013,6 +1018,7 @@ def build_benchmark_infer_config(args, manifest: BenchmarkManifest) -> dict:
         stride_spec = resolve_wan_vfi_exec_stride(
             target_stride=manifest.interp_factor,
             trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+            trained_strides=getattr(args, "vfi_trained_strides", None),
             policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
         )
         # Only extend `infer_config` when stride adaptation is active (e.g. `2x` via `4x -> [::2]`)
@@ -1049,6 +1055,7 @@ def _build_run_meta_payload(
         resolve_wan_vfi_exec_stride(
             target_stride=manifest.interp_factor,
             trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+            trained_strides=getattr(args, "vfi_trained_strides", None),
             policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
         )
         if args.method == "wan_vfi"
@@ -1204,6 +1211,7 @@ def main():
             stride_spec = resolve_wan_vfi_exec_stride(
                 target_stride=manifest.interp_factor,
                 trained_stride=int(getattr(args, "vfi_trained_stride", 4) or 4),
+                trained_strides=getattr(args, "vfi_trained_strides", None),
                 policy=str(getattr(args, "vfi_stride_policy", "auto") or "auto"),
             )
             stride_desc = (
